@@ -58,6 +58,7 @@ endif()
 
 if (TARGET Kokkos::kokkos)
   list(APPEND LIBRARY_SOURCES
+    Test_ApplyPointwiseOnDeviceKokkos.cpp
     Test_DeviceArgumentsKokkos.cpp
     Test_IndexKokkos.cpp
     Test_PatchVariablesKokkos.cpp

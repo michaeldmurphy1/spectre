@@ -59,6 +59,7 @@ spectre_target_headers(
   MaybeOwned.hpp
   ModalVector.hpp
   PatchVariablesKokkos.hpp
+  PointwiseStatus.hpp
   SimpleSparseMatrix.hpp
   SliceIterator.hpp
   SliceTensorToVariables.hpp

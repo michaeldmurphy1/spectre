@@ -58,6 +58,7 @@ endif()
 
 if (TARGET Kokkos::kokkos)
   list(APPEND LIBRARY_SOURCES
+    Test_IndexKokkos.cpp
     Test_PatchVariablesKokkos.cpp
     Test_VariablesKokkos.cpp
     )

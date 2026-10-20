@@ -8,7 +8,9 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 #include "Utilities/TMPL.hpp"
+#include "Utilities/TypeTraits/IsDeviceCapable.hpp"
 
 /*!
  * \brief The `Tensor` type resulting from the outer product of two tensors
@@ -38,16 +40,18 @@ using OuterProductResultTensor = Tensor<
  * $B_{i\ldots}$ and $C_{j\ldots}$. Both tensors can have arbitrary indices and
  * symmetries.
  */
+SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
 template <typename DataTypeLhs, typename SymmLhs, typename IndicesLhs,
           typename DataTypeRhs, typename SymmRhs, typename IndicesRhs,
           typename DataTypeResult = decltype(blaze::evaluate(DataTypeLhs() *
                                                              DataTypeRhs()))>
-void outer_product(
+KOKKOS_FUNCTION void outer_product(
     const gsl::not_null<OuterProductResultTensor<
         DataTypeResult, SymmLhs, IndicesLhs, SymmRhs, IndicesRhs>*>
         result,
     const Tensor<DataTypeLhs, SymmLhs, IndicesLhs>& lhs,
     const Tensor<DataTypeRhs, SymmRhs, IndicesRhs>& rhs) {
+  ASSERT_DEVICE_CAPABLE(DataTypeLhs, DataTypeRhs, DataTypeResult);
   for (auto it_lhs = lhs.begin(); it_lhs != lhs.end(); ++it_lhs) {
     for (auto it_rhs = rhs.begin(); it_rhs != rhs.end(); ++it_rhs) {
       const auto result_indices = concatenate(lhs.get_tensor_index(it_lhs),
@@ -57,14 +61,17 @@ void outer_product(
   }
 }
 
+SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
 template <typename DataTypeLhs, typename SymmLhs, typename IndicesLhs,
           typename DataTypeRhs, typename SymmRhs, typename IndicesRhs,
           typename DataTypeResult = decltype(blaze::evaluate(DataTypeLhs() *
                                                              DataTypeRhs()))>
-auto outer_product(const Tensor<DataTypeLhs, SymmLhs, IndicesLhs>& lhs,
-                   const Tensor<DataTypeRhs, SymmRhs, IndicesRhs>& rhs)
+KOKKOS_FUNCTION auto outer_product(
+    const Tensor<DataTypeLhs, SymmLhs, IndicesLhs>& lhs,
+    const Tensor<DataTypeRhs, SymmRhs, IndicesRhs>& rhs)
     -> OuterProductResultTensor<DataTypeResult, SymmLhs, IndicesLhs, SymmRhs,
                                 IndicesRhs> {
+  ASSERT_DEVICE_CAPABLE(DataTypeLhs, DataTypeRhs, DataTypeResult);
   OuterProductResultTensor<DataTypeResult, SymmLhs, IndicesLhs, SymmRhs,
                            IndicesRhs>
       result{};

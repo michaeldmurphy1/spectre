@@ -10,6 +10,7 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   GridToInertial.hpp
+  InboxTags.hpp
   PatchElementArray.hpp
   PatchTable.hpp
   UsesPatches.hpp

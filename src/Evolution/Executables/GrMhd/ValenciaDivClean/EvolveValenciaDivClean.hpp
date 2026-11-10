@@ -55,10 +55,14 @@
 #include "Evolution/Initialization/DgDomain.hpp"
 #include "Evolution/Initialization/Evolution.hpp"
 #include "Evolution/Initialization/SetVariables.hpp"
+#include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/PatchElementArray.hpp"
+#include "Evolution/Patches/SlabSize.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/AllSolutions.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryConditions/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/ComovingMagneticFieldMagnitude.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/InitializePatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/RegisterDerivedWithCharm.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Tag.hpp"
@@ -634,11 +638,84 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
         tmpl::map<tmpl::pair<dg_element_array_component, dg_registration_list>>;
   };
 
-  using component_list = tmpl::list<
-      observers::Observer<EvolutionMetavars>,
-      observers::ObserverWriter<EvolutionMetavars>,
-      intrp::InterpolationTarget<EvolutionMetavars, InterpolationTargetTags>...,
-      dg_element_array_component>;
+#ifdef SPECTRE_KOKKOS
+  using patch_tag = grmhd::ValenciaDivClean::fd_patch::Tags::Patch<
+      ordered_list_of_primitive_recovery_schemes>;
+  using patch_step_actions =
+      tmpl::list<evolution::patches::Actions::SendBoundaryData<
+                     patch_tag, dg_element_array_component>,
+                 evolution::patches::Actions::ReceiveBoundaryData<volume_dim,
+                                                                  patch_tag>,
+                 evolution::patches::Actions::TakeStep<patch_tag>>;
+  using patch_component = evolution::patches::PatchElementArray<
+      EvolutionMetavarsWithPatches,
+      tmpl::list<
+          Parallel::PhaseActions<
+              Parallel::Phase::Initialization,
+              tmpl::list<
+                  Initialization::Actions::InitializeItems<
+                      Initialization::TimeStepping<EvolutionMetavarsWithPatches,
+                                                   TimeStepper, false, true>,
+                      evolution::patches::InitializeElementCacheItems<
+                          EvolutionMetavarsWithPatches>>,
+                  grmhd::ValenciaDivClean::fd_patch::Actions::InitializePatch<
+                      ordered_list_of_primitive_recovery_schemes>,
+                  Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::InitializeTimeStepperHistory,
+              evolution::patches::Actions::self_start_procedure<
+                  patch_tag, patch_step_actions>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::Register,
+              tmpl::list<
+                  evolution::patches::Actions::RegisterWithObservers<patch_tag>,
+                  Parallel::Actions::TerminatePhase>>,
+          // The observers don't keep the registrations across checkpoints
+          Parallel::PhaseActions<
+              Parallel::Phase::Restart,
+              tmpl::list<
+                  grmhd::ValenciaDivClean::fd_patch::Actions::RebuildPatch<
+                      ordered_list_of_primitive_recovery_schemes>,
+                  evolution::patches::Actions::RegisterWithObservers<patch_tag>,
+                  Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::Evolve,
+              tmpl::flatten<tmpl::list<
+                  evolution::patches::Actions::RunEventsAndTriggers<
+                      Triggers::WhenToCheck::AtSteps, patch_tag>,
+                  evolution::patches::Actions::RunEventsAndTriggers<
+                      Triggers::WhenToCheck::AtSlabs, patch_tag>,
+                  Actions::ChangeSlabSize, patch_step_actions,
+                  Actions::MutateApply<AdvanceTime<>>,
+                  evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
+                      patch_tag>,
+                  // As for the elements of the `dg_element_array_component`,
+                  // so that all patches halt for phase changes (e.g.
+                  // checkpoints) at the same slab
+                  PhaseControl::Actions::ExecutePhaseChange>>>>>;
+  using patch_table_tag =
+      tmpl::conditional_t<UseFdPatches,
+                          evolution::dg::subcell::patches::Tags::PatchTable<3>,
+                          void>;
+  // The DG elements and the patches agree on the slab size
+  using slab_size_reduction =
+      tmpl::conditional_t<UseFdPatches,
+                          evolution::patches::SlabSizeReduction<
+                              patch_component, dg_element_array_component>,
+                          void>;
+  using patch_components =
+      tmpl::conditional_t<UseFdPatches, tmpl::list<patch_component>,
+                          tmpl::list<>>;
+#else
+  static_assert(not UseFdPatches, "FD patches need Kokkos.");
+  using patch_components = tmpl::list<>;
+#endif  // SPECTRE_KOKKOS
+
+  // The patches register their elements with the observers themselves
+  struct registration
+      : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {
+    using element_registrars = tmpl::map<>;
+  };
 
   using const_global_cache_tags = tmpl::push_back<
       tmpl::conditional_t<

@@ -14,8 +14,12 @@
 #include "Utilities/Serialization/RegisterDerivedClassesWithCharm.hpp"
 
 // Parameters chosen in CMakeLists.txt
+#if defined(USE_PATCHES) and USE_PATCHES
+using metavariables = EvolutionMetavarsWithPatches;
+#else
 using metavariables = EvolutionMetavars<tmpl::list<INTERPOLATION_TARGET>,
                                         USE_PARAMETRIZED_DELEPTONIZATION>;
+#endif
 
 extern "C" void CkRegisterMainModule() {
   Parallel::charmxx::register_main_module<metavariables>();

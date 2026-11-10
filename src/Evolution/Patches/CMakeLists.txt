@@ -12,14 +12,17 @@ spectre_target_headers(
   GridToInertial.hpp
   InboxTags.hpp
   PatchElementArray.hpp
+  PatchElementsKokkos.hpp
   PatchTable.hpp
-  UsesPatches.hpp
+  SavedBatchesKokkos.hpp
+  TagsKokkos.hpp
   )
 
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   GridToInertial.cpp
+  PatchElementsKokkos.cpp
   PatchTable.cpp
   )
 

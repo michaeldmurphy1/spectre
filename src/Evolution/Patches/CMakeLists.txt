@@ -9,12 +9,14 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  ActionsKokkos.hpp
   GridToInertial.hpp
   InboxTags.hpp
   PatchElementArray.hpp
   PatchElementsKokkos.hpp
   PatchTable.hpp
   SavedBatchesKokkos.hpp
+  SlabSize.hpp
   TagsKokkos.hpp
   UsesPatches.hpp
   )

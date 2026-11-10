@@ -74,6 +74,8 @@ struct PatchElementArray {
                 "Patches can't migrate, so their actions must not include the "
                 "LoadBalancing phase.");
 
+  static constexpr size_t volume_dim = Metavariables::volume_dim;
+
   using chare_type = Parallel::Algorithms::Array;
   static constexpr bool checkpoint_data = true;
   using metavariables = Metavariables;

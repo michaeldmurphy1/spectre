@@ -51,6 +51,9 @@ using FixConservativesOnDeviceTags =
  * The `conservatives` are fixed in place. Nothing is copied between the host
  * and the device, but since the result is needed on the host, this function
  * waits for the kernels on `exec` to complete.
+ *
+ * `per_element_scratch`, if given, holds the per-element decision between
+ * calls (see `scratch_view`), so that it isn't allocated every time.
  */
 PointwiseStatusSummary fix_conservatives_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
@@ -63,7 +66,8 @@ PointwiseStatusSummary fix_conservatives_on_device(
     const typename ::Tags::PatchView<
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
-    const FixConservatives& fix_conservatives);
+    const FixConservatives& fix_conservatives,
+    Kokkos::View<bool*>* per_element_scratch = nullptr);
 
 /*!
  * \brief ERRORs with the variables at the first grid point where

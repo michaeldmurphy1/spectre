@@ -9,6 +9,7 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  BoundaryMessagesKokkos.hpp
   GeometryKokkos.hpp
   GhostZonesKokkos.hpp
   PackagedDataFromDgKokkos.hpp
@@ -18,6 +19,7 @@ spectre_target_headers(
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  BoundaryMessagesKokkos.cpp
   GeometryKokkos.cpp
   GhostZonesKokkos.cpp
   PackagedDataFromDgKokkos.cpp

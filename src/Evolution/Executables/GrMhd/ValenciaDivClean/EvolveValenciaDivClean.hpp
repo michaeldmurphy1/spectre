@@ -689,9 +689,8 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
                   Actions::MutateApply<AdvanceTime<>>,
                   evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
                       patch_tag>,
-                  // As for the elements of the `dg_element_array_component`,
-                  // so that all patches halt for phase changes (e.g.
-                  // checkpoints) at the same slab
+                  // As for the DG elements, so that all elements halt for
+                  // phase changes (e.g. checkpoints) at the same slab
                   PhaseControl::Actions::ExecutePhaseChange>>>>>;
   using patch_table_tag =
       tmpl::conditional_t<UseFdPatches,

@@ -10,6 +10,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/MetavariablesTag.hpp"
+#include "DataStructures/Variables.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CoordinateMaps/Tags.hpp"
 #include "Domain/ElementMap.hpp"
@@ -59,28 +60,15 @@ struct CellGeometry : db::SimpleTag {
   using type = Variables<cell_geometry_tags<Dim>>;
 };
 
-template <size_t Dim>
-using inertial_cell_geometry_tags =
-    tmpl::list<subcell::Tags::Coordinates<Dim, Frame::Inertial>,
-               fd::Tags::InverseJacobianLogicalToInertial<Dim>,
-               fd::Tags::DetInverseJacobianLogicalToInertial>;
-
-// The inertial geometry at the cell centers at the time of the DataBox,
-// computed by the patch (see `FdPatchElements::host_inertial_cell_geometry`)
-template <size_t Dim>
-struct InertialCellGeometry : db::SimpleTag {
-  using type = Variables<inertial_cell_geometry_tags<Dim>>;
-};
-
-// One tensor of the `Variables` of the simple tag `VariablesTag`
-template <typename Tag, typename VariablesTag>
-struct FromVariables : Tag, db::ReferenceTag {
+// One tensor of the `CellGeometry`
+template <typename Tag, size_t Dim>
+struct FromCellGeometry : Tag, db::ReferenceTag {
   using base = Tag;
-  using argument_tags = tmpl::list<VariablesTag>;
+  using argument_tags = tmpl::list<CellGeometry<Dim>>;
 
   static const typename Tag::type& get(
-      const typename VariablesTag::type& variables) {
-    return ::get<Tag>(variables);
+      const Variables<cell_geometry_tags<Dim>>& cell_geometry) {
+    return ::get<Tag>(cell_geometry);
   }
 };
 
@@ -88,18 +76,6 @@ template <typename Tag, size_t Dim>
 using FromCellGeometry = FromVariables<Tag, CellGeometry<Dim>>;
 template <typename Tag, size_t Dim>
 using FromInertialCellGeometry = FromVariables<Tag, InertialCellGeometry<Dim>>;
-
-// Point the `DataVector`s of `result` into those of `source`, as the
-// observer compute tags do
-template <typename TensorType>
-void refer_to(const gsl::not_null<TensorType*> result,
-              const TensorType& source) {
-  for (size_t i = 0; i < source.size(); ++i) {
-    (*result)[i].set_data_ref(
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-        make_not_null(&const_cast<DataVector&>(source[i])));
-  }
-}
 
 // The geometry for observations on the subcell grid, which is the active grid
 // of the elements of patches. Events use these instead of their compute tags
@@ -114,7 +90,7 @@ struct ObserverCoordinatesCompute
   using argument_tags = tmpl::list<subcell::Tags::Coordinates<Dim, Fr>>;
   static void function(const gsl::not_null<return_type*> observer_coordinates,
                        const return_type& coordinates) {
-    refer_to(observer_coordinates, coordinates);
+    evolution::patches::refer_to(observer_coordinates, coordinates);
   }
 };
 
@@ -129,7 +105,7 @@ struct ObserverInverseJacobianCompute
   static void function(
       const gsl::not_null<return_type*> observer_inverse_jacobian,
       const return_type& inverse_jacobian) {
-    refer_to(observer_inverse_jacobian, inverse_jacobian);
+    evolution::patches::refer_to(observer_inverse_jacobian, inverse_jacobian);
   }
 };
 
@@ -145,7 +121,8 @@ struct ObserverDetInvJacobianCompute
   static void function(
       const gsl::not_null<return_type*> observer_det_inverse_jacobian,
       const return_type& det_inverse_jacobian) {
-    refer_to(observer_det_inverse_jacobian, det_inverse_jacobian);
+    evolution::patches::refer_to(observer_det_inverse_jacobian,
+                                 det_inverse_jacobian);
   }
 };
 
@@ -187,11 +164,10 @@ using initialized_tags = tmpl::append<
                ::domain::Tags::ElementMap<Dim, Frame::Grid>,
                ::domain::CoordinateMaps::Tags::CoordinateMap<Dim, Frame::Grid,
                                                              Frame::Inertial>,
+               CellGeometry<Dim>, InertialCellGeometry<Dim>,
                subcell::Tags::ActiveGrid, subcell::Tags::TciDecision,
-               subcell::Tags::ReconstructionOrder<Dim>,
-               typename Metavariables::system::variables_tag,
-               typename Metavariables::system::primitive_variables_tag,
-               typename Metavariables::system::spacetime_variables_tag>;
+               subcell::Tags::ReconstructionOrder<Dim>>,
+    VariablesTags>;
 
 template <size_t Dim, typename Metavariables>
 using simple_tags = tmpl::append<initialized_tags<Dim, Metavariables>,
@@ -266,8 +242,14 @@ using element_box_type = db::compute_databox_type<
  * size, the `tci_decision` of the element, and host copies of its evolved,
  * primitive and spacetime variables on the subcell grid. Its coordinates,
  * Jacobians and global cache items are the compute and reference items of an
- * element. Events can then run on the elements of patches as they do on the
- * elements of the `DgElementArray`.
+ * element, except for the time-independent grid coordinates and logical to
+ * grid Jacobians at the cell centers, which the patch computes once in the
+ * same way (`cell_geometry`, see `FdPatchElements::host_cell_geometry`). Events
+ * can then run on the elements of patches as they do on the elements of the
+ * `DgElementArray`, with the same results.
+ *
+ * The variables and the `cell_geometry` may refer to memory owned elsewhere
+ * (without copying), which must outlive the DataBox.
  */
 template <typename Metavariables, size_t Dim>
 element_box_type<Dim, Metavariables> make_element_box(
@@ -278,6 +260,7 @@ element_box_type<Dim, Metavariables> make_element_box(
         grid_to_inertial_map,
     const double time, const TimeStepId& time_step_id, TimeDelta time_step,
     const int tci_decision,
+    Variables<ElementBox_detail::cell_geometry_tags<Dim>> cell_geometry,
     typename Metavariables::system::variables_tag::type evolved_variables,
     typename Metavariables::system::primitive_variables_tag::type primitives,
     typename Metavariables::system::spacetime_variables_tag::type spacetime) {
@@ -288,7 +271,8 @@ element_box_type<Dim, Metavariables> make_element_box(
                           ElementBox_detail::compute_tags<Dim, Metavariables>>(
             &cache, Metavariables{}, time, time_step_id, std::move(time_step),
             std::move(dg_mesh), std::move(element), std::move(element_map),
-            std::move(grid_to_inertial_map), ActiveGrid::Subcell, tci_decision,
+            std::move(grid_to_inertial_map), std::move(cell_geometry),
+            ActiveGrid::Subcell, tci_decision,
             std::optional<tnsr::I<DataVector, Dim, Frame::ElementLogical>>{},
             std::move(evolved_variables), std::move(primitives),
             std::move(spacetime), typename DefaultTags::type{}...);

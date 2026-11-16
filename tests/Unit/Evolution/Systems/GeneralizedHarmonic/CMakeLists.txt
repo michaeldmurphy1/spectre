@@ -31,7 +31,12 @@ set(LIBRARY_SOURCES
   Test_System.cpp
   Test_Tags.cpp
   Test_TensorYlmTransforms.cpp
+  Test_TimeDerivativeKernels.cpp
   )
+
+if (SPECTRE_KOKKOS)
+  list(APPEND LIBRARY_SOURCES Test_TimeDerivativeKokkos.cpp)
+endif()
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")
 

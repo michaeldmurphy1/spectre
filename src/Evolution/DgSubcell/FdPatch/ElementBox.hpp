@@ -10,6 +10,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/MetavariablesTag.hpp"
+#include "DataStructures/Tensor/EagerMath/DeterminantAndInverse.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CoordinateMaps/Tags.hpp"
@@ -24,6 +25,7 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/Mesh.hpp"
+#include "Evolution/DgSubcell/Tags/ObserverCoordinates.hpp"
 #include "Evolution/DgSubcell/Tags/ReconstructionOrder.hpp"
 #include "Evolution/DgSubcell/Tags/TciStatus.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/Tags/EqualRateRegions.hpp"
@@ -32,6 +34,7 @@
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/ParallelComponentHelpers.hpp"
+#include "ParallelAlgorithms/Events/Tags.hpp"
 #include "Time/StepChoosers/StepChooser.hpp"
 #include "Time/Tags/FixedLtsRatio.hpp"
 #include "Time/Tags/HistoryEvolvedVariables.hpp"
@@ -60,15 +63,28 @@ struct CellGeometry : db::SimpleTag {
   using type = Variables<cell_geometry_tags<Dim>>;
 };
 
-// One tensor of the `CellGeometry`
-template <typename Tag, size_t Dim>
-struct FromCellGeometry : Tag, db::ReferenceTag {
+template <size_t Dim>
+using inertial_cell_geometry_tags =
+    tmpl::list<subcell::Tags::Coordinates<Dim, Frame::Inertial>,
+               fd::Tags::InverseJacobianLogicalToInertial<Dim>,
+               fd::Tags::DetInverseJacobianLogicalToInertial>;
+
+// The inertial geometry at the cell centers at the time of the DataBox,
+// computed by the patch (see `FdPatchElements::host_inertial_cell_geometry`)
+template <size_t Dim>
+struct InertialCellGeometry : db::SimpleTag {
+  using type = Variables<inertial_cell_geometry_tags<Dim>>;
+};
+
+// One tensor of the `Variables` of the simple tag `VariablesTag`
+template <typename Tag, typename VariablesTag>
+struct FromVariables : Tag, db::ReferenceTag {
   using base = Tag;
-  using argument_tags = tmpl::list<CellGeometry<Dim>>;
+  using argument_tags = tmpl::list<VariablesTag>;
 
   static const typename Tag::type& get(
-      const Variables<cell_geometry_tags<Dim>>& cell_geometry) {
-    return ::get<Tag>(cell_geometry);
+      const typename VariablesTag::type& variables) {
+    return ::get<Tag>(variables);
   }
 };
 
@@ -79,8 +95,8 @@ using FromInertialCellGeometry = FromVariables<Tag, InertialCellGeometry<Dim>>;
 
 // The geometry for observations on the subcell grid, which is the active grid
 // of the elements of patches. Events use these instead of their compute tags
-// for the same items (see `evolution::patches::Actions::RunEventsAndTriggers`),
-// so that they don't compute the geometry again. They derive from the subcell
+// for the same items (see `evolution::patches::run_events_on_elements`), so
+// that they don't compute the geometry again. They derive from the subcell
 // compute tags, since events may also retrieve the items with those.
 template <size_t Dim, typename Fr>
 struct ObserverCoordinatesCompute
@@ -242,13 +258,23 @@ using element_box_type = db::compute_databox_type<
  * size, the `tci_decision` of the element, and host copies of its evolved,
  * primitive and spacetime variables on the subcell grid. Its coordinates,
  * Jacobians and global cache items are the compute and reference items of an
- * element, except for the time-independent grid coordinates and logical to
- * grid Jacobians at the cell centers, which the patch computes once in the
- * same way (`cell_geometry`, see `FdPatchElements::host_cell_geometry`). Events
- * can then run on the elements of patches as they do on the elements of the
- * `DgElementArray`, with the same results.
+ * element, except for the geometry at the cell centers, which the patch
+ * computes:
+ * - the time-independent grid coordinates and logical to grid Jacobians once,
+ *   in the same way (`cell_geometry`, see
+ *   `FdPatchElements::host_cell_geometry`);
+ * - the inertial coordinates and logical to inertial Jacobians at the time of
+ *   the DataBox, on the device if the mesh moves (`inertial_cell_geometry`,
+ *   see `FdPatchElements::host_inertial_cell_geometry`).
  *
- * The variables and the `cell_geometry` may refer to memory owned elsewhere
+ * The geometry for observations (the `Events::Tags::ObserverCoordinates` and
+ * the logical to inertial `Events::Tags::ObserverInverseJacobian`,
+ * `Events::Tags::ObserverDetInvJacobian` and `Events::Tags::ObserverJacobian`)
+ * is that of the subcell grid, which is the active grid of the elements.
+ * Events can then run on the elements of patches as they do on the elements of
+ * a `DgElementArray`, with the same results up to roundoff.
+ *
+ * The variables and the cell geometries may refer to memory owned elsewhere
  * (without copying), which must outlive the DataBox.
  */
 template <typename Metavariables, size_t Dim>
@@ -261,6 +287,8 @@ element_box_type<Dim, Metavariables> make_element_box(
     const double time, const TimeStepId& time_step_id, TimeDelta time_step,
     const int tci_decision,
     Variables<ElementBox_detail::cell_geometry_tags<Dim>> cell_geometry,
+    Variables<ElementBox_detail::inertial_cell_geometry_tags<Dim>>
+        inertial_cell_geometry,
     typename Metavariables::system::variables_tag::type evolved_variables,
     typename Metavariables::system::primitive_variables_tag::type primitives,
     typename Metavariables::system::spacetime_variables_tag::type spacetime) {
@@ -272,7 +300,8 @@ element_box_type<Dim, Metavariables> make_element_box(
             &cache, Metavariables{}, time, time_step_id, std::move(time_step),
             std::move(dg_mesh), std::move(element), std::move(element_map),
             std::move(grid_to_inertial_map), std::move(cell_geometry),
-            ActiveGrid::Subcell, tci_decision,
+            std::move(inertial_cell_geometry), ActiveGrid::Subcell,
+            tci_decision,
             std::optional<tnsr::I<DataVector, Dim, Frame::ElementLogical>>{},
             std::move(evolved_variables), std::move(primitives),
             std::move(spacetime), typename DefaultTags::type{}...);

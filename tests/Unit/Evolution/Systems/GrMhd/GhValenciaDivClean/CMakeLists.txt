@@ -37,6 +37,8 @@ set(LIBRARY_SOURCES
 if (SPECTRE_KOKKOS)
   list(APPEND LIBRARY_SOURCES
     FiniteDifference/Test_SpacetimeOnFacesKokkos.cpp
+    Patches/Test_ObservablesKokkos.cpp
+    Subcell/Test_CouplingKokkos.cpp
     )
 endif()
 

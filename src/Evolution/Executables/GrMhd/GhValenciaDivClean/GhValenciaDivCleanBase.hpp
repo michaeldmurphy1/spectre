@@ -253,6 +253,17 @@
 #include "Utilities/ProtocolHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
+#include "Evolution/DgSubcell/Patches/PatchTable.hpp"
+#include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/PatchElementArray.hpp"
+#include "Evolution/Patches/RepatchKokkos.hpp"
+#include "Evolution/Patches/RunOnZerothElement.hpp"
+#include "Evolution/Patches/SelfStartKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ReassignElementsKokkos.hpp"
+#endif  // SPECTRE_KOKKOS and USE_PATCHES
+
 /// \cond
 namespace Frame {
 
@@ -998,6 +1009,136 @@ struct GhValenciaDivCleanTemplateBase<
               Parallel::Phase::PostFailureCleanup,
               tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
                          Parallel::Actions::TerminatePhase>>>>>;
+
+#ifdef SPECTRE_KOKKOS
+  // The FD elements on the device in FD patches, for metavariables that set
+  // `use_patches` (see `evolution::patches::PatchElementArray` and
+  // `grmhd::GhValenciaDivClean::fd_patch::Patch`)
+  using patch_tag = grmhd::GhValenciaDivClean::fd_patch::Tags::Patch<
+      ordered_list_of_primitive_recovery_schemes>;
+  using patch_step_actions =
+      tmpl::list<evolution::patches::Actions::SendBoundaryData<
+                     patch_tag, dg_element_array_component>,
+                 evolution::patches::Actions::ReceiveBoundaryData<volume_dim,
+                                                                  patch_tag>,
+                 evolution::patches::Actions::TakeStep<patch_tag>>;
+  using patch_component = evolution::patches::PatchElementArray<
+      derived_metavars,
+      tmpl::list<
+          Parallel::PhaseActions<
+              Parallel::Phase::Initialization,
+              tmpl::list<
+                  Initialization::Actions::InitializeItems<
+                      Initialization::TimeStepping<derived_metavars,
+                                                   TimeStepper, false, true>>,
+                  grmhd::GhValenciaDivClean::fd_patch::Actions::InitializePatch<
+                      ordered_list_of_primitive_recovery_schemes>,
+                  // The functions of time, as in the DataBox of the DG
+                  // elements (see `evolution::dg::Initialization::Domain`),
+                  // e.g. for triggers
+                  Initialization::Actions::AddComputeTags<
+                      tmpl::list<Parallel::Tags::FromGlobalCache<
+                          tmpl::conditional_t<
+                              use_control_systems,
+                              ::control_system::Tags::FunctionsOfTimeInitialize,
+                              ::domain::Tags::FunctionsOfTimeInitialize>,
+                          derived_metavars>>>,
+                  // As the DG elements, so that the patches have the
+                  // measurements of the control systems among their dense
+                  // triggers and contribute to them (see
+                  // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
+                  tmpl::conditional_t<
+                      use_control_systems,
+                      control_system::Actions::InitializeMeasurements<
+                          control_systems>,
+                      tmpl::list<>>,
+                  Parallel::Actions::TerminatePhase>>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::InitializeTimeStepperHistory,
+              evolution::patches::Actions::self_start_procedure<
+                  patch_tag, patch_step_actions>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::Register,
+              tmpl::list<
+                  evolution::patches::Actions::RegisterWithObservers<patch_tag>,
+                  Parallel::Actions::TerminatePhase>>,
+          // The patches are rebuilt from the states of their elements, once
+          // before the evolution (in the default phase order) and with
+          // `VisitAndReturn(EvaluateAmrCriteria)` and then
+          // `VisitAndReturn(AdjustDomain)` in the phase changes: first they
+          // evaluate the troubled-cell indicator and compute the new patch
+          // table, and deregister their elements from the observers if
+          // elements move, then they move elements between them and register
+          // again
+          Parallel::PhaseActions<
+              Parallel::Phase::EvaluateAmrCriteria,
+              tmpl::list<
+                  evolution::patches::Actions::SendTroubledElements<
+                      repatching_policy>,
+                  evolution::patches::Actions::ReceiveTroubledElements<
+                      volume_dim, repatching_policy>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          patch_tag, observers::Actions::
+                                            DeregisterContributorWithObserver>>,
+                  Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::AdjustDomain,
+              tmpl::list<
+                  evolution::patches::Actions::SendElementStates<patch_tag>,
+                  evolution::patches::Actions::ReceiveElementStates<
+                      volume_dim, patch_tag,
+                      grmhd::GhValenciaDivClean::patches::Actions::
+                          RebuildFromElementStates<
+                              ordered_list_of_primitive_recovery_schemes>>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          patch_tag>>,
+                  evolution::patches::Actions::FinishRepatch<repatching_policy>,
+                  Parallel::Actions::TerminatePhase>>,
+          // The observers don't keep the registrations across checkpoints
+          Parallel::PhaseActions<
+              Parallel::Phase::Restart,
+              tmpl::list<
+                  grmhd::GhValenciaDivClean::fd_patch::Actions::RebuildPatch<
+                      ordered_list_of_primitive_recovery_schemes>,
+                  evolution::patches::Actions::RegisterWithObservers<patch_tag>,
+                  Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::Evolve,
+              tmpl::flatten<tmpl::list<
+                  // As the DG elements, before anything evaluates the
+                  // functions of time of the substep (e.g. the maps)
+                  ::domain::Actions::CheckFunctionsOfTimeAreReady<volume_dim>,
+                  // As the elements of the `dg_element_array_component` at
+                  // the start of each step
+                  grmhd::GhValenciaDivClean::patches::Actions::FixVariables<
+                      ordered_list_of_primitive_recovery_schemes>,
+                  evolution::patches::Actions::RunEventsAndTriggers<
+                      Triggers::WhenToCheck::AtSteps, patch_tag>,
+                  evolution::patches::Actions::RunEventsAndTriggers<
+                      Triggers::WhenToCheck::AtSlabs, patch_tag>,
+                  Actions::ChangeSlabSize, patch_step_actions,
+                  Actions::MutateApply<AdvanceTime<>>,
+                  evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
+                      patch_tag>,
+                  // As for the elements of the `dg_element_array_component`,
+                  // so that all patches halt for phase changes (e.g.
+                  // checkpoints) at the same slab
+                  PhaseControl::Actions::ExecutePhaseChange>>>,
+          // The zeroth element switches the rotation of the grid, also if it
+          // is in a patch
+          tmpl::conditional_t<
+              UseControlSystems,
+              Parallel::PhaseActions<
+                  Parallel::Phase::DisableRotationControl,
+                  tmpl::list<
+                      evolution::patches::Actions::RunOnZerothElement<
+                          control_system::Actions::SwitchGridRotationToSettle,
+                          patch_tag>,
+                      Parallel::Actions::TerminatePhase>>,
+              tmpl::list<>>>>>;
+#endif  // SPECTRE_KOKKOS and USE_PATCHES
 
   struct registration
       : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {

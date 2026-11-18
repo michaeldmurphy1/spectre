@@ -84,6 +84,20 @@ add_ghmhd_executable(
    "true"
   )
 
+# All elements on the device in FD and DG patches
+if (SPECTRE_KOKKOS)
+  add_ghmhd_executable(
+    "Patches"
+    "false"
+    "false"
+    )
+  target_compile_definitions(
+    EvolveGhValenciaDivCleanPatches
+    PRIVATE
+    USE_PATCHES=true
+    )
+endif()
+
 function(add_ghmhd_with_horizon_executable SUFFIX)
   set(EXECUTABLE "EvolveGhValenciaDivClean${SUFFIX}")
   add_spectre_executable(

@@ -101,9 +101,22 @@ function(add_single_input_file_test)
       "${ARG_COMMAND_LINE_ARGS}"
       "${ARG_COPY_FILES}"
       )
+  elseif("${ARG_CHECK_TYPE}" STREQUAL "compare_with_host")
+    # Runs the executable and the host executable of the `HostComparison`
+    # metadata and compares their output (see `tools/CompareWithHost.py`)
+    add_test(
+      NAME ${CTEST_NAME}
+      COMMAND ${Python_EXECUTABLE}
+      ${CMAKE_SOURCE_DIR}/tools/CompareWithHost.py
+      --input-file ${ARG_INPUT_FILE}
+      --executable ${ARG_EXECUTABLE}
+      --bin-directory ${CMAKE_BINARY_DIR}/bin
+      --run-directory ${CMAKE_BINARY_DIR}/tests/InputFiles/${RUN_DIRECTORY}
+      )
   else()
     message(FATAL_ERROR "Unknown check for input file: ${ARG_CHECK_TYPE}."
-      "Known checks are: execute")
+      "Known checks are: parse, execute, execute_check_output, "
+      "compare_with_host")
   endif()
 
   # Increase timeout if address sanitizer is enabled.
@@ -170,6 +183,16 @@ function(add_input_file_tests INPUT_FILE_DIR INPUT_FILE_WHITELIST)
     # `SPECTRE_INPUT_FILE_TEST_MIN_PRIORITY`
     if (${INPUT_FILE_PRIORITY} LESS
         ${SPECTRE_INPUT_FILE_TEST_MIN_PRIORITY})
+      continue()
+    endif()
+
+    # Skip tests of executables that only exist in builds with Kokkos
+    string(REGEX MATCH "RequiresKokkos:[^\n]+"
+      INPUT_FILE_REQUIRES_KOKKOS "${INPUT_FILE_CONTENTS}")
+    string(REGEX REPLACE "RequiresKokkos:[ ]*" ""
+      INPUT_FILE_REQUIRES_KOKKOS "${INPUT_FILE_REQUIRES_KOKKOS}")
+    string(STRIP "${INPUT_FILE_REQUIRES_KOKKOS}" INPUT_FILE_REQUIRES_KOKKOS)
+    if (INPUT_FILE_REQUIRES_KOKKOS AND NOT SPECTRE_KOKKOS)
       continue()
     endif()
 
@@ -263,6 +286,15 @@ function(add_input_file_tests INPUT_FILE_DIR INPUT_FILE_WHITELIST)
         )
     endforeach()
     add_dependencies(test-executables ${INPUT_FILE_EXECUTABLE})
+    # The host executable of a comparison
+    string(REGEX MATCH "HostComparison:[^\n]*\n[ ]+Executable:[^\n]+"
+      HOST_EXECUTABLE "${INPUT_FILE_CONTENTS}")
+    if(NOT "${HOST_EXECUTABLE}" STREQUAL "")
+      string(REGEX REPLACE ".*Executable:[ ]*" ""
+        HOST_EXECUTABLE "${HOST_EXECUTABLE}")
+      string(STRIP "${HOST_EXECUTABLE}" HOST_EXECUTABLE)
+      add_dependencies(test-executables ${HOST_EXECUTABLE})
+    endif()
   endforeach()
 endfunction()
 

@@ -39,6 +39,7 @@ if (SPECTRE_KOKKOS)
     FiniteDifference/Test_SpacetimeOnFacesKokkos.cpp
     Patches/Test_ObservablesKokkos.cpp
     Subcell/Test_CouplingKokkos.cpp
+    Subcell/Test_TimeDerivativeKokkos.cpp
     )
 endif()
 

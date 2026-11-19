@@ -1020,6 +1020,7 @@ struct GhValenciaDivCleanTemplateBase<
       evolution::patches::Actions::SendBoundaryData<patch_tag>,
       evolution::patches::Actions::ReceiveBoundaryData<volume_dim, patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<patch_tag>,
+      evolution::patches::Actions::RunEventsAndDenseTriggers<patch_tag>,
       evolution::patches::Actions::UpdateVariables<patch_tag>>;
   using patch_component = evolution::patches::PatchElementArray<
       derived_metavars,

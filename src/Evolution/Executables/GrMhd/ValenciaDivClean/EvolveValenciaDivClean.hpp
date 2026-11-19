@@ -641,12 +641,11 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
 #ifdef SPECTRE_KOKKOS
   using patch_tag = grmhd::ValenciaDivClean::fd_patch::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
-  using patch_step_actions =
-      tmpl::list<evolution::patches::Actions::SendBoundaryData<
-                     patch_tag, dg_element_array_component>,
-                 evolution::patches::Actions::ReceiveBoundaryData<volume_dim,
-                                                                  patch_tag>,
-                 evolution::patches::Actions::TakeStep<patch_tag>>;
+  using patch_step_actions = tmpl::list<
+      evolution::patches::Actions::SendBoundaryData<patch_tag>,
+      evolution::patches::Actions::ReceiveBoundaryData<volume_dim, patch_tag>,
+      evolution::patches::Actions::ComputeTimeDerivative<patch_tag>,
+      evolution::patches::Actions::UpdateVariables<patch_tag>>;
   using patch_component = evolution::patches::PatchElementArray<
       EvolutionMetavarsWithPatches,
       tmpl::list<

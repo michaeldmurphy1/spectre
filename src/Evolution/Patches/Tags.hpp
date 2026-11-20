@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <string>
 
+#include "DataStructures/DataBox/Tag.hpp"
 #include "Options/Auto.hpp"
 #include "Options/String.hpp"
+#include "Utilities/TMPL.hpp"
 
 namespace evolution::patches::OptionTags {
 /// \ingroup OptionGroupsGroup
@@ -32,4 +34,47 @@ struct MaxElementsPerPatch {
   using group = PatchesGroup;
 };
 
+/// \ingroup OptionTagsGroup
+/// Whether patches compute the observations they support on the device (see
+/// `evolution::patches::Tags::ObserveOnDevice`)
+struct ObserveOnDevice {
+  using type = bool;
+  static constexpr Options::String help{
+      "Whether patches compute the observations they support (e.g. the norms "
+      "of ObserveNorms for the tensors the patch can compute on the device) "
+      "on the device, copying only their results to the host. Otherwise all "
+      "observations copy the variables of the elements to the host and "
+      "evaluate the events on DataBoxes of the elements there."};
+  using group = PatchesGroup;
+};
+
+/// \ingroup OptionTagsGroup
+/// The number of partitions of the elements in patches (see
+/// `evolution::patches::PatchTable`)
+struct Partitions {
+  using type = Options::Auto<size_t>;
+  static constexpr Options::String help{
+      "The number of spatially compact parts of about equal cost that the "
+      "elements are divided into before they form patches. "
+      "Partition p runs on node (process, i.e. GPU) p modulo the number of "
+      "nodes. 'Auto' uses one partition per node. More partitions than "
+      "nodes, e.g. on one node, split patches as for that many nodes. Fewer "
+      "partitions than nodes (that may hold patches) are an error, since "
+      "some nodes would hold no patches."};
+  using group = PatchesGroup;
+};
+
 }  // namespace evolution::patches::OptionTags
+
+namespace evolution::patches::Tags {
+/// Whether patches compute the observations they support on the device (see
+/// `OptionTags::ObserveOnDevice`)
+struct ObserveOnDevice : db::SimpleTag {
+  using type = bool;
+  using option_tags = tmpl::list<OptionTags::ObserveOnDevice>;
+  static constexpr bool pass_metavariables = false;
+  static bool create_from_options(const bool observe_on_device) {
+    return observe_on_device;
+  }
+};
+}  // namespace evolution::patches::Tags

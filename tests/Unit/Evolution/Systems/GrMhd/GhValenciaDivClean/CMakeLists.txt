@@ -36,6 +36,8 @@ set(LIBRARY_SOURCES
 
 if (SPECTRE_KOKKOS)
   list(APPEND LIBRARY_SOURCES
+    DgPatch/Test_FdNeighborFacesKokkos.cpp
+    DgPatch/Test_ShellFilterKokkos.cpp
     FiniteDifference/Test_SpacetimeOnFacesKokkos.cpp
     Patches/Test_ObservablesKokkos.cpp
     Subcell/Test_CouplingKokkos.cpp
@@ -65,6 +67,7 @@ target_link_libraries(
   GhValenciaDivClean
   HydroHelpers
   M1Grey
+  Patches
   RadiationTransport
   ValenciaDivClean
   )

@@ -208,7 +208,5 @@ EventsAndDenseTriggers:
 
 Patches:
   MaxElementsPerPatch: Auto
-  MaxElementsPerDgPatch: Auto
-  Partitions: Auto
-  DgPatches: false
+  DedicatedProcs: false
   ObserveOnDevice: true

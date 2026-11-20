@@ -600,3 +600,4 @@ InitialData:
 Patches:
   MaxElementsPerPatch: Auto
   DedicatedProcs: false
+  ObserveOnDevice: true

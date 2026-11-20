@@ -28,6 +28,7 @@
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/Tags.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
@@ -66,10 +67,9 @@ using Kind = evolution::patches::PatchTable<2>::Kind;
 struct System {};
 
 namespace OptionTags {
-struct Group {
-  static std::string name() { return "Patches"; }
-  static constexpr Options::String help{"Which elements are in patches"};
-};
+// The group of the options of patches, which also holds those that the
+// actions of the `PatchElementArray` use
+using Group = evolution::patches::OptionTags::PatchesGroup;
 
 struct ColumnsInPatches {
   using type = size_t;

@@ -28,6 +28,7 @@ SpatialDiscretization:
     Quadrature: GaussLobatto
 
 Patches:
+  ObserveOnDevice: false
   ColumnsInPatches: 4
   MaxElementsPerPatch: 5
   DedicatedProcs: false

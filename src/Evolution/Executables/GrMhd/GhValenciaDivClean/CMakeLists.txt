@@ -96,6 +96,16 @@ if (SPECTRE_KOKKOS)
     PRIVATE
     USE_PATCHES=true
     )
+  add_ghmhd_executable(
+    "BnsPatches"
+    "true"
+    "false"
+    )
+  target_compile_definitions(
+    EvolveGhValenciaDivCleanBnsPatches
+    PRIVATE
+    USE_PATCHES=true
+    )
 endif()
 
 function(add_ghmhd_with_horizon_executable SUFFIX)

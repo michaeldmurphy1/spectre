@@ -1024,10 +1024,10 @@ struct GhValenciaDivCleanTemplateBase<
       evolution::patches::Actions::UpdateVariables<patch_tag>>;
   using patch_component = evolution::patches::PatchElementArray<
       derived_metavars,
-      tmpl::list<
+      tmpl::flatten<tmpl::list<
           Parallel::PhaseActions<
               Parallel::Phase::Initialization,
-              tmpl::list<
+              tmpl::flatten<tmpl::list<
                   Initialization::Actions::InitializeItems<
                       Initialization::TimeStepping<derived_metavars,
                                                    TimeStepper, false, true>>,
@@ -1045,7 +1045,7 @@ struct GhValenciaDivCleanTemplateBase<
                           derived_metavars>>>,
                   // As the DG elements, so that the patches have the
                   // measurements of the control systems among their dense
-                  // triggers and contribute to them (see
+                  // triggers (which they don't run yet, see
                   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
                   tmpl::conditional_t<
                       use_control_systems,
@@ -1107,8 +1107,9 @@ struct GhValenciaDivCleanTemplateBase<
           Parallel::PhaseActions<
               Parallel::Phase::Evolve,
               tmpl::flatten<tmpl::list<
-                  // As the DG elements, before anything evaluates the
-                  // functions of time of the substep (e.g. the maps)
+                  // As the elements of the `dg_element_array_component`,
+                  // before anything evaluates the functions of time of the
+                  // substep (e.g. the maps)
                   ::domain::Actions::CheckFunctionsOfTimeAreReady<volume_dim>,
                   // As the elements of the `dg_element_array_component` at
                   // the start of each step
@@ -1126,8 +1127,8 @@ struct GhValenciaDivCleanTemplateBase<
                   // so that all patches halt for phase changes (e.g.
                   // checkpoints) at the same slab
                   PhaseControl::Actions::ExecutePhaseChange>>>,
-          // The zeroth element switches the rotation of the grid, also if it
-          // is in a patch
+          // The patch with the zeroth element switches the rotation of the
+          // grid
           tmpl::conditional_t<
               UseControlSystems,
               Parallel::PhaseActions<
@@ -1138,7 +1139,7 @@ struct GhValenciaDivCleanTemplateBase<
                           patch_tag>,
                       Parallel::Actions::TerminatePhase>>,
               tmpl::list<>>>>>;
-#endif  // SPECTRE_KOKKOS and USE_PATCHES
+#endif  // SPECTRE_KOKKOS
 
   struct registration
       : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {

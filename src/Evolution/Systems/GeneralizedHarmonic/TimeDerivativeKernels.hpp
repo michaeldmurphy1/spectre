@@ -40,9 +40,10 @@
  * `gh::TimeDerivativeOnDevice` for the measurements).
  *
  * With a mesh velocity \f$v^i\f$, the time derivatives include the constraint
- * damping terms with the mesh velocity, as `gh::TimeDerivative`, which leaves
- * the advection of the variables by the mesh velocity to the caller. The gauge
- * is the harmonic gauge. The mesh velocity of a static mesh is `Unused`.
+ * damping terms with the mesh velocity, as `gh::TimeDerivative`, and the
+ * advection term \f$v^i \partial_i u\f$, which the evolution loop adds after
+ * `gh::TimeDerivative`. The gauge is the harmonic gauge. The mesh velocity of
+ * a static mesh is `Unused`.
  */
 namespace gh::time_derivative_kernels {
 constexpr size_t dim = 3;
@@ -317,13 +318,13 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_impl(
            pi_one_normal(ti::j) * phi_1_up(ti::J, a, b) -
            inverse_spatial_metric(ti::I, ti::J) * d_phi(ti::i, ti::j, a, b);
   };
-  // The constraint damping and advection terms, with the mesh velocity in the
-  // constraint damping terms
+  // The constraint damping and advection terms, in which the mesh velocity
+  // enters as the shift does
   const auto constraint_and_advection = [&](auto a, auto b) {
     if constexpr (has_mesh_velocity) {
       return gamma1() * gamma2() * (shift(ti::I) + mesh_velocity(ti::I)) *
                  (d_spacetime_metric(ti::i, a, b) - phi(ti::i, a, b)) +
-             shift(ti::I) * d_pi(ti::i, a, b);
+             (shift(ti::I) + mesh_velocity(ti::I)) * d_pi(ti::i, a, b);
     } else {
       return gamma1() * gamma2() * shift(ti::I) *
                  (d_spacetime_metric(ti::i, a, b) - phi(ti::i, a, b)) +
@@ -351,15 +352,17 @@ SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
 template <typename DataType, typename DtPhi, typename Pi, typename Phi,
           typename DSpacetimeMetric, typename DPi, typename DPhi,
           typename Gamma2, typename Lapse, typename Shift,
-          typename InverseSpatialMetric>
+          typename InverseSpatialMetric, typename MeshVelocity>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_phi_impl(
     const gsl::not_null<Temporaries<DataType>*> temps, const DtPhi& dt_phi,
     const Pi& pi, const Phi& phi, const DSpacetimeMetric& d_spacetime_metric,
     const DPi& d_pi, const DPhi& d_phi, const Gamma2& gamma2,
     const Lapse& lapse, const Shift& shift,
-    const InverseSpatialMetric& inverse_spatial_metric) {
-  ASSERT_DEVICE_CAPABLE(DataType, DtPhi, Pi, Phi, Lapse);
+    const InverseSpatialMetric& inverse_spatial_metric,
+    [[maybe_unused]] const MeshVelocity& mesh_velocity) {
+  ASSERT_DEVICE_CAPABLE(DataType, DtPhi, Pi, Phi, Lapse, MeshVelocity);
   constexpr bool store = store_intermediates<DataType>;
+  constexpr bool has_mesh_velocity = not std::is_same_v<MeshVelocity, Unused>;
   auto& normal = get<Tags::Normal<DataType>>(*temps);
   if constexpr (not store) {
     // With `DataVector`s the dt_pi kernel computed it
@@ -385,14 +388,21 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_phi_impl(
       return phi_first_index_up_builder(inverse_spatial_metric, phi);
     }
   }();
-  tenex::evaluate<ti::i, ti::a, ti::b>(
-      dt_phi, (pi(ti::a, ti::b) * half_phi_two_normals(ti::i) -
-               d_pi(ti::i, ti::a, ti::b) +
-               gamma2() * (d_spacetime_metric(ti::i, ti::a, ti::b) -
-                           phi(ti::i, ti::a, ti::b)) +
-               phi_one_normal(ti::i, ti::j) * phi_1_up(ti::J, ti::a, ti::b)) *
-                      lapse() +
-                  shift(ti::M) * d_phi(ti::m, ti::i, ti::a, ti::b));
+  const auto source =
+      (pi(ti::a, ti::b) * half_phi_two_normals(ti::i) -
+       d_pi(ti::i, ti::a, ti::b) +
+       gamma2() * (d_spacetime_metric(ti::i, ti::a, ti::b) -
+                   phi(ti::i, ti::a, ti::b)) +
+       phi_one_normal(ti::i, ti::j) * phi_1_up(ti::J, ti::a, ti::b)) *
+      lapse();
+  if constexpr (has_mesh_velocity) {
+    tenex::evaluate<ti::i, ti::a, ti::b>(
+        dt_phi, source + (shift(ti::M) + mesh_velocity(ti::M)) *
+                             d_phi(ti::m, ti::i, ti::a, ti::b));
+  } else {
+    tenex::evaluate<ti::i, ti::a, ti::b>(
+        dt_phi, source + shift(ti::M) * d_phi(ti::m, ti::i, ti::a, ti::b));
+  }
 }
 }  // namespace TimeDerivativeKernels_detail
 
@@ -462,11 +472,13 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void metric_kernel(
         make_not_null(&get<Tags::MeshVelocity<DataType>>(*temps)),
         mesh_velocity_argument);
     tenex::evaluate<ti::a, ti::b>(
-        dt_spacetime_metric, d4_metric(ti::t, ti::a, ti::b) +
-                                 ((1.0 + gamma1()) * shift(ti::I) +
-                                  gamma1() * mesh_velocity(ti::I)) *
-                                     (d_spacetime_metric(ti::i, ti::a, ti::b) -
-                                      phi(ti::i, ti::a, ti::b)));
+        dt_spacetime_metric,
+        d4_metric(ti::t, ti::a, ti::b) +
+            ((1.0 + gamma1()) * shift(ti::I) +
+             gamma1() * mesh_velocity(ti::I)) *
+                (d_spacetime_metric(ti::i, ti::a, ti::b) -
+                 phi(ti::i, ti::a, ti::b)) +
+            mesh_velocity(ti::I) * d_spacetime_metric(ti::i, ti::a, ti::b));
   }
 
   auto& inverse_spacetime_metric =
@@ -550,19 +562,25 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_kernel(
   }
 }
 
-/// Kernel 3: \f$\partial_t \Phi_{iab}\f$
+/*!
+ * \brief Kernel 3: \f$\partial_t \Phi_{iab}\f$
+ *
+ * \details The `mesh_velocity` is a leaf, a tensor or `Unused`.
+ */
 SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
 template <typename DataType, typename DtPhi, typename Pi, typename Phi,
           typename DSpacetimeMetric, typename DPi, typename DPhi,
           typename Gamma2, typename Lapse, typename Shift,
-          typename InverseSpatialMetric>
+          typename InverseSpatialMetric, typename MeshVelocity>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_phi_kernel(
     const gsl::not_null<Temporaries<DataType>*> temps, const DtPhi& dt_phi,
     const Pi& pi, const Phi& phi, const DSpacetimeMetric& d_spacetime_metric,
     const DPi& d_pi, const DPhi& d_phi, const Gamma2& gamma2,
     const Lapse& lapse, const Shift& shift,
-    const InverseSpatialMetric& inverse_spatial_metric) {
-  ASSERT_DEVICE_CAPABLE(DataType, DtPhi, Lapse, Shift, InverseSpatialMetric);
+    const InverseSpatialMetric& inverse_spatial_metric,
+    const MeshVelocity& mesh_velocity) {
+  ASSERT_DEVICE_CAPABLE(DataType, DtPhi, Lapse, Shift, InverseSpatialMetric,
+                        MeshVelocity);
   namespace detail = TimeDerivativeKernels_detail;
   const auto& lapse_value = detail::read_once<DataType>(
       make_not_null(&get<Tags::Lapse<DataType>>(*temps)), lapse);
@@ -572,8 +590,18 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_phi_kernel(
       detail::read_once<DataType, ti::I, ti::J>(
           make_not_null(&get<Tags::InverseSpatialMetric<DataType>>(*temps)),
           inverse_spatial_metric);
-  detail::dt_phi_impl<DataType>(temps, dt_phi, pi, phi, d_spacetime_metric,
-                                d_pi, d_phi, gamma2, lapse_value, shift_value,
-                                inverse_spatial_metric_value);
+  const auto call = [&](const auto& mesh_velocity_value) {
+    detail::dt_phi_impl<DataType>(temps, dt_phi, pi, phi, d_spacetime_metric,
+                                  d_pi, d_phi, gamma2, lapse_value, shift_value,
+                                  inverse_spatial_metric_value,
+                                  mesh_velocity_value);
+  };
+  if constexpr (std::is_same_v<MeshVelocity, Unused>) {
+    call(mesh_velocity);
+  } else {
+    call(detail::read_once<DataType, ti::I>(
+        make_not_null(&get<Tags::MeshVelocity<DataType>>(*temps)),
+        mesh_velocity));
+  }
 }
 }  // namespace gh::time_derivative_kernels

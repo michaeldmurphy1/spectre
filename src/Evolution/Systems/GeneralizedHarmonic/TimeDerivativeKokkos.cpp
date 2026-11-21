@@ -111,6 +111,7 @@ struct DtPiKernel {
   }
 };
 
+template <bool HasMeshVelocity>
 struct DtPhiKernel {
   Arguments args;
   KOKKOS_FUNCTION void operator()(const size_t k) const {
@@ -120,7 +121,8 @@ struct DtPhiKernel {
         make_not_null(&temps), at(args.dt_phi), at(args.pi), at(args.phi),
         at(args.d_spacetime_metric), at(args.d_pi), at(args.d_phi),
         at(args.gamma2), at(args.lapse), at(args.shift),
-        at(args.inverse_spatial_metric));
+        at(args.inverse_spatial_metric),
+        mesh_velocity<HasMeshVelocity>(args, at));
   }
 };
 
@@ -140,7 +142,7 @@ void launch_kernels(const Kokkos::DefaultExecutionSpace& exec,
                        DtPiKernel<HasMeshVelocity>{.args = args});
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::dt_phi",
                        Kokkos::RangePolicy<>(exec, 0, total),
-                       DtPhiKernel{.args = args});
+                       DtPhiKernel<HasMeshVelocity>{.args = args});
 }
 }  // namespace
 

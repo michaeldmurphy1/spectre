@@ -26,6 +26,7 @@
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/StdArrayHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace {
@@ -74,7 +75,8 @@ Variables<argument_tags> make_arguments(
   return args;
 }
 
-// `gh::TimeDerivative` with the harmonic gauge
+// `gh::TimeDerivative` with the harmonic gauge, with the advection term that
+// the evolution loop adds for a moving mesh
 Variables<return_tags> apply_time_derivative(
     const Variables<argument_tags>& args, const bool moving_mesh) {
   const size_t num_points = args.number_of_grid_points();
@@ -100,6 +102,21 @@ Variables<return_tags> apply_time_derivative(
         inverse_jacobian,
         moving_mesh ? std::optional{get<MeshVelocity>(args)} : std::nullopt);
   }(Host::temporary_tags{});
+  if (moving_mesh) {
+    const auto& mesh_velocity = get<MeshVelocity>(args);
+    tmpl::for_each<return_tags>([&](auto dt_tag_v) {
+      using DtTag = tmpl::type_from<decltype(dt_tag_v)>;
+      auto& dt_var = get<DtTag>(result);
+      const auto& d_var = get<deriv<typename DtTag::tag>>(args);
+      for (size_t i = 0; i < dt_var.size(); ++i) {
+        const auto tensor_index = dt_var.get_tensor_index(i);
+        for (size_t j = 0; j < dim; ++j) {
+          dt_var[i] +=
+              mesh_velocity.get(j) * d_var.get(prepend(tensor_index, j));
+        }
+      }
+    });
+  }
   return result;
 }
 
@@ -142,7 +159,7 @@ Variables<return_tags> apply_kernels(
       make_not_null(&temps), make_not_null(&get<::Tags::dt<phi_tag>>(result)),
       pi, phi, get<deriv<spacetime_metric_tag>>(args), get<deriv<pi_tag>>(args),
       get<deriv<phi_tag>>(args), get<gh::Tags::ConstraintGamma2>(args), lapse,
-      shift, inverse_spatial_metric);
+      shift, inverse_spatial_metric, mesh_velocity);
   return result;
 }
 

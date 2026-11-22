@@ -96,6 +96,12 @@ if (SPECTRE_KOKKOS)
     PRIVATE
     USE_PATCHES=true
     )
+  # The observables of the patches on the device, in their own file
+  target_sources(
+    EvolveGhValenciaDivCleanPatches
+    PRIVATE
+    DeviceObservablesKokkos.cpp
+    )
   add_ghmhd_executable(
     "BnsPatches"
     "true"
@@ -105,6 +111,11 @@ if (SPECTRE_KOKKOS)
     EvolveGhValenciaDivCleanBnsPatches
     PRIVATE
     USE_PATCHES=true
+    )
+  target_sources(
+    EvolveGhValenciaDivCleanBnsPatches
+    PRIVATE
+    DeviceObservablesKokkos.cpp
     )
 endif()
 

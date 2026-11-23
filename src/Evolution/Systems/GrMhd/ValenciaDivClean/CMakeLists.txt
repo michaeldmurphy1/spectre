@@ -35,6 +35,7 @@ spectre_target_headers(
   ConservativeFromPrimitive.hpp
   ConservativeFromPrimitive.tpp
   FixConservatives.hpp
+  FixConservatives.tpp
   FixConservativesOnDeviceKokkos.hpp
   FixConservativesOnDeviceKokkos.tpp
   Flattener.hpp
@@ -83,6 +84,7 @@ target_link_libraries(
   Hydro
   Options
   RelativisticEulerSolutions
+  SubcellPatches
   Utilities
   VariableFixing
   PRIVATE
@@ -97,4 +99,5 @@ add_subdirectory(BoundaryCorrections)
 add_subdirectory(FdPatch)
 add_subdirectory(FiniteDifference)
 add_subdirectory(Instantiations)
+add_subdirectory(Patches)
 add_subdirectory(Subcell)

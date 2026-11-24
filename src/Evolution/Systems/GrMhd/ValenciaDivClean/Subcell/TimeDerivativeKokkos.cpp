@@ -121,7 +121,7 @@ template class TimeDerivativeOnDevice<BoundaryCorrections::Hll>;
       const ::fd::device::VolumeView& padded_ghost_variables,                  \
       const PatchVariables<evolved_tags_on_device>& evolved_variables,         \
       const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,         \
-      const PatchVariables<cell_spacetime_tags>& cell_spacetime_variables,     \
+      const CellSpacetimeViews& cell_spacetime,                                \
       const PatchVariables<                                                    \
           evolution::dg::subcell::fd_patch::inertial_face_tags>&               \
           face_geometry,                                                       \

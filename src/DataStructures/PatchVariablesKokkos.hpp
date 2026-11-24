@@ -193,6 +193,13 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
     return tuples::get<Tag>(patch.patch_views_);
   }
 
+  /// The `Tags::PatchView`s of all tensors, e.g. for interfaces that also
+  /// accept views of tensors in different batches
+  const tuples::TaggedTuple<::Tags::PatchView<Tags, Space>...>& patch_views()
+      const {
+    return patch_views_;
+  }
+
  private:
   storage_type storage_{};
   tuples::TaggedTuple<::Tags::PatchView<Tags, Space>...> patch_views_{};

@@ -43,7 +43,7 @@ struct EvolutionMetavars
       "Harmonic formulation\n"};
 };
 
-#ifdef SPECTRE_KOKKOS
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
 /// The metavariables of `EvolutionMetavars` with the FD elements evolved on the
 /// device in FD patches (`evolution::patches::PatchElementArray`, see
 /// `grmhd::GhValenciaDivClean::fd_patch::Patch` for what is supported). The DG
@@ -98,4 +98,4 @@ struct EvolutionMetavarsWithPatches
       "cleaning, coupled to a dynamic spacetime evolved with the Generalized "
       "Harmonic formulation, with all elements on the device in patches\n"};
 };
-#endif  // SPECTRE_KOKKOS
+#endif  // SPECTRE_KOKKOS and USE_PATCHES

@@ -55,16 +55,10 @@
 #include "Evolution/Initialization/DgDomain.hpp"
 #include "Evolution/Initialization/Evolution.hpp"
 #include "Evolution/Initialization/SetVariables.hpp"
-#include "Evolution/Patches/ActionsKokkos.hpp"
-#include "Evolution/Patches/EventActionsKokkos.hpp"
-#include "Evolution/Patches/PatchElementArray.hpp"
-#include "Evolution/Patches/SelfStartKokkos.hpp"
-#include "Evolution/Patches/SlabSize.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/AllSolutions.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryConditions/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/ComovingMagneticFieldMagnitude.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/InitializePatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Factory.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/RegisterDerivedWithCharm.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Tag.hpp"
@@ -188,6 +182,16 @@
 #include "Utilities/Functional.hpp"
 #include "Utilities/ProtocolHelpers.hpp"
 #include "Utilities/TMPL.hpp"
+
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
+#include "Evolution/DgSubcell/Patches/PatchTable.hpp"
+#include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/ElementCacheItems.hpp"
+#include "Evolution/Patches/EventActionsKokkos.hpp"
+#include "Evolution/Patches/PatchElementArray.hpp"
+#include "Evolution/Patches/SelfStartKokkos.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/InitializePatchKokkos.hpp"
+#endif  // SPECTRE_KOKKOS and USE_PATCHES
 
 /// \cond
 namespace Frame {
@@ -640,7 +644,46 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
         tmpl::map<tmpl::pair<dg_element_array_component, dg_registration_list>>;
   };
 
-#ifdef SPECTRE_KOKKOS
+  using component_list = tmpl::list<
+      observers::Observer<EvolutionMetavars>,
+      observers::ObserverWriter<EvolutionMetavars>,
+      intrp::InterpolationTarget<EvolutionMetavars, InterpolationTargetTags>...,
+      dg_element_array_component>;
+
+  using const_global_cache_tags = tmpl::push_back<
+      tmpl::conditional_t<
+          use_dg_subcell,
+          tmpl::list<
+              grmhd::ValenciaDivClean::fd::Tags::Reconstructor,
+              ::Tags::VariableFixer<grmhd::ValenciaDivClean::FixConservatives>,
+              grmhd::ValenciaDivClean::subcell::Tags::TciOptions>,
+          tmpl::list<>>,
+      grmhd::ValenciaDivClean::Tags::PrimitiveFromConservativeOptions,
+      equation_of_state_tag, initial_data_tag,
+      grmhd::ValenciaDivClean::Tags::ConstraintDampingParameter>;
+
+  static constexpr Options::String help{
+      "Evolve the Valencia formulation of the GRMHD system with divergence "
+      "cleaning.\n\n"};
+
+  static constexpr std::array<Parallel::Phase, 5> default_phase_order{
+      {Parallel::Phase::Initialization,
+       Parallel::Phase::InitializeTimeStepperHistory, Parallel::Phase::Register,
+       Parallel::Phase::Evolve, Parallel::Phase::Exit}};
+
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& /*p*/) {}
+};
+
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
+/// The metavariables of `EvolutionMetavars` with all elements evolved on the
+/// device in FD patches (`evolution::patches::PatchElementArray`, see
+/// `grmhd::ValenciaDivClean::fd_patch::Patch` for what is supported). There is
+/// no `DgElementArray`, and there are no DG patches, so every element must be
+/// FD for the whole evolution (see
+/// `evolution::dg::subcell::patches::patch_table`). The patches don't apply
+/// the parametrized deleptonization and don't run interpolation events.
+struct EvolutionMetavarsWithPatches : EvolutionMetavars<tmpl::list<>, false> {
   using patch_tag = grmhd::ValenciaDivClean::fd_patch::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
   using patch_step_actions = tmpl::list<
@@ -691,26 +734,11 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
                   Actions::MutateApply<AdvanceTime<>>,
                   evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
                       patch_tag>,
-                  // As for the DG elements, so that all elements halt for
-                  // phase changes (e.g. checkpoints) at the same slab
+                  // As for the elements of the `dg_element_array_component`,
+                  // so that all patches halt for phase changes (e.g.
+                  // checkpoints) at the same slab
                   PhaseControl::Actions::ExecutePhaseChange>>>>>;
-  using patch_table_tag =
-      tmpl::conditional_t<UseFdPatches,
-                          evolution::dg::subcell::patches::Tags::PatchTable<3>,
-                          void>;
-  // The DG elements and the patches agree on the slab size
-  using slab_size_reduction =
-      tmpl::conditional_t<UseFdPatches,
-                          evolution::patches::SlabSizeReduction<
-                              patch_component, dg_element_array_component>,
-                          void>;
-  using patch_components =
-      tmpl::conditional_t<UseFdPatches, tmpl::list<patch_component>,
-                          tmpl::list<>>;
-#else
-  static_assert(not UseFdPatches, "FD patches need Kokkos.");
-  using patch_components = tmpl::list<>;
-#endif  // SPECTRE_KOKKOS
+  using patch_table_tag = evolution::dg::subcell::patches::Tags::PatchTable<3>;
 
   // The patches register their elements with the observers themselves
   struct registration
@@ -718,30 +746,16 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
     using element_registrars = tmpl::map<>;
   };
 
-  using const_global_cache_tags = tmpl::push_back<
-      tmpl::conditional_t<
-          use_dg_subcell,
-          tmpl::list<
-              grmhd::ValenciaDivClean::fd::Tags::Reconstructor,
-              ::Tags::VariableFixer<grmhd::ValenciaDivClean::FixConservatives>,
-              grmhd::ValenciaDivClean::subcell::Tags::TciOptions>,
-          tmpl::list<>>,
-      grmhd::ValenciaDivClean::Tags::PrimitiveFromConservativeOptions,
-      equation_of_state_tag, initial_data_tag,
-      grmhd::ValenciaDivClean::Tags::ConstraintDampingParameter>;
+  using component_list =
+      tmpl::list<observers::Observer<EvolutionMetavarsWithPatches>,
+                 observers::ObserverWriter<EvolutionMetavarsWithPatches>,
+                 patch_component>;
 
   static constexpr Options::String help{
       "Evolve the Valencia formulation of the GRMHD system with divergence "
-      "cleaning.\n\n"};
-
-  static constexpr std::array<Parallel::Phase, 5> default_phase_order{
-      {Parallel::Phase::Initialization,
-       Parallel::Phase::InitializeTimeStepperHistory, Parallel::Phase::Register,
-       Parallel::Phase::Evolve, Parallel::Phase::Exit}};
-
-  // NOLINTNEXTLINE(google-runtime-references)
-  void pup(PUP::er& /*p*/) {}
+      "cleaning, with all elements on the device in FD patches.\n\n"};
 };
+#endif  // SPECTRE_KOKKOS and USE_PATCHES
 
 struct CenterOfStar : tt::ConformsTo<intrp::protocols::InterpolationTargetTag> {
   struct MaxOfScalar : db::SimpleTag {

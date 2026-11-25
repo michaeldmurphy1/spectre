@@ -589,16 +589,10 @@ different design.
   generic actions except for saving and restoring the variables, which the patch
   does with explicit deep copies. `TimeSteppers::DeviceHistory` deletes its copy
   operations for the same reason.
-- Charm++ reductions are over the elements of one array component, but some
-  reductions must include the `DgElementArray` and the patches, e.g. the new
-  slab
-  size of `Events::ChangeSlabSize`. The executable combines them by setting
-  `Metavariables::slab_size_reduction` to
-  `evolution::patches::SlabSizeReduction`: both components
-  reduce to the first patch, which combines the results and sends them to both.
-  Observations don't need this, since the observers already collect the
-  contributions of the elements (or of the first element of a patch for the
-  events it observes on the device) by their `ElementId`.
+- Reductions over all elements, e.g. the new slab size of
+  `Events::ChangeSlabSize` and the measurements of the control systems, are
+  Charm++ reductions over the patches: each patch contributes once for all its
+  elements.
 - Each Charm++ processing element has its own execution space instance (see
   `Parallel::device_execution_space`). Patches enqueue their kernels on it and
   fence it only before host code reads device data, e.g. before sending
@@ -616,7 +610,8 @@ different design.
 ## Current limitations
 
 Patches support global time stepping (Runge-Kutta and multistep time steppers
-with self start), analytic initial data, monotonised central and
+with self start), initial data evaluated at the grid points (analytic data and
+solutions, and SpEC or FUKA initial data), monotonised central and
 positivity-preserving adaptive-order reconstruction,
 the Rusanov and HLL boundary corrections (of the GRMHD variables, for
 GhValenciaDivClean), affine grid to inertial maps (and maps with a device
@@ -629,5 +624,5 @@ that are sums of Gaussians. Dense events are supported for `Completion`,
 the functions of time and switch the grid rotation like the elements, but they
 don't contribute to the measurements yet, which is an error. Patches don't
 support external boundary conditions, local time stepping, step size control
-by error estimates, interpolation, numerical initial data or events at
-cleanup yet. Anything unsupported is an error.
+by error estimates, interpolation, initial data from volume data files
+(`NumericInitialData`) or events at cleanup yet. Anything unsupported is an error.

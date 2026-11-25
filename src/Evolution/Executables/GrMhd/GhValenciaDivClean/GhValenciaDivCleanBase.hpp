@@ -1011,7 +1011,7 @@ struct GhValenciaDivCleanTemplateBase<
               tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
                          Parallel::Actions::TerminatePhase>>>>>;
 
-#ifdef SPECTRE_KOKKOS
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
   // The FD elements on the device in FD patches, for metavariables that set
   // `use_patches` (see `evolution::patches::PatchElementArray` and
   // `grmhd::GhValenciaDivClean::fd_patch::Patch`)
@@ -1131,7 +1131,7 @@ struct GhValenciaDivCleanTemplateBase<
                           patch_tag>,
                       Parallel::Actions::TerminatePhase>>,
               tmpl::list<>>>>>;
-#endif  // SPECTRE_KOKKOS
+#endif  // SPECTRE_KOKKOS and USE_PATCHES
 
   struct registration
       : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {

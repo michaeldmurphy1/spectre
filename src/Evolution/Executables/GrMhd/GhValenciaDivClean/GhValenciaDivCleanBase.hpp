@@ -256,6 +256,8 @@
 #if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
 #include "Evolution/DgSubcell/Patches/PatchTable.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/ElementCacheItems.hpp"
+#include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/RunOnZerothElement.hpp"
@@ -1033,19 +1035,10 @@ struct GhValenciaDivCleanTemplateBase<
                                                    TimeStepper, false, true>>,
                   grmhd::GhValenciaDivClean::fd_patch::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
-                  // The functions of time, as in the DataBox of the DG
-                  // elements (see `evolution::dg::Initialization::Domain`),
-                  // e.g. for triggers
-                  Initialization::Actions::AddComputeTags<
-                      tmpl::list<Parallel::Tags::FromGlobalCache<
-                          tmpl::conditional_t<
-                              use_control_systems,
-                              ::control_system::Tags::FunctionsOfTimeInitialize,
-                              ::domain::Tags::FunctionsOfTimeInitialize>,
-                          derived_metavars>>>,
-                  // As the DG elements, so that the patches have the
-                  // measurements of the control systems among their dense
-                  // triggers (which they don't run yet, see
+                  // As the elements of the `dg_element_array_component`, so
+                  // that the patches have the measurements of the control
+                  // systems among their dense triggers and contribute to them
+                  // (see
                   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
                   tmpl::conditional_t<
                       use_control_systems,

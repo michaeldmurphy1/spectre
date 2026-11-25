@@ -13,12 +13,18 @@ spectre_target_headers(
   CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
+  DeviceObservationsKokkos.hpp
+  ElementBoxesKokkos.hpp
+  EventActionsKokkos.hpp
+  EventsOnElements.hpp
   GridToInertial.hpp
   HostCopyKokkos.hpp
   InboxTags.hpp
   PatchElementArray.hpp
   PatchElementsKokkos.hpp
+  PatchState.hpp
   PatchTable.hpp
+  RunOnZerothElement.hpp
   SavedBatchesKokkos.hpp
   SelfStartKokkos.hpp
   Tags.hpp
@@ -29,6 +35,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   DeviceComputeTagsKokkos.cpp
+  DeviceObservationsKokkos.cpp
   GridToInertial.cpp
   PatchElementsKokkos.cpp
   PatchTable.cpp
@@ -39,6 +46,9 @@ target_link_libraries(
   PUBLIC
   DataStructures
   DomainStructure
+  Events
+  EventsAndTriggers
+  Observer
   ErrorHandling
   Parallel
   Spectral

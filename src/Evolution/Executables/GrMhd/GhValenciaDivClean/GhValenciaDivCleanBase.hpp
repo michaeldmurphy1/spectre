@@ -259,7 +259,6 @@
 #include "Evolution/Patches/ElementCacheItems.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
-#include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"

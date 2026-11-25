@@ -295,17 +295,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   if (patch_elements().has_external_faces()) {
     patch_elements().enqueue_boundary_data(
         exec, {flat(ghost_variables_), flat(evolved_variables)});
-    ValenciaDivClean::subcell::enqueue_rdmp_tci_data_on_device(
-        exec,
-        get<::Tags::PatchView<ValenciaDivClean::Tags::TildeD>>(
-            evolved_variables),
-        get<::Tags::PatchView<ValenciaDivClean::Tags::TildeYe>>(
-            evolved_variables),
-        get<::Tags::PatchView<ValenciaDivClean::Tags::TildeTau>>(
-            evolved_variables),
-        get<::Tags::PatchView<ValenciaDivClean::Tags::TildeB<>>>(
-            evolved_variables),
-        make_not_null(&rdmp_tci_data_buffers_));
   }
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
@@ -320,26 +309,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   }
   return patch_elements().boundary_data_to_send(
       next_time_step_id, tci_status_sent, integration_order);
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<patch_ns::OutgoingInitialRdmpData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_rdmp_data(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const EvolvedVariables& evolved_variables,
-    const PrimitiveVariables& /*primitives*/) const {
-  // As `ValenciaDivClean::subcell::SetInitialRdmpData` on the subcell grid
-  return patch_elements().initial_rdmp_data(
-      ValenciaDivClean::subcell::rdmp_tci_data_on_device(
-          exec,
-          get<::Tags::PatchView<ValenciaDivClean::Tags::TildeD>>(
-              evolved_variables),
-          get<::Tags::PatchView<ValenciaDivClean::Tags::TildeYe>>(
-              evolved_variables),
-          get<::Tags::PatchView<ValenciaDivClean::Tags::TildeTau>>(
-              evolved_variables),
-          get<::Tags::PatchView<ValenciaDivClean::Tags::TildeB<>>>(
-              evolved_variables)));
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

@@ -3,10 +3,46 @@
 
 Executable: EvolveGhValenciaDivCleanPatches
 Testing:
-  Check: parse;execute
-  Timeout: 120
+  Check: parse;compare_with_host
+  Timeout: 240
   Priority: Normal
   RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    InterpolationTargets:
+      BondiSachsInterpolation:
+        LMax: 16
+        Radius: [1]
+        Center: [0, 0, 0]
+        AngularOrdering: Cce
+    Cce:
+      BondiSachsOutputFilePrefix: BondiSachs
+    Interpolator:
+      Verbosity: Silent
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+    ResourceInfo:
+      Singletons: Auto
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
 
 ---
 

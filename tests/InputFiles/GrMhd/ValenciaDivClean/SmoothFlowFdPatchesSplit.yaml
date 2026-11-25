@@ -1,0 +1,277 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# SmoothFlowFdPatches.yaml with the elements split into patches of two
+# elements, which exchange boundary data with each other.
+
+Executable: EvolveValenciaDivCleanFdPatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 40
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    SpatialDiscretization:
+      DiscontinuousGalerkin:
+        Formulation: StrongInertial
+        Filtering:
+        - None:
+            BlocksToFilter: All
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+
+PhaseChangeAndTriggers:
+  - Trigger:
+      Slabs:
+       EvenlySpaced:
+         # Current implementation checks wallclock at these global syncs
+         Interval: 100
+         Offset: 0
+    PhaseChanges:
+      - CheckpointAndExitAfterWallclock:
+          WallclockHours: None
+
+DomainCreator:
+  AlignedLattice:
+    BlockBounds: [[-9.0, 0.0, 9.0], [-6.0, 6.0], [-6.0, 6.0]]
+    Distributions: [[], [], []]
+    SingularityPositions: [[], [], []]
+    InitialLevels: [2, 2, 0]
+    InitialGridPoints: [3, 3, 3]
+    RefinedLevels:
+    RefinedGridPoints:
+    BlocksToExclude:
+    BoundaryConditions: [Periodic, Periodic, Periodic]
+
+SpatialDiscretization:
+  BoundaryCorrection:
+    Rusanov:
+  DiscontinuousGalerkin:
+    Quadrature: GaussLobatto
+    OnlyDgBlocksAndGroups: []
+    NumberOfSubcellPoints: Auto
+    Subcell:
+      TroubledCellIndicator:
+        PerssonTci:
+          Exponent: 4.0
+          NumHighestModes: 1
+        RdmpTci:
+          Delta0: 1.0e-7
+          Epsilon: 1.0e-3
+        FdToDgTci:
+          NumberOfStepsBetweenTciCalls: 1
+          MinTciCallsAfterRollback: 1
+          MinimumClearTcis: 1
+        AlwaysUseSubcells: true
+        EnableExtensionDirections: false
+        UseHalo: false
+      SubcellToDgReconstructionMethod: DimByDim
+      FiniteDifferenceDerivativeOrder: 2
+      FdInterpolationOrder: 1
+    TciOptions:
+      MinimumValueOfD: 1.0e-20
+      MinimumValueOfYe: 1.0e-20
+      MinimumValueOfTildeTau: 1.0e-50
+      MagneticFieldCutoff: DoNotCheckMagneticField
+      AtmosphereDensity: 1.01e-15
+      SafetyFactorForB: 1.0e-12
+  SubcellSolver:
+    Reconstructor:
+      MonotonisedCentralPrim:
+        ReconstructRhoTimesTemperature: false
+
+InitialData:
+  SmoothFlow:
+    MeanVelocity: [0.1, 0.05, 0.02]
+    WaveVector: [0.3490658503988659, 0.5235987755982988, 0.5235987755982988]
+    Pressure: 1.0
+    AdiabaticIndex: 1.4
+    PerturbationSize: 0.2
+
+EquationOfState:
+  FromInitialData
+
+EvolutionSystem:
+  ValenciaDivClean:
+    DampingParameter: 1.0
+
+VariableFixing:
+  FixConservatives:
+    Enable: false # Only needed when not using Kastaun for recovery
+    CutoffD: &CutoffD 1.0e-12
+    MinimumValueOfD: &MinimumD 1.0e-12
+    CutoffYe: 0.0
+    MinimumValueOfYe: 0.0
+    SafetyFactorForB: 1.0e-12
+    SafetyFactorForS: 1.0e-12
+    SafetyFactorForSCutoffD: 1.0e-12
+    SafetyFactorForSSlope: 0.0
+    MagneticField: AssumeNonZero
+  FixToAtmosphere:
+    DensityOfAtmosphere: 1.0e-12
+    DensityCutoff: 1.0e-12
+    VelocityLimiting:
+      AtmosphereMaxVelocity: 0
+      NearAtmosphereMaxVelocity: 1.0e-4
+      AtmosphereDensityCutoff: 3.0e-12
+      TransitionDensityBound: 1.0e-11
+    KappaLimiting:
+      DensityLowerBound: 2.0e-11
+      EplisonKappaMinus: 1.0e-3
+      DensityUpperBound: 2.0e-10
+      EpsilonKappaMax: 0.01
+      LimitAboveDensityUpperBound: False
+      MinTemperature: FromEos
+
+PrimitiveFromConservative:
+  CutoffDForInversion: *CutoffD
+  DensityWhenSkippingInversion: *MinimumD
+  KastaunMaxLorentzFactor: 10.0
+
+Observers:
+  VolumeFileName: "SmoothFlowFdPatchesSplitVolume"
+  ReductionFileName: "SmoothFlowFdPatchesSplitReductions"
+
+EventsAndTriggersAtSlabs:
+  # The slab size is chosen over the patches
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [0]
+    Events:
+      - ChangeSlabSize:
+          DelayChange: 0
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.4
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 2
+          Offset: 2
+    Events:
+      - ChangeSlabSize:
+          DelayChange: 1
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.4
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: TildeD
+              NormType: Max
+              Components: Individual
+            - Name: TildeD
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeYe
+              NormType: Max
+              Components: Individual
+            - Name: TildeYe
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeTau
+              NormType: Max
+              Components: Individual
+            - Name: TildeTau
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeS
+              NormType: Max
+              Components: Individual
+            - Name: TildeS
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeB
+              NormType: Max
+              Components: Individual
+            - Name: TildeB
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildePhi
+              NormType: Max
+              Components: Individual
+            - Name: TildePhi
+              NormType: L2Norm
+              Components: Individual
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [5]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - TildeD
+            - TildeTau
+            - TildeS
+            - TildeB
+            - TildePhi
+            - RestMassDensity
+            - Pressure
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+EventsAndDenseTriggers:
+
+Patches:
+  MaxElementsPerPatch: 2
+  MaxElementsPerDgPatch: Auto
+  Partitions: Auto
+  DgPatches: false
+  ObserveOnDevice: true

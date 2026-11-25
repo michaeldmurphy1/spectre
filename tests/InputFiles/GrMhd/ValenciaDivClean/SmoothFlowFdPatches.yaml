@@ -6,10 +6,41 @@
 
 Executable: EvolveValenciaDivCleanFdPatches
 Testing:
-  Check: parse;execute
-  Timeout: 20
+  Check: parse;compare_with_host
+  Timeout: 40
   Priority: High
   RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    SpatialDiscretization:
+      DiscontinuousGalerkin:
+        Formulation: StrongInertial
+        Filtering:
+        - None:
+            BlocksToFilter: All
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
 
 ---
 
@@ -139,11 +170,38 @@ Observers:
   ReductionFileName: "SmoothFlowFdPatchesReductions"
 
 EventsAndTriggersAtSlabs:
+  # The slab size is chosen over the patches
   - Trigger:
       Slabs:
         Specified:
-          Values: [3]
+          Values: [0]
     Events:
+      - ChangeSlabSize:
+          DelayChange: 0
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.4
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 2
+          Offset: 2
+    Events:
+      - ChangeSlabSize:
+          DelayChange: 1
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.4
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
       - ObserveNorms:
           SubfileName: Norms
           BlocksToObserve: All
@@ -185,6 +243,11 @@ EventsAndTriggersAtSlabs:
             - Name: TildePhi
               NormType: L2Norm
               Components: Individual
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [5]
+    Events:
       - ObserveFields:
           SubfileName: VolumeData
           VariablesToObserve:

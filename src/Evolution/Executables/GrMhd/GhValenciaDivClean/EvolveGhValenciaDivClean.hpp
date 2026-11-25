@@ -50,10 +50,10 @@ struct EvolutionMetavars
 /// elements are evolved on the host as in `EvolutionMetavars`.
 ///
 /// With control systems, the patches wait for the functions of time as the
-/// elements do and switch the grid rotation if they hold the zeroth element,
-/// but they don't contribute to the measurements yet, which is an error at the
-/// first step after the self start (see
-/// `evolution::patches::Actions::RunEventsAndDenseTriggers`).
+/// elements do, switch the grid rotation if they hold the zeroth element, and
+/// contribute to the measurements (see
+/// `evolution::patches::Actions::RunEventsAndDenseTriggers`). Patches don't
+/// run interpolation events, so there are no interpolation targets.
 template <bool UseControlSystems, bool UseParametrizedDeleptonization,
           typename... InterpolationTargetTags>
 struct EvolutionMetavarsWithPatches
@@ -83,11 +83,15 @@ struct EvolutionMetavarsWithPatches
 
   using patch_component = typename base::patch_component;
   using patch_table_tag = evolution::dg::subcell::patches::Tags::PatchTable<3>;
-  // The DG elements and the patches agree on the slab size
-  using slab_size_reduction = evolution::patches::SlabSizeReduction<
-      patch_component, typename base::dg_element_array_component>;
-  using component_list =
-      tmpl::push_back<typename base::component_list, patch_component>;
+  // The boundary conditions on external boundaries that DG patches apply
+  using dg_patch_boundary_conditions =
+      grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::boundary_conditions;
+  using component_list = tmpl::flatten<tmpl::list<
+      observers::Observer<EvolutionMetavarsWithPatches>,
+      observers::ObserverWriter<EvolutionMetavarsWithPatches>,
+      control_system::control_components<EvolutionMetavarsWithPatches,
+                                         typename base::control_systems>,
+      patch_component>>;
 
   static constexpr Options::String help{
       "Evolve the Valencia formulation of the GRMHD system with divergence "

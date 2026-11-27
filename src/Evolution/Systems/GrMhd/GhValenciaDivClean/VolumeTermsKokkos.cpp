@@ -154,7 +154,7 @@ void VolumeTermsOnDevice::apply(
     const gsl::not_null<PatchVariables<subcell::dt_tags_on_device>*> dt_vars,
     const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
     const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
-    const PatchVariables<inverse_jacobian_tags>& inverse_jacobian,
+    const InverseJacobianView& inverse_jacobian,
     const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>& grid_coordinates,
     const std::optional<Batch<MeshVelocity>>& mesh_velocity,
     const std::optional<Batch<DivMeshVelocity>>& div_mesh_velocity,
@@ -176,7 +176,7 @@ void VolumeTermsOnDevice::apply(
 
   // 1. The derivatives of the GH variables
   partial_derivatives_.apply(exec, derivatives_.view(),
-                             evolved_variables.view(), inverse_jacobian.view());
+                             evolved_variables.view(), inverse_jacobian);
 
   // 2. The constraint damping parameters
   gh::constraint_gammas_on_device(
@@ -334,7 +334,7 @@ void VolumeTermsOnDevice::apply(
   // 9. The divergence of the fluxes, which is subtracted, and no GRMHD time
   // derivatives and fluxes in the atmosphere
   divergence_.apply(exec, divergences_.view(), fluxes_.view(),
-                    inverse_jacobian.view());
+                    inverse_jacobian);
   const auto dt = dt_vars->view();
   const auto divergences = divergences_.view();
   const size_t number_of_flux_components = fluxes_.view().extent(1);

@@ -138,6 +138,8 @@ void fixing_metric_on_device(
  * \param spacetime_metric the spacetime metric \f$g_{ab}\f$.
  * \param lapse the lapse computed from `spacetime_metric`.
  * \param shift the shift computed from `spacetime_metric`.
+ * \param skipped_elements empty, or whether each element is skipped, e.g.
+ * because its fluid isn't evolved (see `VolumeTermsOnDevice`).
  */
 void add_stress_energy_to_dt_pi_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
@@ -151,6 +153,7 @@ void add_stress_energy_to_dt_pi_on_device(
     const Batch<hydro::Tags::MagneticField<DataVector, 3>>& magnetic_field,
     const Batch<gr::Tags::SpacetimeMetric<DataVector, 3>>& spacetime_metric,
     const Batch<gr::Tags::Lapse<DataVector>>& lapse,
-    const Batch<gr::Tags::Shift<DataVector, 3>>& shift);
+    const Batch<gr::Tags::Shift<DataVector, 3>>& shift,
+    const Kokkos::View<const bool*>& skipped_elements = {});
 }  // namespace grmhd::GhValenciaDivClean::subcell
 #endif  // SPECTRE_KOKKOS

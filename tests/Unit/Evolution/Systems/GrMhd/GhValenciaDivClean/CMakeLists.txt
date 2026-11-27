@@ -41,6 +41,7 @@ if (SPECTRE_KOKKOS)
     Subcell/Test_CouplingKokkos.cpp
     Subcell/Test_PrimitiveGhostDataKokkos.cpp
     Subcell/Test_TimeDerivativeKokkos.cpp
+    Test_VolumeTermsKokkos.cpp
     )
 endif()
 

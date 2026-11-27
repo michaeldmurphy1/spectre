@@ -235,14 +235,19 @@ void add_stress_energy_to_dt_pi_on_device(
     const Batch<hydro::Tags::MagneticField<DataVector, 3>>& magnetic_field,
     const Batch<gr::Tags::SpacetimeMetric<DataVector, 3>>& spacetime_metric,
     const Batch<gr::Tags::Lapse<DataVector>>& lapse,
-    const Batch<gr::Tags::Shift<DataVector, 3>>& shift) {
+    const Batch<gr::Tags::Shift<DataVector, 3>>& shift,
+    const Kokkos::View<const bool*>& skipped_elements) {
   const size_t number_of_points = get<0, 0>(dt_pi).extent(0);
   const size_t number_of_elements = get<0, 0>(dt_pi).extent(1);
+  const bool skip_some = skipped_elements.extent(0) != 0;
   Kokkos::parallel_for(
       "grmhd::GhValenciaDivClean::subcell::"
       "add_stress_energy_to_dt_pi_on_device",
       policy(exec, number_of_points, number_of_elements),
       KOKKOS_LAMBDA(const size_t i, const size_t e) {
+        if (skip_some and skipped_elements(e)) {
+          return;
+        }
         const auto g = make_at_index(spacetime_metric, i, e);
         const auto alpha = make_at_index(lapse, i, e);
         const auto beta = make_at_index(shift, i, e);

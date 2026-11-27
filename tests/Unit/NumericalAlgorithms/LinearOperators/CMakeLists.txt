@@ -22,6 +22,12 @@ set(LIBRARY_SOURCES
   Test_WeakDivergence.cpp
   )
 
+if (SPECTRE_KOKKOS)
+  list(APPEND LIBRARY_SOURCES
+    Test_PartialDerivativesKokkos.cpp
+    )
+endif()
+
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")
 
 target_link_libraries(

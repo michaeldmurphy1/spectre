@@ -31,6 +31,7 @@ spectre_target_headers(
   PrimsAfterRollback.hpp
   ResizeAndComputePrimitives.hpp
   SetInitialRdmpData.hpp
+  SourcesOnDeviceKokkos.hpp
   Subcell.hpp
   SwapGrTags.hpp
   TciOnDgGrid.hpp

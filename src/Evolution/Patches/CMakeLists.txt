@@ -20,6 +20,7 @@ spectre_target_headers(
   GridToInertial.hpp
   HostCopyKokkos.hpp
   InboxTags.hpp
+  OutgoingBoundaryData.hpp
   PatchElementArray.hpp
   PatchElementsKokkos.hpp
   PatchState.hpp

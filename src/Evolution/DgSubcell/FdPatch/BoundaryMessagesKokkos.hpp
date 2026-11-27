@@ -11,6 +11,7 @@
 #include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
@@ -31,15 +32,7 @@ namespace evolution::dg::subcell::fd_patch {
 /// Boundary data that an element of a patch sends to a neighbor outside the
 /// patch
 template <size_t Dim>
-struct OutgoingBoundaryData {
-  ElementId<Dim> receiver;
-  /// Whether the receiver is a DG element or an element of another patch
-  bool receiver_is_dg;
-  /// The key of the data in the receiver's inbox: the direction from the
-  /// receiver to the sender in the receiver's frame, and the sender
-  DirectionalId<Dim> sender;
-  evolution::dg::BoundaryData<Dim> data;
-};
+using OutgoingBoundaryData = evolution::patches::OutgoingBoundaryData<Dim>;
 
 /*!
  * \brief Whether the `messages` for a time step hold the boundary data of all

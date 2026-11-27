@@ -39,6 +39,7 @@ target_link_libraries(
   ${LIBRARY}
   PUBLIC
   DataStructures
+  DgPatch
   DiscontinuousGalerkin
   DomainBoundaryConditions
   FiniteDifference
@@ -61,6 +62,7 @@ target_link_libraries(
 add_subdirectory(Actions)
 add_subdirectory(BoundaryConditions)
 add_subdirectory(BoundaryCorrections)
+add_subdirectory(DgPatch)
 add_subdirectory(FdPatch)
 add_subdirectory(FiniteDifference)
 add_subdirectory(Instantiations)

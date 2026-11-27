@@ -1,0 +1,354 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+
+#ifdef SPECTRE_KOKKOS
+#include <Kokkos_Profiling_ScopedRegion.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/DataVector.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.hpp"
+#include "Domain/Domain.hpp"
+#include "Domain/ElementMap.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/Element.hpp"
+#include "Domain/Structure/OrientationMap.hpp"
+#include "Domain/Structure/OrientationMapHelpers.hpp"
+#include "Domain/Structure/Side.hpp"
+#include "Domain/TagsTimeDependent.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
+#include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "Evolution/Patches/PatchTable.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/MortarHelpers.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Projection.hpp"
+#include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
+#include "Utilities/Algorithm.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+
+namespace evolution::dg::dg_patch {
+std::vector<Direction<3>> face_directions(const Mesh<3>& mesh) {
+  std::vector<Direction<3>> result{};
+  for (size_t d = 0; d < 3; ++d) {
+    const Spectral::Basis basis = mesh.basis(d);
+    // No boundaries in these directions
+    if (basis == Spectral::Basis::Fourier or
+        basis == Spectral::Basis::SphericalHarmonic or
+        (basis == Spectral::Basis::ZernikeB2 and d == 1)) {
+      continue;
+    }
+    switch (mesh.quadrature(d)) {
+      case Spectral::Quadrature::GaussLobatto:
+        result.emplace_back(d, Side::Lower);
+        result.emplace_back(d, Side::Upper);
+        break;
+      case Spectral::Quadrature::GaussRadauUpper:
+        result.emplace_back(d, Side::Upper);
+        break;
+      default:
+        ERROR("DG patches need grid points on the faces, which the mesh "
+              << mesh << " doesn't have in dimension " << d);
+    }
+  }
+  return result;
+}
+
+DgPatchElements::DgPatchElements(
+    const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
+    const evolution::patches::PatchTable<3>& patch_table, const size_t patch,
+    const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+    const double time, const ::domain::FunctionsOfTimeMap& functions_of_time)
+    : evolution::patches::PatchElements(
+          exec, domain, patch_table, patch, initial_refinement_levels,
+          evolution::patches::Method::DiscontinuousGalerkin),
+      geometry_(exec, element_maps(), dg_mesh()),
+      face_directions_(dg_patch::face_directions(dg_mesh())) {
+  const Mesh<3>& mesh = dg_mesh();
+  const size_t number_of_elements = this->number_of_elements();
+  const auto face_index = [this](const Direction<3>& direction) {
+    const auto it = alg::find(face_directions_, direction);
+    return it == face_directions_.end() ? face_directions_.size()
+                                        : static_cast<size_t>(std::distance(
+                                              face_directions_.begin(), it));
+  };
+  for (size_t face = 0; face < face_directions_.size(); ++face) {
+    const Direction<3>& direction = face_directions_[face];
+    const Mesh<2> face_mesh = mesh.slice_away(direction.dimension());
+    const size_t number_of_face_points = face_mesh.number_of_grid_points();
+    DeviceFaces device_faces{};
+    device_faces.neighbor_slot = Kokkos::View<int*>{
+        Kokkos::view_alloc(exec, "DgPatchElements neighbor slot"),
+        number_of_elements};
+    device_faces.neighbor_face = Kokkos::View<size_t*>{
+        Kokkos::view_alloc(exec, "DgPatchElements neighbor face"),
+        number_of_elements};
+    device_faces.neighbor_point = Kokkos::View<size_t**>{
+        Kokkos::view_alloc(exec, "DgPatchElements neighbor point"),
+        number_of_face_points, number_of_elements};
+    device_faces.on_device = Kokkos::View<bool*>{
+        Kokkos::view_alloc(exec, "DgPatchElements faces on device"),
+        number_of_elements};
+    const auto host_slot =
+        Kokkos::create_mirror_view(device_faces.neighbor_slot);
+    const auto host_face =
+        Kokkos::create_mirror_view(device_faces.neighbor_face);
+    const auto host_point =
+        Kokkos::create_mirror_view(device_faces.neighbor_point);
+    const auto host_on_device =
+        Kokkos::create_mirror_view(device_faces.on_device);
+    for (size_t slot = 0; slot < number_of_elements; ++slot) {
+      const Element<3>& element = elements()[slot];
+      host_slot(slot) = -1;
+      host_face(slot) = 0;
+      host_on_device(slot) = false;
+      if (element.external_boundaries().contains(direction)) {
+        host_faces_.emplace_back(slot, face);
+        continue;
+      }
+      if (not element.neighbors().contains(direction)) {
+        ERROR("The element " << element.id()
+                             << " has neither a neighbor nor an external "
+                                "boundary in the direction "
+                             << direction << " of its mesh " << mesh);
+      }
+      const auto& neighbors = element.neighbors().at(direction);
+      const ElementId<3>& neighbor_id = *neighbors.begin();
+      const auto location = patch_table.location(neighbor_id);
+      bool on_device = neighbors.size() == 1 and neighbors.are_conforming() and
+                       location.has_value() and location->patch == patch;
+      const OrientationMap<3>& orientation = neighbors.orientation(neighbor_id);
+      if (on_device) {
+        // No projection onto the mortar, as `internal_mortar_data` decides
+        const auto mortar_size = ::dg::mortar_size(
+            element.id(), neighbor_id, direction.dimension(), orientation);
+        const Direction<3> neighbor_direction =
+            orientation(direction).opposite();
+        const Mesh<2> neighbor_face_mesh = orient_mesh_on_slice(
+            mesh.slice_away(neighbor_direction.dimension()),
+            neighbor_direction.dimension(), orientation.inverse_map());
+        const Mesh<2> mortar_mesh =
+            ::dg::mortar_mesh(face_mesh, neighbor_face_mesh);
+        on_device = not Spectral::needs_projection(face_mesh, mortar_mesh,
+                                                   mortar_size) and
+                    face_index(neighbor_direction) < face_directions_.size();
+      }
+      if (not on_device) {
+        host_faces_.emplace_back(slot, face);
+        continue;
+      }
+      const size_t neighbor_slot = location->slot;
+      const Direction<3> neighbor_direction = orientation(direction).opposite();
+      // The neighbor's face points in our order, as the neighbor orients its
+      // data before sending it
+      const Element<3>& neighbor = elements()[neighbor_slot];
+      const OrientationMap<3>& neighbor_orientation =
+          neighbor.neighbors().at(neighbor_direction).orientation(element.id());
+      const Mesh<2> neighbor_face_mesh =
+          mesh.slice_away(neighbor_direction.dimension());
+      DataVector neighbor_points{neighbor_face_mesh.number_of_grid_points()};
+      for (size_t i = 0; i < neighbor_points.size(); ++i) {
+        neighbor_points[i] = static_cast<double>(i);
+      }
+      const DataVector oriented_points = orient_variables_on_slice(
+          neighbor_points, neighbor_face_mesh.extents(),
+          neighbor_direction.dimension(), neighbor_orientation);
+      ASSERT(oriented_points.size() == number_of_face_points,
+             "The oriented face of the neighbor has " << oriented_points.size()
+                                                      << " points instead of "
+                                                      << number_of_face_points);
+      host_slot(slot) = static_cast<int>(neighbor_slot);
+      host_face(slot) = face_index(neighbor_direction);
+      host_on_device(slot) = true;
+      for (size_t f = 0; f < number_of_face_points; ++f) {
+        host_point(f, slot) =
+            static_cast<size_t>(std::lround(oriented_points[f]));
+      }
+    }
+    Kokkos::deep_copy(exec, device_faces.neighbor_slot, host_slot);
+    Kokkos::deep_copy(exec, device_faces.neighbor_face, host_face);
+    Kokkos::deep_copy(exec, device_faces.neighbor_point, host_point);
+    Kokkos::deep_copy(exec, device_faces.on_device, host_on_device);
+    // The host mirrors are freed at the end of the iteration
+    exec.fence("evolution::dg::dg_patch::DgPatchElements");
+    device_faces_.push_back(std::move(device_faces));
+  }
+
+  // The host faces by direction
+  host_faces_in_direction_.resize(face_directions_.size());
+  for (size_t f = 0; f < host_faces_.size(); ++f) {
+    host_faces_in_direction_[host_faces_[f].second].host_faces.push_back(f);
+  }
+  for (auto& in_direction : host_faces_in_direction_) {
+    if (in_direction.host_faces.empty()) {
+      continue;
+    }
+    in_direction.slots = Kokkos::View<size_t*>{
+        Kokkos::view_alloc(exec, "DgPatchElements host face slots"),
+        in_direction.host_faces.size()};
+    const auto host_slots = Kokkos::create_mirror_view(in_direction.slots);
+    for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
+      host_slots(k) = host_faces_[in_direction.host_faces[k]].first;
+    }
+    Kokkos::deep_copy(exec, in_direction.slots, host_slots);
+    // The host mirror is freed at the end of the iteration
+    exec.fence("evolution::dg::dg_patch::DgPatchElements");
+  }
+  update_geometry(exec, time, functions_of_time);
+}
+
+void gather_elements(
+    const Kokkos::DefaultExecutionSpace& exec, const HostBatchView& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots) {
+  ASSERT(destination.extent(0) == source.extent(0) and
+             destination.extent(1) == source.extent(1) and
+             destination.extent(2) == slots.extent(0),
+         "The destination ("
+             << destination.extent(0) << " points, " << destination.extent(1)
+             << " components, " << destination.extent(2)
+             << " elements) doesn't fit the " << slots.extent(0)
+             << " slots of the source (" << source.extent(0) << " points, "
+             << source.extent(1) << " components)");
+  Kokkos::parallel_for(
+      "evolution::dg::dg_patch::gather_elements",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {destination.extent(0), destination.extent(1),
+           destination.extent(2)}),
+      KOKKOS_LAMBDA(const size_t i, const size_t c, const size_t k) {
+        destination(i, c, k) = source(i, c, slots(k));
+      });
+}
+
+void scatter_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const HostBatchView& source, const Kokkos::View<const size_t*>& slots) {
+  ASSERT(destination.extent(0) == source.extent(0) and
+             destination.extent(1) == source.extent(1) and
+             source.extent(2) == slots.extent(0),
+         "The source (" << source.extent(0) << " points, " << source.extent(1)
+                        << " components, " << source.extent(2)
+                        << " elements) doesn't fit the " << slots.extent(0)
+                        << " slots of the destination ("
+                        << destination.extent(0) << " points, "
+                        << destination.extent(1) << " components)");
+  Kokkos::parallel_for(
+      "evolution::dg::dg_patch::scatter_elements",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {source.extent(0), source.extent(1), source.extent(2)}),
+      KOKKOS_LAMBDA(const size_t i, const size_t c, const size_t k) {
+        destination(i, c, slots(k)) = source(i, c, k);
+      });
+}
+
+void DgPatchElements::update_geometry(
+    const Kokkos::DefaultExecutionSpace& exec, const double time,
+    const ::domain::FunctionsOfTimeMap& functions_of_time) {
+  std::optional<Kokkos::Profiling::ScopedRegion> region{};
+  region.emplace("dg_patch::DgPatchElements::update_device_maps");
+  update_device_maps(exec, time, functions_of_time);
+  region.emplace("dg_patch::Geometry::update");
+  geometry_.update(exec, device_maps(), mesh_is_moving());
+}
+
+auto DgPatchElements::host_inertial_geometry(
+    const size_t slot, const double time,
+    const ::domain::FunctionsOfTimeMap& functions_of_time) const
+    -> HostGeometry {
+  const auto logical_coordinates = ::logical_coordinates(dg_mesh());
+  const ElementMap<3, Frame::Grid>& element_map = element_maps()[slot];
+  const auto grid_coordinates = element_map(logical_coordinates);
+  const auto inverse_jacobian_logical_to_grid =
+      element_map.inv_jacobian(logical_coordinates);
+  const auto& grid_to_inertial = grid_to_inertial_map(slot);
+  // As `::domain::Tags::CoordinatesMeshVelocityAndJacobiansCompute`
+  std::optional<
+      std::tuple<tnsr::I<DataVector, 3, Frame::Inertial>,
+                 ::InverseJacobian<DataVector, 3, Frame::Grid, Frame::Inertial>,
+                 ::Jacobian<DataVector, 3, Frame::Grid, Frame::Inertial>,
+                 tnsr::I<DataVector, 3, Frame::Inertial>>>
+      grid_to_inertial_quantities{};
+  if (not grid_to_inertial.is_identity()) {
+    grid_to_inertial_quantities =
+        grid_to_inertial.coords_frame_velocity_jacobians(grid_coordinates, time,
+                                                         functions_of_time);
+  }
+  // The compute tags may refer to their arguments instead of copying them, so
+  // their results are copied into the `result`
+  tnsr::I<DataVector, 3, Frame::Inertial> inertial_coordinates{};
+  ::domain::Tags::InertialFromGridCoordinatesCompute<3>::function(
+      make_not_null(&inertial_coordinates), grid_coordinates,
+      grid_to_inertial_quantities);
+  ::InverseJacobian<DataVector, 3, Frame::ElementLogical, Frame::Inertial>
+      inverse_jacobian{};
+  ::domain::Tags::ElementToInertialInverseJacobian<3>::function(
+      make_not_null(&inverse_jacobian), inverse_jacobian_logical_to_grid,
+      grid_to_inertial_quantities);
+  HostGeometry result{dg_mesh().number_of_grid_points()};
+  get<::domain::Tags::Coordinates<3, Frame::Inertial>>(result) =
+      inertial_coordinates;
+  get<::domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                      Frame::Inertial>>(result) =
+      inverse_jacobian;
+  return result;
+}
+
+void DgPatchElements::gather_exterior(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& exterior,
+    const std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>&
+        packaged_data,
+    const size_t face) const {
+  ASSERT(packaged_data.size() == face_directions_.size() and
+             face_directions_.size() <= 6,
+         "Packaged data of " << packaged_data.size() << " faces instead of "
+                             << face_directions_.size());
+  Kokkos::Array<Kokkos::View<const double***, Kokkos::LayoutStride>, 6>
+      sources{};
+  for (size_t i = 0; i < packaged_data.size(); ++i) {
+    sources[i] = packaged_data[i];
+  }
+  const DeviceFaces& faces = device_faces_[face];
+  const auto neighbor_slot = faces.neighbor_slot;
+  const auto neighbor_face = faces.neighbor_face;
+  const auto neighbor_point = faces.neighbor_point;
+  const size_t number_of_face_points = exterior.extent(0);
+  const size_t number_of_components = exterior.extent(1);
+  const size_t number_of_elements = exterior.extent(2);
+  Kokkos::parallel_for(
+      "DgPatchElements::gather_exterior",
+      Kokkos::RangePolicy<>(exec, 0,
+                            number_of_face_points * number_of_elements),
+      KOKKOS_LAMBDA(const size_t k) {
+        const size_t f = k % number_of_face_points;
+        const size_t e = k / number_of_face_points;
+        const int slot = neighbor_slot(e);
+        if (slot < 0) {
+          return;
+        }
+        const auto& source = sources[neighbor_face(e)];
+        const size_t point = neighbor_point(f, e);
+        for (size_t c = 0; c < number_of_components; ++c) {
+          exterior(f, c, e) = source(point, c, static_cast<size_t>(slot));
+        }
+      });
+}
+}  // namespace evolution::dg::dg_patch
+#endif  // SPECTRE_KOKKOS

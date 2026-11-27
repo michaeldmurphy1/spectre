@@ -1,0 +1,201 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/Tensor/Tensor.hpp"
+#include "DataStructures/Variables.hpp"
+#include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Tags.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
+#include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/TMPL.hpp"
+
+#ifdef SPECTRE_KOKKOS
+/// \cond
+template <size_t Dim>
+class Domain;
+namespace evolution::patches {
+template <size_t Dim>
+class PatchTable;
+}  // namespace evolution::patches
+/// \endcond
+
+namespace evolution::dg::dg_patch {
+/*!
+ * \brief The directions in which the elements with the DG `mesh` have faces
+ * with grid points on them, i.e. where they exchange boundary corrections
+ * with their neighbors or have external boundaries.
+ *
+ * \details There are no faces in directions without boundaries (Fourier and
+ * spherical harmonic bases, and the angle of filled cylinders), and only an
+ * upper face in Gauss-Radau-upper directions. Directions with Gauss points
+ * have faces without grid points, which DG patches don't support (an error).
+ */
+std::vector<Direction<3>> face_directions(const Mesh<3>& mesh);
+
+/*!
+ * \brief The faces in one direction of the elements of a DG patch whose
+ * neighbor is in the same patch and conforming, so that the exterior data is
+ * the neighbor's packaged data at its face points, on the device.
+ *
+ * \details For element `e`, `neighbor_slot(e)` is the slot of the neighbor,
+ * or -1 if the face isn't such a face (see `DgPatchElements::host_faces()`).
+ * `neighbor_face(e)` is the index of the neighbor's face (in
+ * `DgPatchElements::face_directions()`), and `neighbor_point(f, e)` the
+ * neighbor's face point at the face point `f`, accounting for the
+ * orientation of the neighbor.
+ */
+struct DeviceFaces {
+  Kokkos::View<int*> neighbor_slot{};
+  Kokkos::View<size_t*> neighbor_face{};
+  Kokkos::View<size_t**> neighbor_point{};
+  /// Whether each element's face is one of these faces, as a mask for
+  /// kernels on the faces
+  Kokkos::View<bool*> on_device{};
+};
+
+/// Batch data on the host that the device reads and writes directly (pinned,
+/// device accessible), indexed by grid point, component and element
+using HostBatchView =
+    Kokkos::View<double***, Kokkos::LayoutLeft, Kokkos::SharedHostPinnedSpace>;
+
+/*!
+ * \brief Copy the elements `slots` of the batch `source` into the batch
+ * `destination`, whose element `k` is the element `slots(k)` of the `source`,
+ * enqueued on `exec`.
+ *
+ * \details The batches are indexed by grid point, component and element. The
+ * `destination` is host memory that the device writes directly, e.g. the data
+ * of the faces processed on the host.
+ */
+void gather_elements(
+    const Kokkos::DefaultExecutionSpace& exec, const HostBatchView& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots);
+
+/// The reverse of `gather_elements`: copy the element `k` of the `source`
+/// (host memory that the device reads directly) into the element `slots(k)`
+/// of the `destination`, enqueued on `exec`. The other elements of the
+/// `destination` are unchanged.
+void scatter_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const HostBatchView& source, const Kokkos::View<const size_t*>& slots);
+
+/*!
+ * \brief The elements of a DG patch: their maps (see
+ * `evolution::patches::PatchElements`), their geometry at the DG grid points,
+ * and their faces.
+ *
+ * \details All elements have the same DG mesh, so the same
+ * `face_directions()`. Each face is one of:
+ * - a face with a single conforming neighbor in the patch, without projection
+ *   onto the mortar: the exterior data is gathered from the neighbor's
+ *   packaged data on the device (`device_faces()`, `gather_exterior()`);
+ * - any other face (neighbors outside the patch, several or non-conforming
+ *   neighbors, mortars that need projections, external boundaries): the
+ *   `host_faces()`, whose data the patch exchanges and processes on the host,
+ *   as an element does (see the system's patch).
+ */
+class DgPatchElements : public evolution::patches::PatchElements {
+ public:
+  DgPatchElements() = default;
+  DgPatchElements(const DgPatchElements&) = delete;
+  DgPatchElements& operator=(const DgPatchElements&) = delete;
+  DgPatchElements(DgPatchElements&&) = default;
+  DgPatchElements& operator=(DgPatchElements&&) = default;
+  ~DgPatchElements() = default;
+
+  /// Set up the elements of the patch `patch` of `patch_table`, their faces,
+  /// and their geometry at the `time`
+  DgPatchElements(
+      const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
+      const evolution::patches::PatchTable<3>& patch_table, size_t patch,
+      const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+      double time, const ::domain::FunctionsOfTimeMap& functions_of_time);
+
+  /// The geometry of the elements at the last `update_geometry()`
+  const Geometry& geometry() const { return geometry_; }
+
+  /// Update the geometry to the `time` (see `Geometry::update()`). The maps
+  /// are copied to the device asynchronously, so the previous call's copy
+  /// must be done, e.g. because the patch waited for the device in between.
+  void update_geometry(const Kokkos::DefaultExecutionSpace& exec, double time,
+                       const ::domain::FunctionsOfTimeMap& functions_of_time);
+
+  /// The geometry on the host of an element, e.g. for its initial data
+  using HostGeometry =
+      Variables<tmpl::list<::domain::Tags::Coordinates<3, Frame::Inertial>,
+                           ::domain::Tags::InverseJacobian<
+                               3, Frame::ElementLogical, Frame::Inertial>>>;
+
+  /// The inertial coordinates and the inverse Jacobian from the logical to
+  /// the inertial frame at the DG grid points of the element in `slot` at the
+  /// `time`, computed on the host as the compute tags of an element compute
+  /// them (see `evolution::dg::Initialization::Domain`)
+  HostGeometry host_inertial_geometry(
+      size_t slot, double time,
+      const ::domain::FunctionsOfTimeMap& functions_of_time) const;
+
+  /// The directions of the faces of the elements (see `face_directions()`)
+  const std::vector<Direction<3>>& face_directions() const {
+    return face_directions_;
+  }
+
+  /// The faces in `face_directions()[face]` whose exterior data is gathered
+  /// on the device
+  const DeviceFaces& device_faces(const size_t face) const {
+    return device_faces_[face];
+  }
+
+  /// The faces processed on the host, as (slot, index in
+  /// `face_directions()`)
+  const std::vector<std::pair<size_t, size_t>>& host_faces() const {
+    return host_faces_;
+  }
+
+  /// The `host_faces()` in `face_directions()[face]`: their indices in
+  /// `host_faces()`, and the slots of their elements on the device (for
+  /// `gather_elements()` and `scatter_elements()`)
+  struct HostFacesInDirection {
+    std::vector<size_t> host_faces{};
+    Kokkos::View<size_t*> slots{};
+  };
+  const HostFacesInDirection& host_faces_in_direction(const size_t face) const {
+    return host_faces_in_direction_[face];
+  }
+
+  /*!
+   * \brief Gather the exterior data of the `device_faces()` in
+   * `face_directions()[face]` from the `packaged_data` of the faces in all
+   * directions (indexed as `face_directions()`, by face point, component and
+   * element), enqueued on `exec`.
+   *
+   * \details The `exterior` is indexed by face point, component and element.
+   * Entries of other faces are left unchanged.
+   */
+  void gather_exterior(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const Kokkos::View<double***, Kokkos::LayoutStride>& exterior,
+      const std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>&
+          packaged_data,
+      size_t face) const;
+
+ private:
+  Geometry geometry_{};
+  std::vector<Direction<3>> face_directions_{};
+  std::vector<DeviceFaces> device_faces_{};
+  std::vector<std::pair<size_t, size_t>> host_faces_{};
+  std::vector<HostFacesInDirection> host_faces_in_direction_{};
+};
+}  // namespace evolution::dg::dg_patch
+#endif  // SPECTRE_KOKKOS

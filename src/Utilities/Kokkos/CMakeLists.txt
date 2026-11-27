@@ -14,6 +14,7 @@ spectre_target_headers(
   KokkosCore.hpp
   KokkosMacros.hpp
   ScratchViewKokkos.hpp
+  Unroll.hpp
 )
 
 if(SPECTRE_KOKKOS)

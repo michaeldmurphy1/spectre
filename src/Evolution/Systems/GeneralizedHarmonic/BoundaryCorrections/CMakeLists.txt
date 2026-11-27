@@ -16,4 +16,5 @@ spectre_target_headers(
   Factory.hpp
   NamespaceDocs.hpp
   UpwindPenalty.hpp
+  UpwindPenalty.tpp
   )

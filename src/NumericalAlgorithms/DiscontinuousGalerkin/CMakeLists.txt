@@ -11,6 +11,7 @@ spectre_target_sources(
   ApplyMassMatrix.cpp
   Formulation.cpp
   InterpolateFromBoundary.cpp
+  LiftFluxKokkos.cpp
   LiftFromBoundary.cpp
   MetricIdentityJacobian.cpp
   MortarHelpers.cpp
@@ -26,6 +27,7 @@ spectre_target_headers(
   HasReceivedFromAllMortars.hpp
   InterpolateFromBoundary.hpp
   LiftFlux.hpp
+  LiftFluxKokkos.hpp
   LiftFromBoundary.hpp
   MetricIdentityJacobian.hpp
   MortarHelpers.hpp

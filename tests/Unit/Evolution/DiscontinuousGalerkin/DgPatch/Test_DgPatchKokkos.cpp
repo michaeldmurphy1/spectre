@@ -1,0 +1,412 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#include "Framework/TestingFramework.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/DataVector.hpp"
+#include "DataStructures/Tags/TempTensor.hpp"
+#include "DataStructures/Tensor/Tensor.hpp"
+#include "DataStructures/Variables.hpp"
+#include "Domain/Creators/Rectilinear.hpp"
+#include "Domain/Creators/RotatedBricks.hpp"
+#include "Domain/Creators/TimeDependence/UniformTranslation.hpp"
+#include "Domain/Domain.hpp"
+#include "Domain/ElementMap.hpp"
+#include "Domain/InertialGeometryKokkos.hpp"
+#include "Domain/Structure/CreateInitialMesh.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/Element.hpp"
+#include "Domain/Tags.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
+#include "Evolution/Patches/PatchTable.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Time/Slab.hpp"
+#include "Time/Time.hpp"
+#include "Time/TimeStepId.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/TMPL.hpp"
+
+namespace {
+using evolution::dg::dg_patch::DgPatchElements;
+using evolution::patches::PatchTable;
+
+// A boundary correction that is the difference of the data on both sides
+struct DifferenceCorrection {
+  using dg_package_field_tags = tmpl::list<::Tags::TempI<0, 3>>;
+  static void dg_boundary_terms(
+      const gsl::not_null<tnsr::I<DataVector, 3>*> correction,
+      const tnsr::I<DataVector, 3>& interior,
+      const tnsr::I<DataVector, 3>& exterior,
+      const dg::Formulation /*formulation*/) {
+    for (size_t i = 0; i < 3; ++i) {
+      correction->get(i) = interior.get(i) - exterior.get(i);
+    }
+  }
+};
+using CorrectedTags = tmpl::list<::Tags::TempI<1, 3>>;
+using HostFaces =
+    evolution::dg::dg_patch::HostFaces<DifferenceCorrection, CorrectedTags>;
+
+// The `RotatedBricks` domain with 8 blocks of different orientations and one
+// element per block, periodic
+domain::creators::RotatedBricks creator() {
+  return domain::creators::RotatedBricks{{{0.0, 0.0, 0.0}},
+                                         {{1.0, 1.0, 1.0}},
+                                         {{2.0, 2.0, 2.0}},
+                                         {{0, 0, 0}},
+                                         {{{{4, 4}}, {{4, 4}}, {{4, 4}}}},
+                                         {{true, true, true}},
+                                         nullptr};
+}
+
+// All elements in DG patches, at most `max_elements_per_patch` per patch
+PatchTable<3> table(const Domain<3>& domain,
+                    const domain::creators::RotatedBricks& domain_creator,
+                    const std::optional<size_t>& max_elements_per_patch) {
+  return PatchTable<3>{
+      domain.blocks(), domain_creator.initial_refinement_levels(),
+      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+        return PatchTable<3>::Kind{
+            .method = evolution::patches::Method::DiscontinuousGalerkin,
+            .dg_mesh = domain::create_initial_mesh(
+                domain_creator.initial_extents(), element,
+                Spectral::Basis::Legendre, Spectral::Quadrature::GaussLobatto)};
+      },
+      max_elements_per_patch};
+}
+
+// Periodic values at the points of an element, different in each component
+tnsr::I<DataVector, 3> values(const ElementMap<3, Frame::Grid>& element_map,
+                              const Mesh<3>& mesh) {
+  const auto coords = element_map(logical_coordinates(mesh));
+  tnsr::I<DataVector, 3> result{};
+  for (size_t i = 0; i < 3; ++i) {
+    result.get(i) =
+        sin(M_PI * coords.get(i) + 0.2 + 0.3 * static_cast<double>(i)) +
+        0.1 * cos(M_PI * coords.get((i + 1) % 3));
+  }
+  return result;
+}
+
+// The values on the face in `direction`
+tnsr::I<DataVector, 3> face_values(const tnsr::I<DataVector, 3>& volume_values,
+                                   const Mesh<3>& mesh,
+                                   const Direction<3>& direction) {
+  const size_t number_of_face_points =
+      mesh.slice_away(direction.dimension()).number_of_grid_points();
+  tnsr::I<DataVector, 3> result{number_of_face_points};
+  for (size_t f = 0; f < number_of_face_points; ++f) {
+    const size_t i =
+        dg::volume_point_on_face(mesh.extents(), direction.dimension(),
+                                 direction.side() == Side::Upper, f);
+    for (size_t c = 0; c < 3; ++c) {
+      result.get(c)[f] = volume_values.get(c)[i];
+    }
+  }
+  return result;
+}
+
+// With all elements in one patch, the exterior data that the device gathers
+// on each face is the neighbor's data at the same points
+void test_device_faces() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  const auto patch_table = table(domain, domain_creator, std::nullopt);
+  REQUIRE(patch_table.number_of_patches() == 1);
+  const Kokkos::DefaultExecutionSpace exec{};
+  const DgPatchElements elements{
+      exec, domain, patch_table, 0, domain_creator.initial_refinement_levels(),
+      0.0,  {}};
+  const Mesh<3>& mesh = elements.dg_mesh();
+  const size_t number_of_elements = elements.number_of_elements();
+  REQUIRE(number_of_elements == 8);
+  CHECK(elements.face_directions().size() == 6);
+  CHECK(elements.host_faces().empty());
+
+  // The data on each face of each element
+  std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>> packaged{};
+  std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> sources{};
+  std::vector<tnsr::I<DataVector, 3>> element_values{};
+  element_values.reserve(number_of_elements);
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    element_values.push_back(values(elements.element_maps()[slot], mesh));
+  }
+  for (const Direction<3>& direction : elements.face_directions()) {
+    const size_t number_of_face_points =
+        mesh.slice_away(direction.dimension()).number_of_grid_points();
+    const Kokkos::View<double***, Kokkos::LayoutLeft> face_data{
+        "face data", number_of_face_points, 3, number_of_elements};
+    const auto host_face_data = Kokkos::create_mirror_view(face_data);
+    for (size_t slot = 0; slot < number_of_elements; ++slot) {
+      const auto on_face = face_values(element_values[slot], mesh, direction);
+      for (size_t f = 0; f < number_of_face_points; ++f) {
+        for (size_t c = 0; c < 3; ++c) {
+          host_face_data(f, c, slot) = on_face.get(c)[f];
+        }
+      }
+    }
+    Kokkos::deep_copy(face_data, host_face_data);
+    packaged.push_back(face_data);
+    sources.emplace_back(face_data);
+  }
+  for (size_t face = 0; face < elements.face_directions().size(); ++face) {
+    CAPTURE(elements.face_directions()[face]);
+    const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
+        "exterior", packaged[face].extent(0), 3, number_of_elements};
+    elements.gather_exterior(exec, exterior, sources, face);
+    const auto host_exterior =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
+    const auto host_interior = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, packaged[face]);
+    const auto on_device = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, elements.device_faces(face).on_device);
+    for (size_t slot = 0; slot < number_of_elements; ++slot) {
+      CHECK(on_device(slot));
+      for (size_t f = 0; f < host_exterior.extent(0); ++f) {
+        for (size_t c = 0; c < 3; ++c) {
+          CHECK(host_exterior(f, c, slot) == approx(host_interior(f, c, slot)));
+        }
+      }
+    }
+  }
+}
+
+// With one element per patch, all faces are processed on the host, and the
+// neighbors' data that arrives is the data at the same points
+void test_host_faces() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  const auto patch_table = table(domain, domain_creator, 1);
+  const size_t number_of_patches = patch_table.number_of_patches();
+  REQUIRE(number_of_patches == 8);
+  const Kokkos::DefaultExecutionSpace exec{};
+  std::vector<DgPatchElements> elements{};
+  std::vector<HostFaces> host_faces{};
+  std::vector<std::vector<HostFaces::PackagedData>> packaged{};
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    elements.emplace_back(exec, domain, patch_table, patch,
+                          domain_creator.initial_refinement_levels(), 0.0,
+                          ::domain::FunctionsOfTimeMap{});
+    const auto& patch_elements = elements.back();
+    const Mesh<3>& mesh = patch_elements.dg_mesh();
+    REQUIRE(patch_elements.host_faces().size() == 6);
+    std::vector<std::pair<size_t, Direction<3>>> faces{};
+    std::vector<HostFaces::PackagedData> patch_packaged{};
+    const auto element_values = values(patch_elements.element_maps()[0], mesh);
+    for (const auto& [slot, face] : patch_elements.host_faces()) {
+      const Direction<3>& direction = patch_elements.face_directions()[face];
+      faces.emplace_back(slot, direction);
+      auto& data = patch_packaged.emplace_back(
+          mesh.slice_away(direction.dimension()).number_of_grid_points());
+      get<::Tags::TempI<0, 3>>(data) =
+          face_values(element_values, mesh, direction);
+    }
+    host_faces.emplace_back(domain, patch_table, patch_elements.elements(),
+                            mesh, faces, domain_creator.initial_extents(),
+                            Spectral::Quadrature::GaussLobatto);
+    packaged.push_back(std::move(patch_packaged));
+  }
+
+  // The messages of all patches, routed to the patches of their receivers
+  std::vector<HostFaces::Messages> received(number_of_patches);
+  const TimeStepId next_time_step_id{true, 0, Time{Slab{0.0, 1.0}, {1, 2}}};
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    for (auto& message :
+         host_faces[patch].messages(packaged[patch], next_time_step_id, 2)) {
+      CHECK_FALSE(message.receiver_is_dg);
+      CHECK(message.data.validity_range == next_time_step_id);
+      CHECK(message.data.integration_order == 2);
+      CHECK(message.data.tci_status == 0);
+      CHECK_FALSE(message.data.ghost_cell_data.has_value());
+      CHECK(message.data.volume_mesh_ghost_cell_data ==
+            elements[patch].dg_mesh());
+      const size_t receiver_patch =
+          patch_table.location(message.receiver)->patch;
+      received[receiver_patch].emplace_back(message.receiver, message.sender,
+                                            std::move(message.data));
+    }
+  }
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    CAPTURE(patch);
+    CHECK(received[patch].size() == 6);
+    CHECK(host_faces[patch].received_all(received[patch]));
+    auto missing = received[patch];
+    missing.pop_back();
+    CHECK_FALSE(host_faces[patch].received_all(missing));
+    // The right number of messages, but one neighbor's twice
+    auto twice = missing;
+    twice.push_back(missing.front());
+    CHECK(host_faces[patch].received_all(twice));
+    CHECK_THROWS_WITH(host_faces[patch].receive(std::move(twice)),
+                      Catch::Matchers::ContainsSubstring("twice"));
+    host_faces[patch].receive(std::move(received[patch]));
+    std::vector<HostFaces::Corrections> corrections{};
+    host_faces[patch].boundary_corrections(
+        make_not_null(&corrections), packaged[patch], DifferenceCorrection{});
+    REQUIRE(corrections.size() == 6);
+    for (const auto& face_corrections : corrections) {
+      for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
+        CHECK(max(abs(component)) < 1.0e-14);
+      }
+    }
+  }
+}
+
+// The geometry on the host of the elements of a translating brick is that on
+// the device, and the translated grid
+void test_host_geometry() {
+  const std::array<double, 3> velocity{{0.3, -0.2, 0.5}};
+  const domain::creators::Brick domain_creator{
+      {{0.0, 0.0, 0.0}},
+      {{1.0, 2.0, 1.0}},
+      {{1, 0, 1}},
+      {{4, 5, 3}},
+      {{true, true, true}},
+      {},
+      std::make_unique<
+          domain::creators::time_dependence::UniformTranslation<3>>(0.0,
+                                                                    velocity)};
+  const auto domain = domain_creator.create_domain();
+  const auto functions_of_time = domain_creator.functions_of_time();
+  const PatchTable<3> patch_table{
+      domain.blocks(), domain_creator.initial_refinement_levels(),
+      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+        return PatchTable<3>::Kind{
+            .method = evolution::patches::Method::DiscontinuousGalerkin,
+            .dg_mesh = domain::create_initial_mesh(
+                domain_creator.initial_extents(), element,
+                Spectral::Basis::Legendre, Spectral::Quadrature::GaussLobatto)};
+      }};
+  const double time = 0.7;
+  const Kokkos::DefaultExecutionSpace exec{};
+  const DgPatchElements elements{exec,
+                                 domain,
+                                 patch_table,
+                                 0,
+                                 domain_creator.initial_refinement_levels(),
+                                 time,
+                                 functions_of_time};
+  REQUIRE(elements.number_of_elements() == 4);
+  REQUIRE(elements.mesh_is_moving());
+  using tags = domain::inertial_geometry_tags<3, true>;
+  PatchVariables<tags, Kokkos::HostSpace> device_geometry{
+      Kokkos::DefaultHostExecutionSpace{},
+      elements.dg_mesh().number_of_grid_points(), 4};
+  deep_copy(exec, make_not_null(&device_geometry),
+            elements.geometry().inertial());
+  exec.fence();
+  for (size_t slot = 0; slot < 4; ++slot) {
+    CAPTURE(slot);
+    const auto host_geometry =
+        elements.host_inertial_geometry(slot, time, functions_of_time);
+    Variables<tags> on_device{};
+    set_data_ref_to_element(make_not_null(&on_device), device_geometry, slot);
+    const auto& coords =
+        get<domain::Tags::Coordinates<3, Frame::Inertial>>(host_geometry);
+    CHECK_ITERABLE_APPROX(
+        coords,
+        (get<domain::Tags::Coordinates<3, Frame::Inertial>>(on_device)));
+    using inverse_jacobian_tag =
+        domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                      Frame::Inertial>;
+    CHECK_ITERABLE_APPROX(get<inverse_jacobian_tag>(host_geometry),
+                          get<inverse_jacobian_tag>(on_device));
+    const auto grid_coords =
+        elements.element_maps()[slot](logical_coordinates(elements.dg_mesh()));
+    for (size_t i = 0; i < 3; ++i) {
+      CHECK_ITERABLE_APPROX(
+          coords.get(i),
+          DataVector(grid_coords.get(i) + gsl::at(velocity, i) * time));
+    }
+  }
+}
+
+// The data of chosen elements copied to and from host memory, and the faces
+// processed on the host grouped by direction
+void test_gather_and_scatter() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  // One element per patch, so all faces are processed on the host
+  const auto patch_table = table(domain, domain_creator, 1);
+  const Kokkos::DefaultExecutionSpace exec{};
+  const DgPatchElements elements{
+      exec, domain, patch_table, 0, domain_creator.initial_refinement_levels(),
+      0.0,  {}};
+  REQUIRE(elements.host_faces().size() == 6);
+  for (size_t face = 0; face < elements.face_directions().size(); ++face) {
+    const auto& in_direction = elements.host_faces_in_direction(face);
+    REQUIRE(in_direction.host_faces.size() == 1);
+    CHECK(elements.host_faces()[in_direction.host_faces[0]] ==
+          std::pair<size_t, size_t>{0, face});
+    CHECK(Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                              in_direction.slots)(0) == 0);
+  }
+
+  // Gather elements 3 and 1 of 4, and scatter them back to 0 and 2
+  const size_t points = 5;
+  const size_t components = 3;
+  const Kokkos::View<double***, Kokkos::LayoutLeft> source{"source", points,
+                                                           components, 4};
+  const auto host_source = Kokkos::create_mirror_view(source);
+  for (size_t i = 0; i < points; ++i) {
+    for (size_t c = 0; c < components; ++c) {
+      for (size_t e = 0; e < 4; ++e) {
+        host_source(i, c, e) = static_cast<double>(100 * e + 10 * c + i);
+      }
+    }
+  }
+  Kokkos::deep_copy(source, host_source);
+  const Kokkos::View<size_t*> slots{"slots", 2};
+  const auto host_slots = Kokkos::create_mirror_view(slots);
+  host_slots(0) = 3;
+  host_slots(1) = 1;
+  Kokkos::deep_copy(slots, host_slots);
+  const evolution::dg::dg_patch::HostBatchView gathered{"gathered", points,
+                                                        components, 2};
+  evolution::dg::dg_patch::gather_elements(exec, gathered, source, slots);
+  exec.fence();
+  for (size_t i = 0; i < points; ++i) {
+    for (size_t c = 0; c < components; ++c) {
+      CHECK(gathered(i, c, 0) == host_source(i, c, 3));
+      CHECK(gathered(i, c, 1) == host_source(i, c, 1));
+    }
+  }
+  host_slots(0) = 0;
+  host_slots(1) = 2;
+  Kokkos::deep_copy(slots, host_slots);
+  evolution::dg::dg_patch::scatter_elements(exec, source, gathered, slots);
+  Kokkos::deep_copy(host_source, source);
+  for (size_t i = 0; i < points; ++i) {
+    for (size_t c = 0; c < components; ++c) {
+      CHECK(host_source(i, c, 0) == static_cast<double>(300 + 10 * c + i));
+      CHECK(host_source(i, c, 1) == static_cast<double>(100 + 10 * c + i));
+      CHECK(host_source(i, c, 2) == static_cast<double>(100 + 10 * c + i));
+      CHECK(host_source(i, c, 3) == static_cast<double>(300 + 10 * c + i));
+    }
+  }
+}
+}  // namespace
+
+SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
+  test_device_faces();
+  test_host_faces();
+  test_host_geometry();
+  test_gather_and_scatter();
+}

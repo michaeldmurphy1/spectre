@@ -51,6 +51,7 @@ spectre_target_sources(
   )
 
 add_subdirectory(Actions)
+add_subdirectory(DgPatch)
 add_subdirectory(EqualRateLts)
 add_subdirectory(Initialization)
 add_subdirectory(Limiters)

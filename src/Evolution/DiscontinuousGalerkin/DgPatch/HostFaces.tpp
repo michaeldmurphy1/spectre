@@ -1,0 +1,442 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+
+#include <Kokkos_Profiling_ScopedRegion.hpp>
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/DataVector.hpp"
+#include "DataStructures/Variables.hpp"
+#include "Domain/Domain.hpp"
+#include "Domain/Structure/CreateInitialMesh.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/DirectionalId.hpp"
+#include "Domain/Structure/DirectionalIdMap.hpp"
+#include "Domain/Structure/Element.hpp"
+#include "Domain/Structure/ElementId.hpp"
+#include "Domain/Structure/OrientationMapHelpers.hpp"
+#include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
+#include "Evolution/DiscontinuousGalerkin/Initialization/Mortars.hpp"
+#include "Evolution/DiscontinuousGalerkin/InterfaceDataPolicy.hpp"
+#include "Evolution/DiscontinuousGalerkin/InterpolatedBoundaryData.hpp"
+#include "Evolution/DiscontinuousGalerkin/MortarData.hpp"
+#include "Evolution/DiscontinuousGalerkin/MortarInfo.hpp"
+#include "Evolution/Patches/PatchTable.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/MortarHelpers.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Projection.hpp"
+#include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Time/TimeStepId.hpp"
+#include "Utilities/Algorithm.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/TMPL.hpp"
+
+namespace evolution::dg::dg_patch {
+namespace HostFaces_detail {
+// The values of `variables` as a `DataVector` that owns them
+template <typename Tags>
+DataVector to_data_vector(const Variables<Tags>& variables) {
+  DataVector result(variables.size());
+  std::copy(variables.data(), variables.data() + variables.size(),
+            result.begin());
+  return result;
+}
+}  // namespace HostFaces_detail
+
+template <typename BoundaryCorrection, typename EvolvedTags>
+HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
+    const Domain<3>& domain,
+    const evolution::patches::PatchTable<3>& patch_table,
+    const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
+    const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
+    const std::vector<std::array<size_t, 3>>& initial_extents,
+    const Spectral::Quadrature quadrature)
+    : mesh_(mesh) {
+  const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
+  for (const auto& [slot, direction] : host_faces) {
+    const Element<3>& element = elements[slot];
+    if (element.external_boundaries().contains(direction)) {
+      ERROR("DG patches don't support external boundaries yet, but the element "
+            << element.id() << " has one in the direction " << direction);
+    }
+    // The neighbor meshes and the mortars of the element, as
+    // `Initialization::Domain` and `Initialization::Mortars` set them up
+    ::dg::MortarMap<3, Mesh<3>> neighbor_meshes{};
+    for (const auto& [neighbor_direction, neighbors] : element.neighbors()) {
+      for (const auto& neighbor : neighbors) {
+        const auto& neighbor_block = domain.blocks()[neighbor.block_id()];
+        if (neighbors.are_conforming()) {
+          neighbor_meshes.emplace(
+              DirectionalId<3>{neighbor_direction, neighbor},
+              neighbors.orientation(neighbor).inverse_map()(
+                  ::domain::create_initial_mesh(initial_extents, neighbor_block,
+                                                neighbor, i1_basis,
+                                                quadrature)));
+        } else if (element.face_types().at(neighbor_direction) ==
+                   ::domain::FaceType::SingleNonconforming) {
+          neighbor_meshes.emplace(
+              DirectionalId<3>{neighbor_direction, neighbor},
+              ::domain::create_initial_mesh(initial_extents, neighbor_block,
+                                            neighbor, i1_basis, quadrature));
+        }
+      }
+    }
+    auto mortar_infos = evolution::dg::Initialization::detail::mortar_infos(
+        domain, element, mesh, neighbor_meshes, LtsMode::Off);
+    const auto mortar_meshes =
+        std::get<0>(evolution::dg::Initialization::detail::mortars_apply_impl(
+            element, TimeStepId{}, mesh, neighbor_meshes));
+
+    Face face{};
+    face.slot = slot;
+    face.element_id = element.id();
+    face.direction = direction;
+    face.face_mesh = mesh.on_interface(direction.dimension());
+    const auto& neighbors = element.neighbors().at(direction);
+    face.multiple_nonconforming =
+        neighbors.size() > 1 and not neighbors.are_conforming();
+    const auto add_mortar = [&](const ElementId<3>& neighbor,
+                                const ElementId<3>& mortar_element) {
+      Mortar mortar{};
+      mortar.id = DirectionalId<3>{direction, mortar_element};
+      mortar.neighbor = neighbor;
+      mortar.orientation = neighbors.orientation(neighbor);
+      mortar.info = std::move(mortar_infos.at(mortar.id));
+      mortar.mortar_mesh = mortar_meshes.at(mortar.id);
+      mortar.needs_projection =
+          not face.multiple_nonconforming and
+          mortar.info.interface_data_policy() !=
+              InterfaceDataPolicy::NonconformingSelfInterpolates and
+          Spectral::needs_projection(face.face_mesh, mortar.mortar_mesh,
+                                     mortar.info.mortar_size());
+      const auto location = patch_table.location(neighbor);
+      mortar.neighbor_is_dg = not location.has_value();
+      face.mortars.push_back(std::move(mortar));
+    };
+    if (face.multiple_nonconforming) {
+      add_mortar(*neighbors.begin(), element.id());
+      for (const auto& neighbor : neighbors) {
+        face.neighbors.push_back(neighbor);
+        face.neighbor_orientations.push_back(neighbors.orientation(neighbor));
+        face.neighbors_are_dg.push_back(
+            not patch_table.location(neighbor).has_value());
+      }
+      face.neighbors_received.resize(face.neighbors.size(), false);
+      number_of_messages_ += face.neighbors.size();
+    } else {
+      for (const auto& neighbor : neighbors) {
+        add_mortar(neighbor, neighbor);
+      }
+      number_of_messages_ += face.mortars.size();
+    }
+    for (const Mortar& mortar : face.mortars) {
+      if (mortar.info.time_stepping_policy() != LtsMode::Off) {
+        ERROR("DG patches only support global time stepping, but the mortar "
+              << mortar.id << " has the time stepping policy "
+              << mortar.info.time_stepping_policy());
+      }
+    }
+    face_indices_.emplace(DirectionalId<3>{direction, element.id()},
+                          faces_.size());
+    faces_.push_back(std::move(face));
+  }
+}
+
+template <typename BoundaryCorrection, typename EvolvedTags>
+std::vector<evolution::patches::OutgoingBoundaryData<3>>
+HostFaces<BoundaryCorrection, EvolvedTags>::messages(
+    const std::vector<PackagedData>& packaged_data,
+    const TimeStepId& next_time_step_id, const size_t integration_order) const {
+  ASSERT(packaged_data.size() == faces_.size(),
+         "Got the packaged data of " << packaged_data.size()
+                                     << " faces instead of " << faces_.size());
+  std::vector<evolution::patches::OutgoingBoundaryData<3>> result{};
+  // Elements of DG patches can't use FD: no ghost data, TCI status 0
+  constexpr int tci_status = 0;
+  for (size_t f = 0; f < faces_.size(); ++f) {
+    const Face& face = faces_[f];
+    const Direction<3>& direction = face.direction;
+    const auto send = [&](const ElementId<3>& neighbor, const bool is_dg,
+                          const OrientationMap<3>& orientation,
+                          evolution::dg::BoundaryData<3> data) {
+      // As `send_data_for_fluxes`
+      result.push_back(
+          {neighbor, is_dg,
+           DirectionalId<3>{orientation(direction.opposite()), face.element_id},
+           std::move(data)});
+    };
+    if (face.multiple_nonconforming) {
+      const Mortar& mortar = face.mortars.front();
+      for (size_t n = 0; n < face.neighbors.size(); ++n) {
+        send(face.neighbors[n], face.neighbors_are_dg[n],
+             face.neighbor_orientations[n],
+             evolution::dg::BoundaryData<3>{
+                 mesh_, mesh_, mortar.mortar_mesh, std::nullopt,
+                 HostFaces_detail::to_data_vector(packaged_data[f]),
+                 next_time_step_id, tci_status, integration_order,
+                 std::nullopt});
+      }
+      continue;
+    }
+    for (const Mortar& mortar : face.mortars) {
+      Mesh<3> volume_mesh_for_neighbor = mesh_;
+      Mesh<2> mortar_mesh_for_neighbor = mortar.mortar_mesh;
+      DataVector data{};
+      std::optional<InterpolatedBoundaryData<3>> interpolated_boundary_data{};
+      // The packaged data on the mortar, as `internal_mortar_data`
+      std::optional<PackagedData> projected{};
+      if (mortar.needs_projection) {
+        projected = ::dg::project_to_mortar(packaged_data[f], face.face_mesh,
+                                            mortar.mortar_mesh,
+                                            mortar.info.mortar_size());
+      }
+      const PackagedData& mortar_data =
+          projected.has_value() ? *projected : packaged_data[f];
+      switch (mortar.info.interface_data_policy()) {
+        case InterfaceDataPolicy::CopyProject:
+          data = HostFaces_detail::to_data_vector(mortar_data);
+          break;
+        case InterfaceDataPolicy::OrientCopyProject:
+          volume_mesh_for_neighbor = mortar.orientation(mesh_);
+          mortar_mesh_for_neighbor = orient_mesh_on_slice(
+              mortar.mortar_mesh, direction.dimension(), mortar.orientation);
+          // Oriented into the message's data without another copy
+          data = DataVector{mortar_data.size()};
+          orient_variables_on_slice(
+              make_not_null(&data),
+              // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+              DataVector{const_cast<double*>(mortar_data.data()),
+                         mortar_data.size()},
+              mortar.mortar_mesh.extents(), direction.dimension(),
+              mortar.orientation);
+          break;
+        case InterfaceDataPolicy::NonconformingSelfInterpolates: {
+          data = HostFaces_detail::to_data_vector(packaged_data[f]);
+          const auto& interpolator = mortar.info.interpolator().value();
+          interpolated_boundary_data = InterpolatedBoundaryData<3>{
+              {.data = interpolator.interpolate_to_neighbor(data),
+               .target_mesh = interpolator.neighbor_mortar_mesh(),
+               .offsets = interpolator.interpolated_neighbor_data_offsets()}};
+          break;
+        }
+        default:
+          ERROR("Unexpected InterfaceDataPolicy "
+                << mortar.info.interface_data_policy() << " of the mortar "
+                << mortar.id);
+      }
+      send(mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
+           evolution::dg::BoundaryData<3>{
+               volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
+               std::nullopt, std::move(data), next_time_step_id, tci_status,
+               integration_order, std::move(interpolated_boundary_data)});
+    }
+  }
+  return result;
+}
+
+template <typename BoundaryCorrection, typename EvolvedTags>
+void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
+  constexpr size_t number_of_components =
+      PackagedData::number_of_independent_components;
+  if (messages.size() != number_of_messages_) {
+    ERROR("Got " << messages.size() << " messages instead of one from each of "
+                 << number_of_messages_ << " neighbors of the faces");
+  }
+  // How many neighbors contribute to each point of the faces with multiple
+  // non-conforming neighbors
+  std::vector<std::vector<size_t>> contributors(faces_.size());
+  for (size_t f = 0; f < faces_.size(); ++f) {
+    Face& face = faces_[f];
+    if (face.multiple_nonconforming) {
+      const size_t number_of_points = face.face_mesh.number_of_grid_points();
+      face.mortars.front().neighbor_data =
+          DataVector{number_of_points * number_of_components, 0.0};
+      contributors[f].assign(number_of_points, 0);
+      face.neighbors_received.assign(face.neighbors.size(), false);
+    } else {
+      for (Mortar& mortar : face.mortars) {
+        mortar.received = false;
+      }
+    }
+  }
+  for (auto& [receiver, sender, data] : messages) {
+    const auto face_index =
+        face_indices_.find(DirectionalId<3>{sender.direction(), receiver});
+    if (face_index == face_indices_.end()) {
+      ERROR("Got boundary data from " << sender << " for " << receiver
+                                      << ", which has no such face");
+    }
+    const size_t f = face_index->second;
+    Face& face = faces_[f];
+    // As `receive_boundary_data`
+    if (face.multiple_nonconforming) {
+      const auto neighbor_it = alg::find(face.neighbors, sender.id());
+      if (neighbor_it == face.neighbors.end()) {
+        ERROR("Got boundary data from " << sender << " for " << receiver
+                                        << ", which has no such neighbor");
+      }
+      const auto n = static_cast<size_t>(
+          std::distance(face.neighbors.begin(), neighbor_it));
+      if (face.neighbors_received[n]) {
+        ERROR("Got boundary data from " << sender << " for " << receiver
+                                        << " twice");
+      }
+      face.neighbors_received[n] = true;
+      const size_t number_of_points = face.face_mesh.number_of_grid_points();
+      const auto& interpolated = data.interpolated_boundary_data.value();
+      const DataVector& interpolated_data = interpolated.boundary_data();
+      const auto& offsets = interpolated.offsets();
+      DataVector& target = face.mortars.front().neighbor_data;
+      for (size_t i = 0; i < offsets.size(); ++i) {
+        ++contributors[f][offsets[i]];
+        for (size_t c = 0; c < number_of_components; ++c) {
+          target[offsets[i] + c * number_of_points] +=
+              interpolated_data[i + c * offsets.size()];
+        }
+      }
+      continue;
+    }
+    const auto mortar_it = std::find_if(
+        face.mortars.begin(), face.mortars.end(),
+        [&](const Mortar& mortar) { return mortar.neighbor == sender.id(); });
+    if (mortar_it == face.mortars.end()) {
+      ERROR("Got boundary data from " << sender << " for " << receiver
+                                      << ", which has no such mortar");
+    }
+    Mortar& mortar = *mortar_it;
+    if (mortar.received) {
+      ERROR("Got boundary data from " << sender << " for " << receiver
+                                      << " twice");
+    }
+    mortar.received = true;
+    if (not data.boundary_correction_data.has_value()) {
+      ERROR("Got no boundary correction data from " << sender << " for "
+                                                    << receiver);
+    }
+    switch (mortar.info.interface_data_policy()) {
+      case InterfaceDataPolicy::CopyProject:
+        [[fallthrough]];
+      case InterfaceDataPolicy::OrientCopyProject: {
+        ASSERT(::dg::mortar_mesh(
+                   face.face_mesh,
+                   data.volume_mesh.on_interface(face.direction.dimension())) ==
+                   mortar.mortar_mesh,
+               "The mortar mesh of " << mortar.id << " changed");
+        // Moved, so the data is used as it arrived unless it's projected
+        MortarData<3> neighbor_mortar_data{};
+        neighbor_mortar_data.face_mesh =
+            data.volume_mesh.on_interface(face.direction.dimension());
+        neighbor_mortar_data.mortar_mesh = data.boundary_correction_mesh;
+        neighbor_mortar_data.mortar_data =
+            std::move(data.boundary_correction_data);
+        p_project_mortar_data(make_not_null(&neighbor_mortar_data),
+                              mortar.mortar_mesh);
+        mortar.neighbor_data = std::move(*neighbor_mortar_data.mortar_data);
+        break;
+      }
+      case InterfaceDataPolicy::NonconformingSelfInterpolates:
+        mortar.neighbor_data = mortar.info.interpolator()->interpolate_to_host(
+            data.boundary_correction_data.value());
+        break;
+      default:
+        ERROR("Unexpected InterfaceDataPolicy "
+              << mortar.info.interface_data_policy() << " of the mortar "
+              << mortar.id);
+    }
+  }
+  for (size_t f = 0; f < faces_.size(); ++f) {
+    Face& face = faces_[f];
+    if (face.multiple_nonconforming) {
+      DataVector& target = face.mortars.front().neighbor_data;
+      const size_t number_of_points = contributors[f].size();
+      for (size_t i = 0; i < number_of_points; ++i) {
+        ASSERT(contributors[f][i] > 0,
+               "Not all points of the face of "
+                   << face.element_id << " in the direction " << face.direction
+                   << " were interpolated");
+        for (size_t c = 0; c < number_of_components; ++c) {
+          target[i + c * number_of_points] /=
+              static_cast<double>(contributors[f][i]);
+        }
+      }
+    }
+    // The data as `Variables`, without copying it
+    for (Mortar& mortar : face.mortars) {
+      mortar.neighbor_variables.set_data_ref(mortar.neighbor_data.data(),
+                                             mortar.neighbor_data.size());
+    }
+  }
+}
+
+template <typename BoundaryCorrection, typename EvolvedTags>
+void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
+    const gsl::not_null<std::vector<Corrections>*> corrections,
+    const std::vector<PackagedData>& packaged_data,
+    const BoundaryCorrection& boundary_correction) const {
+  corrections->resize(faces_.size());
+  const auto boundary_terms = [&boundary_correction](
+                                  const gsl::not_null<Corrections*> result,
+                                  const PackagedData& local_data,
+                                  const PackagedData& neighbor_data) {
+    const Kokkos::Profiling::ScopedRegion region{
+        "dg_patch::HostFaces::dg_boundary_terms"};
+    [&]<typename... CorrectionTags, typename... PackagedTags>(
+        tmpl::list<CorrectionTags...> /*meta*/,
+        tmpl::list<PackagedTags...> /*meta*/) {
+      boundary_correction.dg_boundary_terms(
+          make_not_null(&get<CorrectionTags>(*result))...,
+          get<PackagedTags>(local_data)..., get<PackagedTags>(neighbor_data)...,
+          ::dg::Formulation::StrongInertial);
+    }(EvolvedTags{}, packaged_tags{});
+  };
+  for (size_t f = 0; f < faces_.size(); ++f) {
+    const Face& face = faces_[f];
+    Corrections& face_corrections = (*corrections)[f];
+    const size_t number_of_points = face.face_mesh.number_of_grid_points();
+    // Keeps the memory that the corrections refer to if it has their size
+    face_corrections.initialize(number_of_points);
+    // One mortar at the face's points: the corrections are computed in place
+    if (face.mortars.size() == 1 and
+        not face.mortars.front().needs_projection) {
+      boundary_terms(make_not_null(&face_corrections), packaged_data[f],
+                     face.mortars.front().neighbor_variables);
+      continue;
+    }
+    face_corrections.initialize(number_of_points, 0.0);
+    for (const Mortar& mortar : face.mortars) {
+      // As `ApplyBoundaryCorrections::apply_impl` before lifting
+      std::optional<PackagedData> projected{};
+      if (mortar.needs_projection) {
+        projected = ::dg::project_to_mortar(packaged_data[f], face.face_mesh,
+                                            mortar.mortar_mesh,
+                                            mortar.info.mortar_size());
+      }
+      Corrections mortar_corrections{
+          mortar.mortar_mesh.number_of_grid_points()};
+      boundary_terms(make_not_null(&mortar_corrections),
+                     projected.has_value() ? *projected : packaged_data[f],
+                     mortar.neighbor_variables);
+      if (mortar.needs_projection) {
+        face_corrections += ::dg::project_from_mortar(
+            mortar_corrections, face.face_mesh, mortar.mortar_mesh,
+            mortar.info.mortar_size());
+      } else {
+        face_corrections += mortar_corrections;
+      }
+    }
+  }
+}
+}  // namespace evolution::dg::dg_patch

@@ -16,19 +16,28 @@
 #include "DataStructures/DataBox/PrefixHelpers.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/SliceVariables.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/IndexToSliceAt.hpp"
 #include "Domain/Tags.hpp"
+#include "Evolution/DiscontinuousGalerkin/Actions/NormalCovectorAndMagnitude.hpp"
+#include "Evolution/DiscontinuousGalerkin/Actions/PackageDataImpl.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.tpp"
+#include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryCorrections/ProductOfCorrections.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/System.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/TimeDerivativeTerms.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/Hll.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/ConservativeFromPrimitive.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
 #include "Evolution/Systems/RadiationTransport/NoNeutrinos/System.hpp"
@@ -37,6 +46,9 @@
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFlux.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/ProjectToBoundary.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
@@ -190,10 +202,39 @@ Variables<evolved_tags> evolved_variables(const Variables<prim_tags>& prims,
   return result;
 }
 
+// Compare all tensors of host `Variables` relative to the largest value of
+// each tensor
+template <typename Tags, typename ExpectedTags>
+void check_variables(const Variables<Tags>& result,
+                     const Variables<ExpectedTags>& expected,
+                     const double epsilon = 1.0e-12) {
+  static_assert(tmpl::size<Tags>::value == tmpl::size<ExpectedTags>::value);
+  tmpl::for_each<tmpl::make_sequence<tmpl::size_t<0>, tmpl::size<Tags>::value>>(
+      [&]<typename Index>(tmpl::type_<Index> /*meta*/) {
+        using Tag = tmpl::at<Tags, Index>;
+        using ExpectedTag = tmpl::at<ExpectedTags, Index>;
+        CAPTURE(pretty_type::short_name<ExpectedTag>());
+        const auto& expected_tensor = get<ExpectedTag>(expected);
+        double scale = 0.0;
+        for (const auto& component : expected_tensor) {
+          scale = std::max(scale, max(abs(component)));
+        }
+        CAPTURE(scale);
+        const Approx custom_approx =
+            Approx::custom().epsilon(epsilon).scale(std::max(scale, 1.0e-300));
+        const auto& result_tensor = get<Tag>(result);
+        for (size_t c = 0; c < result_tensor.size(); ++c) {
+          CHECK_ITERABLE_CUSTOM_APPROX(result_tensor[c], expected_tensor[c],
+                                       custom_approx);
+        }
+      });
+}
+
 // The host DG volume terms of one element
 struct HostVolumeTerms {
   Variables<dt_tags> dt_vars;
   Variables<flux_tags> fluxes;
+  Variables<typename TimeDerivativeTerms::temporary_tags> temporaries;
 };
 
 HostVolumeTerms host_volume_terms(
@@ -221,11 +262,13 @@ HostVolumeTerms host_volume_terms(
   const gh::gauges::Harmonic gauge_condition{};
 
   using argument_tags = typename TimeDerivativeTerms::argument_tags;
-  HostVolumeTerms result{Variables<dt_tags>{number_of_points},
-                         Variables<flux_tags>{number_of_points}};
+  HostVolumeTerms result{
+      .dt_vars = Variables<dt_tags>{number_of_points},
+      .fluxes = Variables<flux_tags>{number_of_points},
+      .temporaries = Variables<typename TimeDerivativeTerms::temporary_tags>{
+          number_of_points}};
   Variables<deriv_tags> partial_derivs{number_of_points};
-  Variables<typename TimeDerivativeTerms::temporary_tags> temporaries{
-      number_of_points};
+  auto& temporaries = result.temporaries;
   Variables<db::wrap_tags_in<::Tags::div, flux_tags>> div_fluxes{
       number_of_points};
   const auto argument =
@@ -406,7 +449,7 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
   }
   volume_terms.apply(
       exec, make_not_null(&dt_vars), device_evolved, device_prims,
-      device_inverse_jacobian,
+      device_inverse_jacobian.view(),
       get<::Tags::BatchView<domain::Tags::Coordinates<3, Frame::Grid>>>(
           device_geometry),
       device_mesh_velocity, device_div_mesh_velocity, gaussian_sums,
@@ -417,40 +460,148 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
   CHECK_FALSE(in_atmosphere(0));
   CHECK(in_atmosphere(1));
 
+  std::vector<HostVolumeTerms> expected{};
   for (size_t e = 0; e < 2; ++e) {
     CAPTURE(e);
-    const auto expected =
+    expected.push_back(
         host_volume_terms(mesh, evolved[e], prims[e], coords, inverse_jacobian,
                           mesh_velocity, div_mesh_velocity, damping_functions,
-                          constraint_damping_parameter, fix_to_atmosphere);
-    const auto dt_on_device = element_on_host(exec, dt_vars, e);
-    const auto fluxes_on_device =
-        element_on_host(exec, volume_terms.fluxes(), e);
-    tmpl::for_each<evolved_tags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-      CAPTURE(pretty_type::short_name<Tag>());
-      const auto& expected_dt = get<::Tags::dt<Tag>>(expected.dt_vars);
-      double scale = 0.0;
-      for (const auto& component : expected_dt) {
-        scale = std::max(scale, max(abs(component)));
+                          constraint_damping_parameter, fix_to_atmosphere));
+    check_variables(element_on_host(exec, dt_vars, e), expected[e].dt_vars);
+    check_variables(element_on_host(exec, volume_terms.fluxes(), e),
+                    expected[e].fluxes);
+  }
+
+  // The packaged data and the boundary terms on the faces. The exterior data
+  // of each element is the packaged data of the other on the same face.
+  const ValenciaDivClean::BoundaryCorrections::Hll hll{1.0, 1.0e-7};
+  const BoundaryCorrectionOnDevice correction{
+      gh::BoundaryCorrections::UpwindPenalty<3>{}, hll};
+  const auto equation_of_state =
+      EquationsOfState::PolytropicFluid<true>{100.0, 2.0}.promote_to_3d_eos();
+  using temporary_face_tags = tmpl::remove_duplicates<tmpl::push_back<
+      typename BoundaryCorrectionOnDevice::dg_package_data_temporary_tags,
+      gr::Tags::InverseSpatialMetric<DataVector, 3>>>;
+  using primitive_face_tags =
+      typename BoundaryCorrectionOnDevice::dg_package_data_primitive_tags;
+  using projected_tags = tmpl::append<
+      evolved_tags, flux_tags,
+      typename BoundaryCorrectionOnDevice::dg_package_data_temporary_tags,
+      primitive_face_tags>;
+  using face_tags = tmpl::remove_duplicates<tmpl::append<
+      evolved_tags, flux_tags, temporary_face_tags, primitive_face_tags,
+      tmpl::list<
+          evolution::dg::Actions::detail::NormalVector<3>,
+          evolution::dg::Actions::detail::OneOverNormalVectorMagnitude>>>;
+  for (size_t d = 0; d < 3; ++d) {
+    if (mesh.quadrature(d) != Spectral::Quadrature::GaussLobatto) {
+      continue;
+    }
+    for (const Side side : {Side::Lower, Side::Upper}) {
+      const Direction<3> direction{d, side};
+      CAPTURE(direction);
+      const size_t number_of_face_points =
+          mesh.slice_away(d).number_of_grid_points();
+      BatchedVariables<packaged_data_tags> packaged{exec, number_of_face_points,
+                                                    2};
+      BatchedVariables<face_normal_tags> normals{exec, number_of_face_points,
+                                                 2};
+      Kokkos::View<bool*> use_hydro_speeds_scratch{};
+      package_data_on_faces_on_device(
+          exec, make_not_null(&packaged), make_not_null(&normals),
+          make_not_null(&use_hydro_speeds_scratch), mesh, direction,
+          device_evolved, device_prims, volume_terms,
+          device_inverse_jacobian.view(), device_mesh_velocity, hll,
+          *equation_of_state);
+
+      // The same on the host, as `internal_mortar_data`
+      std::vector<Variables<packaged_data_tags>> host_packaged{};
+      std::vector<Scalar<DataVector>> host_magnitudes{};
+      for (size_t e = 0; e < 2; ++e) {
+        CAPTURE(e);
+        Variables<face_tags> fields{number_of_face_points};
+        ::dg::project_tensors_to_boundary<evolved_tags>(
+            make_not_null(&fields), evolved[e], mesh, direction);
+        ::dg::project_tensors_to_boundary<flux_tags>(
+            make_not_null(&fields), expected[e].fluxes, mesh, direction);
+        ::dg::project_tensors_to_boundary<temporary_face_tags>(
+            make_not_null(&fields), expected[e].temporaries, mesh, direction);
+        ::dg::project_tensors_to_boundary<primitive_face_tags>(
+            make_not_null(&fields), prims[e], mesh, direction);
+        std::optional<tnsr::I<DataVector, 3>> face_mesh_velocity{};
+        if (moving_mesh) {
+          face_mesh_velocity =
+              ::dg::project_tensor_to_boundary(*mesh_velocity, mesh, direction);
+        }
+        tnsr::i<DataVector, 3> unnormalized_covector{};
+        for (size_t i = 0; i < 3; ++i) {
+          unnormalized_covector.get(i) = inverse_jacobian.get(d, i);
+        }
+        auto covector = ::dg::project_tensor_to_boundary(unnormalized_covector,
+                                                         mesh, direction);
+        if (side == Side::Lower) {
+          for (auto& component : covector) {
+            component *= -1.0;
+          }
+        }
+        Scalar<DataVector> magnitude{number_of_face_points};
+        evolution::dg::Actions::detail::
+            unit_normal_vector_and_covector_and_magnitude_impl<TheSystem>(
+                make_not_null(&magnitude), make_not_null(&covector),
+                make_not_null(&fields), covector);
+        Variables<packaged_data_tags> element_packaged{number_of_face_points};
+        evolution::dg::Actions::detail::dg_package_data<TheSystem>(
+            make_not_null(&element_packaged), correction, fields, covector,
+            face_mesh_velocity, projected_tags{}, *equation_of_state);
+
+        const auto device_normals = element_on_host(exec, normals, e);
+        CHECK_ITERABLE_APPROX(
+            get<evolution::dg::Tags::MagnitudeOfNormal>(device_normals),
+            magnitude);
+        CHECK_ITERABLE_APPROX(
+            get<evolution::dg::Tags::NormalCovector<3>>(device_normals),
+            covector);
+        check_variables(element_on_host(exec, packaged, e), element_packaged);
+        host_packaged.push_back(std::move(element_packaged));
+        host_magnitudes.push_back(std::move(magnitude));
       }
-      CAPTURE(scale);
-      const Approx custom_approx =
-          Approx::custom().epsilon(1.0e-12).scale(std::max(scale, 1.0e-300));
-      CHECK_ITERABLE_CUSTOM_APPROX(get<::Tags::dt<Tag>>(dt_on_device),
-                                   expected_dt, custom_approx);
-    });
-    tmpl::for_each<flux_tags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-      CAPTURE(pretty_type::short_name<Tag>());
-      const auto& expected_flux = get<Tag>(expected.fluxes);
-      double scale = 0.0;
-      for (const auto& component : expected_flux) {
-        scale = std::max(scale, max(abs(component)));
+
+      // The boundary terms, lifted into zero time derivatives
+      const std::vector<Variables<packaged_data_tags>> swapped{
+          host_packaged[1], host_packaged[0]};
+      const auto exterior = to_device_batch<packaged_data_tags>(exec, swapped);
+      BatchedVariables<subcell::evolved_tags_on_device> corrections{
+          exec, number_of_face_points, 2};
+      boundary_terms_on_device(exec, make_not_null(&corrections), packaged,
+                               exterior);
+      BatchedVariables<subcell::dt_tags_on_device> lifted{exec,
+                                                          number_of_points, 2};
+      Kokkos::deep_copy(exec, lifted.view(), 0.0);
+      ::dg::lift_flux_on_device(
+          exec, lifted.view(), 0, mesh, direction, corrections.view(),
+          get(get<::Tags::BatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
+              normals)));
+      for (size_t e = 0; e < 2; ++e) {
+        CAPTURE(e);
+        Variables<evolved_tags> host_corrections{number_of_face_points};
+        [&]<typename... EvolvedTags, typename... PackagedTags>(
+            tmpl::list<EvolvedTags...> /*meta*/,
+            tmpl::list<PackagedTags...> /*meta*/) {
+          correction.dg_boundary_terms(
+              make_not_null(&get<EvolvedTags>(host_corrections))...,
+              get<PackagedTags>(host_packaged[e])...,
+              get<PackagedTags>(host_packaged[1 - e])...,
+              ::dg::Formulation::StrongInertial);
+        }(evolved_tags{}, packaged_data_tags{});
+        ::dg::lift_flux(make_not_null(&host_corrections), mesh.extents(d),
+                        host_magnitudes[e], mesh.basis(d));
+        Variables<evolved_tags> host_lifted{number_of_points, 0.0};
+        add_slice_to_data(make_not_null(&host_lifted), host_corrections,
+                          mesh.extents(), d,
+                          index_to_slice_at(mesh.extents(), direction));
+        check_variables(element_on_host(exec, lifted, e), host_lifted);
       }
-      const Approx custom_approx =
-          Approx::custom().epsilon(1.0e-12).scale(std::max(scale, 1.0e-300));
-      CHECK_ITERABLE_CUSTOM_APPROX(get<Tag>(fluxes_on_device), expected_flux,
-                                   custom_approx);
-    });
+    }
   }
 }
 }  // namespace

@@ -14,7 +14,7 @@
 #include "DataStructures/BatchedVariablesKokkos.hpp"
 #include "DataStructures/DeviceArgumentsKokkos.hpp"
 #include "DataStructures/PointwiseStatus.hpp"
-#include "Evolution/DgSubcell/FdPatch/FdPatchElementsKokkos.hpp"
+#include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/ConservativeFromPrimitive.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/ConservativeFromPrimitive.tpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservativesOnDeviceKokkos.tpp"
@@ -116,17 +116,44 @@ void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::
       inv_spatial_metric, sqrt_det_spatial_metric, fix_conservatives_,
       &fix_conservatives_scratch_);
   region.reset();
-  region.emplace("ValenciaDivClean::fd_patch::primitive_recovery");
+  recover_primitives(exec, *evolved_variables, primitives, metric, statuses);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+template <typename EvolvedTags, typename MetricTags>
+void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::
+    recover_primitives(const Kokkos::DefaultExecutionSpace& exec,
+                       const BatchedVariables<EvolvedTags>& evolved_variables,
+                       const gsl::not_null<Primitives*> primitives,
+                       const BatchedVariables<MetricTags>& metric) {
+  recover_primitives(exec, evolved_variables, primitives, metric,
+                     make_not_null(&statuses_));
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+template <typename EvolvedTags, typename MetricTags>
+void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::
+    recover_primitives(const Kokkos::DefaultExecutionSpace& exec,
+                       const BatchedVariables<EvolvedTags>& evolved_variables,
+                       const gsl::not_null<Primitives*> primitives,
+                       const BatchedVariables<MetricTags>& metric,
+                       const gsl::not_null<Statuses*> statuses) {
+  const Kokkos::Profiling::ScopedRegion region{
+      "ValenciaDivClean::fd_patch::primitive_recovery"};
   primitive_from_conservative_on_device<OrderedListOfPrimitiveRecoverySchemes,
                                         true>(
       exec, primitives, make_not_null(&statuses->recovery_status_),
-      get<::Tags::BatchView<Tags::TildeD>>(*evolved_variables),
-      get<::Tags::BatchView<Tags::TildeYe>>(*evolved_variables),
-      get<::Tags::BatchView<Tags::TildeTau>>(*evolved_variables),
-      get<::Tags::BatchView<Tags::TildeS<>>>(*evolved_variables),
-      get<::Tags::BatchView<Tags::TildeB<>>>(*evolved_variables),
-      get<::Tags::BatchView<Tags::TildePhi>>(*evolved_variables),
-      spatial_metric, inv_spatial_metric, sqrt_det_spatial_metric,
+      get<::Tags::BatchView<Tags::TildeD>>(evolved_variables),
+      get<::Tags::BatchView<Tags::TildeYe>>(evolved_variables),
+      get<::Tags::BatchView<Tags::TildeTau>>(evolved_variables),
+      get<::Tags::BatchView<Tags::TildeS<>>>(evolved_variables),
+      get<::Tags::BatchView<Tags::TildeB<>>>(evolved_variables),
+      get<::Tags::BatchView<Tags::TildePhi>>(evolved_variables),
+      get<::Tags::BatchView<gr::Tags::SpatialMetric<DataVector, 3>>>(metric),
+      get<::Tags::BatchView<gr::Tags::InverseSpatialMetric<DataVector, 3>>>(
+          metric),
+      get<::Tags::BatchView<gr::Tags::SqrtDetSpatialMetric<DataVector>>>(
+          metric),
       *equation_of_state_, primitive_from_conservative_options_,
       &primitive_recovery_scratch_);
 }
@@ -152,8 +179,7 @@ void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::
         const Kokkos::DefaultExecutionSpace& exec,
         const gsl::not_null<Primitives*> primitives,
         const BatchedVariables<MetricTags>& metric,
-        const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements)
-        const {
+        const evolution::patches::PatchElements& patch_elements) const {
   const auto status = ::VariableFixing::fix_to_atmosphere_on_device(
       exec, primitives,
       get<::Tags::BatchView<gr::Tags::SpatialMetric<DataVector, 3>>>(metric),
@@ -195,16 +221,19 @@ void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::check(
     const Kokkos::DefaultExecutionSpace& exec,
-    const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements,
+    const evolution::patches::PatchElements& patch_elements,
+    const size_t number_of_grid_points,
     const size_t number_of_face_points) const {
-  statuses_.check(exec, patch_elements, number_of_face_points);
+  statuses_.check(exec, patch_elements, number_of_grid_points,
+                  number_of_face_points);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::Statuses::check(
     const Kokkos::DefaultExecutionSpace& exec,
-    const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements,
-    const size_t number_of_face_points, const std::string& context) const {
+    const evolution::patches::PatchElements& patch_elements,
+    const size_t number_of_grid_points, const size_t number_of_face_points,
+    const std::string& context) const {
   exec.fence("ValenciaDivClean::fd_patch::FixingAndRecovery::check");
   const auto description = [&patch_elements,
                             &context](const PointwiseStatusSummary& status) {
@@ -212,8 +241,7 @@ void FixingAndRecovery<OrderedListOfPrimitiveRecoverySchemes>::Statuses::check(
            patch_elements.element_description(status.first_failed_element);
   };
   const size_t number_of_cells_of_all_elements =
-      patch_elements.subcell_mesh().number_of_grid_points() *
-      patch_elements.number_of_elements();
+      number_of_grid_points * patch_elements.number_of_elements();
   // In the order of a step, so the first failure is reported
   if (face_status_.failed()) {
     const auto status = face_status_.summary();

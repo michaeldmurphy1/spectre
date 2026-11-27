@@ -14,6 +14,7 @@ spectre_target_sources(
   IndefiniteIntegral.cpp
   Linearize.cpp
   PartialDerivatives.cpp
+  PartialDerivativesKokkos.cpp
   MeanValue.cpp
   PowerMonitors.cpp
   WeakDivergence.cpp
@@ -32,6 +33,7 @@ spectre_target_headers(
   MeanValue.hpp
   PartialDerivatives.hpp
   PartialDerivatives.tpp
+  PartialDerivativesKokkos.hpp
   PowerMonitors.hpp
   WeakDivergence.hpp
   )

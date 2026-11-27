@@ -379,7 +379,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_element_variables(
   auto result = this->copy_element_variables(exec, dense_evolved_variables_,
                                              dense_primitives_, dt_variables_);
   dense_statuses_.check(
-      exec, patch_elements(), number_of_face_points(),
+      exec, patch_elements(),
+      patch_elements().subcell_mesh().number_of_grid_points(),
+      number_of_face_points(),
       MakeString{} << "the dense output at time " << time << " of ");
   return result;
 }
@@ -393,7 +395,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
     -> device_observable_sources {
   if (dense_output) {
     dense_statuses_.check(
-        exec, patch_elements(), number_of_face_points(),
+        exec, patch_elements(),
+        patch_elements().subcell_mesh().number_of_grid_points(),
+        number_of_face_points(),
         MakeString{} << "the dense output at time " << time << " of ");
   }
   const Mesh<3>& mesh = patch_elements().subcell_mesh();
@@ -575,7 +579,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_fixing_metric(
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_last_step(
     const Kokkos::DefaultExecutionSpace& exec) const {
-  fixing_.check(exec, patch_elements(), number_of_face_points());
+  fixing_.check(exec, patch_elements(),
+                patch_elements().subcell_mesh().number_of_grid_points(),
+                number_of_face_points());
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

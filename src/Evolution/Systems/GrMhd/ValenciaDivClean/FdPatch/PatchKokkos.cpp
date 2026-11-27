@@ -345,6 +345,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_element_variables(
                                    dense_primitives_, cell_spacetime_variables);
   dense_statuses_.check(
       exec, patch_elements(),
+      patch_elements().subcell_mesh().number_of_grid_points(),
       std::visit(
           [](const auto& time_derivative) {
             return time_derivative.number_of_face_points();
@@ -439,6 +440,7 @@ template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_last_step(
     const Kokkos::DefaultExecutionSpace& exec) const {
   fixing_.check(exec, patch_elements(),
+                patch_elements().subcell_mesh().number_of_grid_points(),
                 std::visit(
                     [](const auto& time_derivative) {
                       return time_derivative.number_of_face_points();

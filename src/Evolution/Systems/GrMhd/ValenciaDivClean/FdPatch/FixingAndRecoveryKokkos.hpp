@@ -26,9 +26,9 @@
 
 #ifdef SPECTRE_KOKKOS
 /// \cond
-namespace evolution::dg::subcell::fd_patch {
-class FdPatchElements;
-}  // namespace evolution::dg::subcell::fd_patch
+namespace evolution::patches {
+class PatchElements;
+}  // namespace evolution::patches
 /// \endcond
 
 namespace grmhd::ValenciaDivClean::fd_patch {
@@ -91,10 +91,10 @@ class FixingAndRecovery {
     /// `context`, e.g. "the dense output at time 1.5 of ", goes before the
     /// description of the element. Waits for `exec`. See
     /// `FixingAndRecovery::check()`.
-    void check(
-        const Kokkos::DefaultExecutionSpace& exec,
-        const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements,
-        size_t number_of_face_points, const std::string& context = "") const;
+    void check(const Kokkos::DefaultExecutionSpace& exec,
+               const evolution::patches::PatchElements& patch_elements,
+               size_t number_of_grid_points, size_t number_of_face_points,
+               const std::string& context = "") const;
 
    private:
     friend class FixingAndRecovery;
@@ -166,6 +166,25 @@ class FixingAndRecovery {
       gsl::not_null<Statuses*> statuses);
   /// @}
 
+  /// @{
+  /// Recover the primitive variables (`primitive_from_conservative_on_device`)
+  /// without fixing the conserved variables, as
+  /// `GhValenciaDivClean::subcell::ResizeAndComputePrims` does on the DG grid,
+  /// enqueued on `exec`. The failures are recorded in the statuses of the
+  /// substep, or in `statuses`.
+  template <typename EvolvedTags, typename MetricTags>
+  void recover_primitives(const Kokkos::DefaultExecutionSpace& exec,
+                          const PatchVariables<EvolvedTags>& evolved_variables,
+                          gsl::not_null<Primitives*> primitives,
+                          const PatchVariables<MetricTags>& metric);
+  template <typename EvolvedTags, typename MetricTags>
+  void recover_primitives(const Kokkos::DefaultExecutionSpace& exec,
+                          const PatchVariables<EvolvedTags>& evolved_variables,
+                          gsl::not_null<Primitives*> primitives,
+                          const PatchVariables<MetricTags>& metric,
+                          gsl::not_null<Statuses*> statuses);
+  /// @}
+
   /// Fix the primitive variables to the atmosphere
   /// (`::VariableFixing::fix_to_atmosphere_on_device`), enqueued on `exec`
   template <typename MetricTags>
@@ -181,8 +200,7 @@ class FixingAndRecovery {
       const Kokkos::DefaultExecutionSpace& exec,
       gsl::not_null<Primitives*> primitives,
       const PatchVariables<MetricTags>& metric,
-      const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements)
-      const;
+      const evolution::patches::PatchElements& patch_elements) const;
 
   /// Compute the conserved variables from the primitive variables
   /// (`ConservativeFromPrimitive`), enqueued on `exec`
@@ -198,14 +216,15 @@ class FixingAndRecovery {
    * failed since the last `reset_statuses()`, in the order of a step. Waits
    * for `exec`.
    *
-   * \details The elements are those of `patch_elements`. The faces of the
-   * time derivative have `number_of_face_points` points per face set, and
-   * there are 3 face sets per element.
+   * \details The elements are those of `patch_elements`, with
+   * `number_of_grid_points` grid points each (e.g. cells of FD elements). The
+   * faces of the time derivative have `number_of_face_points` points per face
+   * set, and there are 3 face sets per element (as for FD elements, whose
+   * reconstructed states are fixed to the atmosphere).
    */
-  void check(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const evolution::dg::subcell::fd_patch::FdPatchElements& patch_elements,
-      size_t number_of_face_points) const;
+  void check(const Kokkos::DefaultExecutionSpace& exec,
+             const evolution::patches::PatchElements& patch_elements,
+             size_t number_of_grid_points, size_t number_of_face_points) const;
 
  private:
   std::unique_ptr<EquationsOfState::EquationOfState<true, 3>>

@@ -38,6 +38,7 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/ReconstructorOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Sources.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Sources.tpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/SourcesOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/FiniteDifference/FluxDivergenceKokkos.hpp"
@@ -173,75 +174,6 @@ struct ScaledBoundaryTerms {
         tilde_b, tilde_phi, std::get<number_of_packaged_arguments>(arguments),
         std::get<number_of_packaged_arguments + 1>(arguments),
         std::get<number_of_packaged_arguments + 2>(arguments));
-  }
-};
-
-// The sources as the time derivatives, as `subcell::TimeDerivative` sets them
-// before adding the flux divergence, including the mesh velocity term. The
-// `DivTag` is the divergence of the mesh velocity, of each element
-// (`::Tags::PerElement<DivMeshVelocity>`) or of each cell
-// (`fd_patch::Tags::CellDivMeshVelocity`).
-template <typename DivTag>
-struct SourcesAsTimeDerivatives {
-  using return_tags = dt_tags_on_device;
-  using argument_tags = tmpl::push_back<ComputeSources::argument_tags, DivTag>;
-
-  template <typename... SourceArgs>
-  KOKKOS_FUNCTION static void apply(
-      const gsl::not_null<Scalar<double>*> dt_tilde_d,
-      const gsl::not_null<Scalar<double>*> dt_tilde_ye,
-      const gsl::not_null<Scalar<double>*> dt_tilde_tau,
-      const gsl::not_null<tnsr::i<double, 3>*> dt_tilde_s,
-      const gsl::not_null<tnsr::I<double, 3>*> dt_tilde_b,
-      const gsl::not_null<Scalar<double>*> dt_tilde_phi,
-      const Scalar<double>& tilde_d, const Scalar<double>& tilde_ye,
-      const Scalar<double>& tilde_tau, const tnsr::i<double, 3>& tilde_s,
-      const tnsr::I<double, 3>& tilde_b, const Scalar<double>& tilde_phi,
-      const SourceArgs&... source_args) {
-    // The last argument is the divergence of the mesh velocity
-    const auto call = [&](const auto&... args) {
-      ComputeSources::apply(dt_tilde_tau, dt_tilde_s, dt_tilde_b, dt_tilde_phi,
-                            tilde_d, tilde_ye, tilde_tau, tilde_s, tilde_b,
-                            tilde_phi, args...);
-    };
-    const double div_mesh_velocity = apply_all_but_last(call, source_args...);
-    // No sources for these
-    get(*dt_tilde_d) = 0.0;
-    get(*dt_tilde_ye) = 0.0;
-    if (div_mesh_velocity != 0.0) {
-      get(*dt_tilde_d) -= div_mesh_velocity * get(tilde_d);
-      get(*dt_tilde_ye) -= div_mesh_velocity * get(tilde_ye);
-      get(*dt_tilde_tau) -= div_mesh_velocity * get(tilde_tau);
-      get(*dt_tilde_phi) -= div_mesh_velocity * get(tilde_phi);
-      for (size_t i = 0; i < 3; ++i) {
-        dt_tilde_s->get(i) -= div_mesh_velocity * tilde_s.get(i);
-        dt_tilde_b->get(i) -= div_mesh_velocity * tilde_b.get(i);
-      }
-    }
-  }
-
- private:
-  // Calls `function` with all arguments but the last, and returns the last,
-  // which is a `double` or a `Scalar<double>`
-  template <typename Function, typename... Args>
-  KOKKOS_FUNCTION static double apply_all_but_last(const Function& function,
-                                                   const Args&... args) {
-    return apply_all_but_last_impl(
-        function, std::make_index_sequence<sizeof...(Args) - 1>{}, args...);
-  }
-
-  template <typename Function, size_t... Is, typename... Args>
-  KOKKOS_FUNCTION static double apply_all_but_last_impl(
-      const Function& function, std::index_sequence<Is...> /*meta*/,
-      const Args&... args) {
-    const auto arguments = std::forward_as_tuple(args...);
-    function(std::get<Is>(arguments)...);
-    const auto& last = std::get<sizeof...(Args) - 1>(arguments);
-    if constexpr (std::is_same_v<std::decay_t<decltype(last)>, double>) {
-      return last;
-    } else {
-      return get(last);
-    }
   }
 };
 
@@ -385,8 +317,7 @@ void TimeDerivativeOnDevice<Correction>::apply(
             std::is_same_v<DivMesh, Kokkos::View<const double*>>,
             ::Tags::PerElement<TimeDerivativeOnDevice_detail::DivMeshVelocity>,
             evolution::dg::subcell::fd_patch::Tags::CellDivMeshVelocity>;
-        using Sources =
-            TimeDerivativeOnDevice_detail::SourcesAsTimeDerivatives<DivTag>;
+        using Sources = SourcesAsTimeDerivatives<DivTag>;
         const auto argument = [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
           if constexpr (tmpl::list_contains_v<evolved_tags_on_device, Tag>) {
             return get<::Tags::BatchView<Tag>>(evolved_variables);

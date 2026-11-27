@@ -101,6 +101,10 @@ class VolumeTermsOnDevice {
   using inverse_jacobian_tags =
       tmpl::list<domain::Tags::InverseJacobian<dim, Frame::ElementLogical,
                                                Frame::Inertial>>;
+  /// The components of the inverse Jacobian of a batch (in the storage order
+  /// of `InverseJacobian`), e.g. of a `PatchVariables` that holds it
+  using InverseJacobianView =
+      Kokkos::View<const double***, Kokkos::LayoutStride>;
   /// The mesh velocity
   using MeshVelocity = gh::TimeDerivativeOnDevice::MeshVelocity;
   /// The divergence of the mesh velocity at the grid points
@@ -124,7 +128,7 @@ class VolumeTermsOnDevice {
    * \param evolved_variables the evolved variables.
    * \param primitives the primitive variables.
    * \param inverse_jacobian the inverse Jacobian from the element logical to
-   * the inertial frame.
+   * the inertial frame (see `InverseJacobianView`).
    * \param grid_coordinates the grid coordinates, at which the damping
    * functions are evaluated.
    * \param mesh_velocity the mesh velocity, if the mesh moves.
@@ -144,7 +148,7 @@ class VolumeTermsOnDevice {
       gsl::not_null<PatchVariables<subcell::dt_tags_on_device>*> dt_vars,
       const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
       const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
-      const PatchVariables<inverse_jacobian_tags>& inverse_jacobian,
+      const InverseJacobianView& inverse_jacobian,
       const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>&
           grid_coordinates,
       const std::optional<Batch<MeshVelocity>>& mesh_velocity,

@@ -1,0 +1,45 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+set(LIBRARY DgPatch)
+
+add_spectre_library(${LIBRARY})
+
+spectre_target_headers(
+  ${LIBRARY}
+  INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
+  HEADERS
+  DgPatchElementsKokkos.hpp
+  ElementBox.hpp
+  GeometryKokkos.hpp
+  HostFaces.hpp
+  HostFaces.tpp
+  )
+
+spectre_target_sources(
+  ${LIBRARY}
+  PRIVATE
+  DgPatchElementsKokkos.cpp
+  GeometryKokkos.cpp
+  )
+
+target_link_libraries(
+  ${LIBRARY}
+  PUBLIC
+  CoordinateMaps
+  DataStructures
+  DgSubcell
+  DiscontinuousGalerkin
+  Domain
+  DomainStructure
+  Evolution
+  FdPatch
+  FunctionsOfTime
+  LinearOperators
+  Patches
+  Spectral
+  Utilities
+
+  PRIVATE
+  ErrorHandling
+  )

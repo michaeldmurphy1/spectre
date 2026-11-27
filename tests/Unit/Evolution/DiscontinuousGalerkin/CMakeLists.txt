@@ -37,6 +37,9 @@ set(LIBRARY_SOURCES
   Test_UsingSubcell.cpp
   )
 
+if (SPECTRE_KOKKOS)
+  add_subdirectory(DgPatch)
+endif()
 add_subdirectory(EqualRateLts)
 add_subdirectory(Limiters)
 add_subdirectory(Messages)

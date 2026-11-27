@@ -26,6 +26,7 @@
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace evolution::patches {
@@ -48,10 +49,17 @@ void gather_maps(
 PatchElements::PatchElements(
     const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
     const PatchTable<3>& patch_table, const size_t patch,
-    const std::vector<std::array<size_t, 3>>& initial_refinement_levels)
+    const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+    const Method method)
     : patch_(patch),
       dg_mesh_(patch_table.dg_mesh(patch)),
       element_ids_(patch_table.element_ids(patch)) {
+  if (patch_table.method(patch) != method) {
+    ERROR("Patch " << patch << " is evolved with " << patch_table.method(patch)
+                   << ", but its elements are set "
+                   << "up for " << method
+                   << ". (Does the system support patches of this method?)");
+  }
   const size_t number_of_elements = element_ids_.size();
 
   // Elements and their maps, with one grid to inertial map per block

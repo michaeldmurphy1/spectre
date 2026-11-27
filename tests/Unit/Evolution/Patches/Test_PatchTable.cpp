@@ -19,6 +19,7 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Utilities/GetOutput.hpp"
 
 namespace {
 // The membership rule decides which elements go into patches and with which
@@ -32,31 +33,40 @@ void test_patch_mesh() {
                        Spectral::Quadrature::GaussLobatto};
   const Mesh<2> mesh_b{6, Spectral::Basis::Legendre,
                        Spectral::Quadrature::GaussLobatto};
-  // Block 0 in patches with one mesh, and the lower half of block 1 with
-  // another, the rest outside patches
+  using Kind = evolution::patches::PatchTable<2>::Kind;
+  using evolution::patches::Method;
+  // Block 0 in FD patches with one mesh, the lower half of block 1 with
+  // another, and the upper half of block 1 in DG patches with the first mesh,
+  // which is a different kind
   const evolution::patches::PatchTable<2> table{
       domain.blocks(), refinement,
-      [&](const Element<2>& element) -> std::optional<Mesh<2>> {
+      [&](const Element<2>& element) -> std::optional<Kind> {
         if (element.id().block_id() == 0) {
-          return mesh_a;
+          return Kind{Method::FiniteDifference, mesh_a};
         }
         if (element.id().segment_id(1).index() == 0) {
-          return mesh_b;
+          return Kind{Method::FiniteDifference, mesh_b};
         }
-        return std::nullopt;
+        return Kind{Method::DiscontinuousGalerkin, mesh_a};
       },
       std::nullopt, true};
-  REQUIRE(table.number_of_patches() == 2);
+  REQUIRE(table.number_of_patches() == 3);
   CHECK(table.dg_mesh(0) == mesh_a);
   CHECK(table.dg_mesh(1) == mesh_b);
+  CHECK(table.dg_mesh(2) == mesh_a);
+  CHECK(table.method(0) == Method::FiniteDifference);
+  CHECK(table.method(1) == Method::FiniteDifference);
+  CHECK(table.method(2) == Method::DiscontinuousGalerkin);
+  CHECK(get_output(Method::DiscontinuousGalerkin) == "DiscontinuousGalerkin");
   CHECK(table.element_ids(0).size() == 4);
   CHECK(table.element_ids(1).size() == 2);
-  CHECK(table.number_of_elements() == 6);
-  CHECK(table.number_of_elements_outside_patches() == 2);
+  CHECK(table.element_ids(2).size() == 2);
+  CHECK(table.number_of_elements() == 8);
+  CHECK(table.number_of_elements_outside_patches() == 0);
   CHECK(table.dedicated_procs());
-  const ElementId<2> outside{1, {{SegmentId{1, 0}, SegmentId{1, 1}}}};
-  CHECK_FALSE(table.location(outside).has_value());
-  for (size_t patch = 0; patch < 2; ++patch) {
+  const ElementId<2> dg_element{1, {{SegmentId{1, 0}, SegmentId{1, 1}}}};
+  CHECK(table.location(dg_element)->patch == 2);
+  for (size_t patch = 0; patch < 3; ++patch) {
     for (size_t slot = 0; slot < table.element_ids(patch).size(); ++slot) {
       CHECK(table.location(table.element_ids(patch)[slot]) ==
             evolution::patches::PatchTable<2>::Location{patch, slot});

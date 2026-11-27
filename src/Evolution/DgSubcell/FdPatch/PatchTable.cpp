@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "Domain/Block.hpp"
@@ -32,7 +33,8 @@ evolution::patches::PatchTable<Dim> patch_table(
     const bool dedicated_procs) {
   return evolution::patches::PatchTable<Dim>{
       blocks, initial_refinement_levels,
-      [&](const Element<Dim>& element) -> std::optional<Mesh<Dim>> {
+      [&](const Element<Dim>& element)
+          -> std::optional<typename evolution::patches::PatchTable<Dim>::Kind> {
         // Elements of DG-only blocks can't use subcell, so don't build their
         // meshes
         if (alg::found(only_dg_block_ids, element.id().block_id())) {
@@ -44,7 +46,8 @@ evolution::patches::PatchTable<Dim> patch_table(
                                        subcell_enabled_at_external_boundary)) {
           return std::nullopt;
         }
-        return dg_mesh;
+        return typename evolution::patches::PatchTable<Dim>::Kind{
+            evolution::patches::Method::FiniteDifference, std::move(dg_mesh)};
       },
       max_elements_per_patch, dedicated_procs};
 }

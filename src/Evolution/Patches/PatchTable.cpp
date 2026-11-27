@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <iterator>
 #include <optional>
+#include <ostream>
 #include <pup.h>
 #include <pup_stl.h>
 #include <tuple>
@@ -35,48 +36,63 @@ void PatchTable<Dim>::Location::pup(PUP::er& p) {
   p | slot;
 }
 
+std::ostream& operator<<(std::ostream& os, const Method method) {
+  switch (method) {
+    case Method::FiniteDifference:
+      return os << "FiniteDifference";
+    case Method::DiscontinuousGalerkin:
+      return os << "DiscontinuousGalerkin";
+    default:
+      ERROR("Unknown patch method " << static_cast<int>(method));
+  }
+}
+
+template <size_t Dim>
+void PatchTable<Dim>::Kind::pup(PUP::er& p) {
+  p | method;
+  p | dg_mesh;
+}
+
 template <size_t Dim>
 PatchTable<Dim>::PatchTable(
     const std::vector<Block<Dim>>& blocks,
     const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
-    const PatchMesh& patch_mesh,
+    const PatchKind& patch_kind,
     const std::optional<size_t>& max_elements_per_patch,
     const bool dedicated_procs)
     : dedicated_procs_(dedicated_procs) {
   if (max_elements_per_patch.has_value() and *max_elements_per_patch == 0) {
     ERROR("The maximum number of elements per patch must be positive.");
   }
-  // The elements in patches with each DG mesh (in order of first
-  // appearance), in the order of the blocks and along the Z-curve of each
-  // block, with their positions in the order of the blocks and of
-  // `initial_element_ids()`
-  std::vector<Mesh<Dim>> meshes{};
+  // The elements in patches of each kind (in order of first appearance), in
+  // the order of the blocks and along the Z-curve of each block, with their
+  // positions in the order of the blocks and of `initial_element_ids()`
+  std::vector<Kind> kinds{};
   std::vector<std::vector<std::pair<size_t, ElementId<Dim>>>> sequences{};
   size_t position = 0;
   for (const auto& block : blocks) {
     const auto block_element_ids =
         initial_element_ids(block.id(), initial_refinement_levels[block.id()]);
-    // (Z-curve index, mesh, position, element ID) of the elements in patches
+    // (Z-curve index, kind, position, element ID) of the elements in patches
     std::vector<std::tuple<size_t, size_t, size_t, ElementId<Dim>>>
         block_patch_elements{};
     for (const auto& element_id : block_element_ids) {
       const Element<Dim> element = domain::create_initial_element(
           element_id, blocks, initial_refinement_levels);
-      const std::optional<Mesh<Dim>> element_mesh = patch_mesh(element);
-      if (not element_mesh.has_value()) {
+      const std::optional<Kind> element_kind = patch_kind(element);
+      if (not element_kind.has_value()) {
         ++number_of_elements_outside_patches_;
         ++position;
         continue;
       }
-      const Mesh<Dim>& dg_mesh = *element_mesh;
-      const auto mesh_it = alg::find(meshes, dg_mesh);
-      const auto mesh =
-          static_cast<size_t>(std::distance(meshes.begin(), mesh_it));
-      if (mesh_it == meshes.end()) {
-        meshes.push_back(dg_mesh);
+      const auto kind_it = alg::find(kinds, *element_kind);
+      const auto kind =
+          static_cast<size_t>(std::distance(kinds.begin(), kind_it));
+      if (kind_it == kinds.end()) {
+        kinds.push_back(*element_kind);
         sequences.emplace_back();
       }
-      block_patch_elements.emplace_back(domain::z_curve_index(element_id), mesh,
+      block_patch_elements.emplace_back(domain::z_curve_index(element_id), kind,
                                         position, element_id);
       ++position;
     }
@@ -84,15 +100,15 @@ PatchTable<Dim>::PatchTable(
               [](const auto& lhs, const auto& rhs) {
                 return std::get<0>(lhs) < std::get<0>(rhs);
               });
-    for (const auto& [z_curve_index, mesh, element_position, element_id] :
+    for (const auto& [z_curve_index, kind, element_position, element_id] :
          block_patch_elements) {
-      sequences[mesh].emplace_back(element_position, element_id);
+      sequences[kind].emplace_back(element_position, element_id);
     }
   }
 
   // Cut each sequence into consecutive pieces
-  for (size_t mesh = 0; mesh < meshes.size(); ++mesh) {
-    const auto& sequence = sequences[mesh];
+  for (size_t kind = 0; kind < kinds.size(); ++kind) {
+    const auto& sequence = sequences[kind];
     const size_t number_of_patch_elements = sequence.size();
     const size_t number_of_pieces =
         max_elements_per_patch.has_value()
@@ -118,7 +134,7 @@ PatchTable<Dim>::PatchTable(
                 });
       const size_t patch = element_ids_.size();
       auto& patch_element_ids = element_ids_.emplace_back();
-      dg_meshes_.push_back(meshes[mesh]);
+      kinds_.push_back(kinds[kind]);
       for (const auto& [element_position, element_id] : piece_elements) {
         locations_.emplace(element_id,
                            Location{patch, patch_element_ids.size()});
@@ -142,7 +158,15 @@ const Mesh<Dim>& PatchTable<Dim>::dg_mesh(const size_t patch) const {
   ASSERT(patch < number_of_patches(),
          "Patch " << patch << " is out of range; there are "
                   << number_of_patches() << " patches.");
-  return dg_meshes_[patch];
+  return kinds_[patch].dg_mesh;
+}
+
+template <size_t Dim>
+Method PatchTable<Dim>::method(const size_t patch) const {
+  ASSERT(patch < number_of_patches(),
+         "Patch " << patch << " is out of range; there are "
+                  << number_of_patches() << " patches.");
+  return kinds_[patch].method;
 }
 
 template <size_t Dim>
@@ -158,7 +182,7 @@ auto PatchTable<Dim>::location(const ElementId<Dim>& element_id) const
 template <size_t Dim>
 void PatchTable<Dim>::pup(PUP::er& p) {
   p | element_ids_;
-  p | dg_meshes_;
+  p | kinds_;
   p | locations_;
   p | number_of_elements_outside_patches_;
   p | dedicated_procs_;
@@ -166,8 +190,7 @@ void PatchTable<Dim>::pup(PUP::er& p) {
 
 template <size_t Dim>
 bool operator==(const PatchTable<Dim>& lhs, const PatchTable<Dim>& rhs) {
-  return lhs.element_ids_ == rhs.element_ids_ and
-         lhs.dg_meshes_ == rhs.dg_meshes_ and
+  return lhs.element_ids_ == rhs.element_ids_ and lhs.kinds_ == rhs.kinds_ and
          lhs.locations_ == rhs.locations_ and
          lhs.number_of_elements_outside_patches_ ==
              rhs.number_of_elements_outside_patches_ and

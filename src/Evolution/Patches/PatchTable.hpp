@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,26 +30,32 @@ class er;
 /// Running elements as patches: one parallel component member stepping many
 /// elements of the same mesh together on the device.
 namespace evolution::patches {
+/// How the elements of a patch are evolved: with FD (on their subcell grid)
+/// or with DG
+enum class Method : uint8_t { FiniteDifference, DiscontinuousGalerkin };
+
+std::ostream& operator<<(std::ostream& os, Method method);
+
 /*!
  * \brief Which elements belong to which patch.
  *
- * \details A method decides which elements go into patches (e.g. FD
- * elements, see `evolution::dg::subcell::fd_patch::patch_table()`); the
- * other elements stay in the `DgElementArray`. The elements of a patch may be
- * in several blocks.
+ * \details A function decides which elements go into patches and how they
+ * are evolved there (their `Kind`, e.g. FD elements, see
+ * `evolution::dg::subcell::fd_patch::patch_table()`); the other elements stay
+ * in the `DgElementArray`. The elements of a patch may be in several blocks.
  *
- * All elements of a patch have the same DG mesh, so that the patch can step
- * them with batched kernels. The elements in patches with the same DG mesh are
- * ordered by block and along the Z-curve of each block (see
- * `domain::z_curve_index()`). By default they form one patch. With
+ * All elements of a patch have the same kind, i.e. method and DG mesh, so
+ * that the patch can step them with batched kernels. The elements in patches
+ * of the same kind are ordered by block and along the Z-curve of each block
+ * (see `domain::z_curve_index()`). By default they form one patch. With
  * `max_elements_per_patch`, they are split into the fewest patches that hold
  * at most that many elements, with sizes that differ by at most one, by
  * cutting this order into consecutive pieces, so that each patch is spatially
  * compact and has few faces with other patches. This is how the elements are
  * spread over several GPUs.
  *
- * Patches are numbered by DG mesh (in order of the first element with the
- * mesh), and then in this order. The elements of a patch (its slots) are in
+ * Patches are numbered by kind (in order of the first element of the kind),
+ * and then in this order. The elements of a patch (its slots) are in
  * the order of the blocks and of `initial_element_ids()`.
  *
  * The table is computed from the domain and options alone, so every process
@@ -71,19 +79,30 @@ class PatchTable {
     bool operator==(const Location& rhs) const = default;
   };
 
+  /// How the elements of a patch are evolved and their DG mesh
+  struct Kind {
+    Method method = Method::FiniteDifference;
+    Mesh<Dim> dg_mesh{};
+
+    // NOLINTNEXTLINE(google-runtime-references)
+    void pup(PUP::er& p);
+
+    bool operator==(const Kind& rhs) const = default;
+  };
+
   PatchTable() = default;
 
-  /// The DG mesh of an element if it goes into a patch, or `std::nullopt` if
-  /// it stays in the `DgElementArray`
-  using PatchMesh =
-      std::function<std::optional<Mesh<Dim>>(const Element<Dim>& element)>;
+  /// The kind of the patch of an element if it goes into a patch, or
+  /// `std::nullopt` if it stays in the `DgElementArray`
+  using PatchKind =
+      std::function<std::optional<Kind>(const Element<Dim>& element)>;
 
   /// The patches of the elements of the domain with `blocks` and initial
-  /// refinement levels for which `patch_mesh` gives a mesh
+  /// refinement levels for which `patch_kind` gives a kind
   PatchTable(
       const std::vector<Block<Dim>>& blocks,
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
-      const PatchMesh& patch_mesh,
+      const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       bool dedicated_procs = false);
 
@@ -94,6 +113,9 @@ class PatchTable {
 
   /// The DG mesh shared by all elements of the `patch`.
   const Mesh<Dim>& dg_mesh(size_t patch) const;
+
+  /// How the elements of the `patch` are evolved.
+  Method method(size_t patch) const;
 
   /// The patch and slot of `element_id`, or `std::nullopt` if the element is
   /// not in any patch (i.e. it is in the `DgElementArray`).
@@ -129,7 +151,7 @@ class PatchTable {
                          const PatchTable<LocalDim>& rhs);
 
   std::vector<std::vector<ElementId<Dim>>> element_ids_{};
-  std::vector<Mesh<Dim>> dg_meshes_{};
+  std::vector<Kind> kinds_{};
   std::unordered_map<ElementId<Dim>, Location> locations_{};
   size_t number_of_elements_outside_patches_ = 0;
   bool dedicated_procs_ = false;

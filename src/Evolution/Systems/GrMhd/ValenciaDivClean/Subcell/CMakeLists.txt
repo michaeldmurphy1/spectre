@@ -33,6 +33,7 @@ spectre_target_headers(
   RdmpTciDataKokkos.hpp
   ResizeAndComputePrimitives.hpp
   SetInitialRdmpData.hpp
+  SourcesOnDeviceKokkos.hpp
   Subcell.hpp
   SwapGrTags.hpp
   TciOnDgGrid.hpp

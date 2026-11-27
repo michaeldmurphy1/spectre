@@ -1,0 +1,445 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <tuple>
+#include <vector>
+
+#include "DataStructures/BatchedVariablesKokkos.hpp"
+#include "DataStructures/DataBox/PrefixHelpers.hpp"
+#include "DataStructures/DataBox/Prefixes.hpp"
+#include "DataStructures/TaggedTuple.hpp"
+#include "DataStructures/Variables.hpp"
+#include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+#include "Evolution/Patches/HostCopyKokkos.hpp"
+#include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/OutgoingBoundaryData.hpp"
+#include "Evolution/Patches/SavedBatchesKokkos.hpp"
+#include "Evolution/Patches/TagsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/ObservablesKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/FixingAndRecoveryKokkos.hpp"
+#include "Evolution/VariableFixing/LimitLorentzFactor.hpp"
+#include "PointwiseFunctions/ConstraintDamping/DampingFunction.hpp"
+#include "PointwiseFunctions/ConstraintDamping/GaussianSum.hpp"
+#include "Time/DeviceHistoryKokkos.hpp"
+#include "Time/StepperErrorEstimate.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/DeviceParametersKokkos.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/TMPL.hpp"
+
+#ifdef SPECTRE_KOKKOS
+/// \cond
+namespace PUP {
+class er;
+}  // namespace PUP
+class TimeDelta;
+class TimeStepId;
+class TimeStepper;
+template <size_t Dim>
+class Domain;
+namespace evolution {
+class BoundaryCorrection;
+}  // namespace evolution
+namespace evolution::patches {
+template <size_t Dim>
+class PatchTable;
+}  // namespace evolution::patches
+namespace Spectral {
+enum class Quadrature : uint8_t;
+}  // namespace Spectral
+/// \endcond
+
+/// The GhValenciaDivClean system on DG patches (see
+/// `evolution::dg::dg_patch`)
+namespace grmhd::GhValenciaDivClean::dg_patch {
+using System = fd_patch::System;
+
+/*!
+ * \brief The GhValenciaDivClean evolution of the DG elements of one patch, with
+ * all their data on the device.
+ *
+ * \details A patch steps all its elements together with batched kernels, as
+ * `EvolveGhValenciaDivClean` steps its DG elements that can't use FD (those
+ * in DG-only blocks). Each substep is:
+ * 1. `prepare_send()`: update the geometry to the time of the substep,
+ *    compute the volume terms of the time derivative
+ *    (`VolumeTermsOnDevice`) and the packaged data on all faces
+ *    (`package_data_on_faces_on_device`), and copy the packaged data of the
+ *    faces processed on the host (see
+ *    `evolution::dg::dg_patch::DgPatchElements`) to the host, which packs it
+ *    into the boundary data for the neighbors (`HostFaces`);
+ * 2. `receive()`: store the neighbors' boundary data on the host;
+ * 3. `compute_time_derivative()`: compute the boundary corrections, on the
+ *    device for faces with neighbors in the patch and on the host for the
+ *    other faces, lift them into the volume terms and record the time
+ *    derivative in the history;
+ * 4. `update_variables()`: update the evolved variables, then fix the
+ *    conserved variables and recover the primitive variables, fix them to the
+ *    atmosphere, limit the Lorentz factor and recompute the conserved
+ *    variables, as the host does for DG elements (`TciAndRollback` with its
+ *    DG-only mutators, then `FixToAtmosphere`, `LimitLorentzFactor` and
+ *    `UpdateConservatives`).
+ *
+ * Unlike FD patches, which compute their whole time derivative after
+ * receiving the neighbors' data, the volume terms are computed before
+ * sending, since the packaged data needs them (as an element computes them in
+ * `ComputeTimeDerivative`).
+ *
+ * The state and the operations are split as for FD patches (see
+ * `fd_patch::Patch`). Supported are the harmonic gauge, damping functions
+ * that are sums of Gaussians, the product of the GH `UpwindPenalty` and the
+ * GRMHD `Hll` boundary corrections (`BoundaryCorrectionOnDevice`), global
+ * time stepping, no spectral filter, and grid to inertial maps with a device
+ * version. Anything else is an error.
+ */
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+class Patch {
+ public:
+  /// @{
+  /// The state of the elements, in the DataBox of the patch, as for FD patches
+  using evolved_variables_tag =
+      evolution::patches::Tags::Batched<System::variables_tag>;
+  using primitive_variables_tag =
+      evolution::patches::Tags::Batched<System::primitive_variables_tag>;
+  using state_tags = tmpl::list<evolved_variables_tag, primitive_variables_tag>;
+  using EvolvedVariables = typename evolved_variables_tag::type;
+  using PrimitiveVariables = typename primitive_variables_tag::type;
+  /// @}
+  using BoundaryMessages =
+      typename evolution::patches::Tags::BoundaryDataInbox<3>::messages_type;
+  /// Host copies of the variables of an element on the DG grid, as for FD
+  /// patches (see `fd_patch::element_variables_tags`)
+  using ElementVariables =
+      tuples::tagged_tuple_from_typelist<fd_patch::element_variables_tags>;
+  /// What patches provide to evaluate observables on the device, which DG
+  /// patches don't support yet (see `observable_sources()`)
+  using device_observable_sources = typename fd_patch::Patch<
+      OrderedListOfPrimitiveRecoverySchemes>::device_observable_sources;
+
+  Patch() = default;
+  Patch(const Patch&) = delete;
+  Patch& operator=(const Patch&) = delete;
+  Patch(Patch&&) = default;
+  Patch& operator=(Patch&&) = default;
+  ~Patch() = default;
+
+  /*!
+   * \brief Set up the operations of the patch `patch` of `patch_table`.
+   *
+   * This sets up the `patch_elements()` (with the geometry at the `time`), the
+   * faces processed on the host (with the initial meshes of the neighbors,
+   * from the `initial_extents` and the `quadrature`), and the time
+   * derivative. The `damping_functions` are those of \f$\gamma_0\f$,
+   * \f$\gamma_1\f$ and \f$\gamma_2\f$.
+   */
+  Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
+        const evolution::patches::PatchTable<3>& patch_table, size_t patch,
+        const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+        const std::vector<std::array<size_t, 3>>& initial_extents,
+        Spectral::Quadrature quadrature, double time,
+        const domain::FunctionsOfTimeMap& functions_of_time,
+        const evolution::BoundaryCorrection& boundary_correction,
+        const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+        const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
+        const VariableFixing::LimitLorentzFactor& limit_lorentz_factor,
+        const ValenciaDivClean::FixConservatives& fix_conservatives,
+        const ValenciaDivClean::PrimitiveFromConservativeOptions&
+            primitive_from_conservative_options,
+        double constraint_damping_parameter,
+        const std::array<
+            const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
+            damping_functions);
+
+  /// The elements of the patch
+  const evolution::dg::dg_patch::DgPatchElements& patch_elements() const {
+    return patch_elements_;
+  }
+
+  /*!
+   * \brief The initial state of the elements from the `initial_data` of each
+   * element on the host, on the DG grid, in slot order.
+   *
+   * \details As for FD patches (see `fd_patch::Patch::initial_state`), the
+   * primitive variables are fixed to the atmosphere, their Lorentz factor is
+   * limited and the conserved variables are computed, twice. Unlike for FD
+   * patches, the primitive variables are recovered from the conserved
+   * variables in between, as `subcell::ResizeAndComputePrims` does after the
+   * initial TCI for an element on the DG grid. ERRORs if that fails.
+   */
+  tuples::tagged_tuple_from_typelist<state_tags> initial_state(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const std::vector<Variables<fd_patch::initial_data_tags>>& initial_data);
+
+  /*!
+   * \brief Compute the volume terms of the substep `time_step_id` and the
+   * packaged data on the faces, and return the boundary data for the
+   * neighbors outside the patch (and for the faces in the patch that are
+   * processed on the host), valid until `next_time_step_id`.
+   *
+   * \details The `integration_order` is that of the time stepper history, and
+   * the `functions_of_time` are those of the maps and the damping functions.
+   * Waits for the device once, after which it reports failures of the last
+   * substep (see `check_last_step()`).
+   */
+  std::vector<evolution::patches::OutgoingBoundaryData<3>> prepare_send(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
+      const TimeStepId& next_time_step_id, size_t integration_order,
+      const domain::FunctionsOfTimeMap& functions_of_time);
+
+  /// The TCI status that the elements send to their neighbors: 0, as DG
+  /// elements that can't use FD
+  static constexpr int tci_status_sent = 0;
+
+  /*!
+   * \brief The RDMP data that the elements send to their neighbors outside
+   * patches during initialization, as `SetAndCommunicateInitialRdmpData` with
+   * `ValenciaDivClean::subcell::SetInitialRdmpData` does for a DG element.
+   *
+   * \details Elements of other patches don't take part in the initial TCI, as
+   * for FD patches. Unlike for FD patches, the RDMP data is computed on the
+   * host (from a copy of the evolved variables on `exec`, which is fenced),
+   * since that of DG elements includes the variables projected to the subcell
+   * grid.
+   */
+  std::vector<evolution::dg::subcell::fd_patch::OutgoingInitialRdmpData<3>>
+  initial_rdmp_data(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives) const;
+
+  /// The number of neighbors outside patches of the elements, from which the
+  /// patch receives initial TCI data for each temporal id (see
+  /// `initial_rdmp_data()`)
+  size_t number_of_dg_faces() const { return initial_tci_neighbors_.size(); }
+
+  /// @{
+  /// Whether `messages` hold all the boundary data of the substep, and store
+  /// it (see `evolution::dg::dg_patch::HostFaces`)
+  bool received_all(const BoundaryMessages& messages) const;
+  void receive(const Kokkos::DefaultExecutionSpace& exec,
+               BoundaryMessages messages);
+  /// @}
+
+  /// @{
+  /// Take the substep `time_step_id` in two parts (see the class
+  /// documentation), as FD patches do (see `fd_patch::Patch`). Must be
+  /// called after `prepare_send()` and `receive()` of the substep.
+  void compute_time_derivative(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<EvolvedVariables*> evolved_variables,
+      gsl::not_null<PrimitiveVariables*> primitives,
+      gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
+      const TimeStepId& time_step_id,
+      const domain::FunctionsOfTimeMap& functions_of_time);
+  void update_variables(const Kokkos::DefaultExecutionSpace& exec,
+                        gsl::not_null<EvolvedVariables*> evolved_variables,
+                        gsl::not_null<PrimitiveVariables*> primitives,
+                        gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
+                        const TimeStepper& time_stepper,
+                        const TimeStepId& time_step_id,
+                        const TimeStepId& next_time_step_id,
+                        const TimeDelta& time_step);
+  /// @}
+
+  /// @{
+  /// The variables of each element for events: without values (with the right
+  /// sizes), or copied from the device on `exec`, which is fenced (see
+  /// `fd_patch::Patch::element_variables`)
+  std::vector<ElementVariables> element_variables_without_values() const;
+  std::vector<ElementVariables> element_variables(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives);
+  /// @}
+
+  /// @{
+  /// Dense output at `time` and its variables, as for FD patches (see
+  /// `fd_patch::Patch::dense_output`)
+  bool dense_output(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives,
+                    gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
+                    const TimeStepper& time_stepper, double time);
+  std::vector<ElementVariables> dense_element_variables(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives, double time);
+  /// @}
+
+  /// Nothing to prepare: the DataBoxes of the elements compute their geometry
+  /// with the compute tags of an element
+  void prepare_element_boxes(
+      const Kokkos::DefaultExecutionSpace& /*exec*/, double /*time*/,
+      const domain::FunctionsOfTimeMap& /*functions_of_time*/) const {}
+
+  /// Call `function` with the DataBox of the element in `slot` for events
+  /// (see `evolution::dg::dg_patch::make_element_box`), at the `time` of the
+  /// substep `time_step_id` with the step `time_step`, holding the
+  /// `variables` of the element
+  template <typename Metavariables, typename Function>
+  void with_element_box(Parallel::GlobalCache<Metavariables>& cache,
+                        const Domain<3>& domain, const size_t slot,
+                        const double time, const TimeStepId& time_step_id,
+                        const TimeDelta& time_step, ElementVariables variables,
+                        const Function& function) const {
+    const Element<3>& element = patch_elements_.elements()[slot];
+    auto element_box = evolution::dg::dg_patch::make_element_box<
+        Metavariables, fd_patch::element_variables_tags,
+        fd_patch::element_box_compute_tags>(
+        cache, element, patch_elements_.dg_mesh(),
+        ElementMap<3, Frame::Grid>{element.id(),
+                                   domain.blocks()[element.id().block_id()]},
+        patch_elements_.grid_to_inertial_map(slot).get_clone(), time,
+        time_step_id, time_step, std::move(variables));
+    function(element_box);
+  }
+
+  /// DG patches don't evaluate observables on the device yet: an error (set
+  /// `ObserveOnDevice` to false)
+  [[noreturn]] device_observable_sources observable_sources(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives, bool dense_output, double time,
+      const domain::FunctionsOfTimeMap& functions_of_time);
+
+  /// Fix the primitive variables to the atmosphere, limit their Lorentz
+  /// factor and recompute the conserved variables, as the host does at the
+  /// start of each step of the evolution
+  void fix_variables(const Kokkos::DefaultExecutionSpace& exec,
+                     gsl::not_null<EvolvedVariables*> evolved_variables,
+                     gsl::not_null<PrimitiveVariables*> primitives);
+
+  /// ERRORs if the last `update_variables()` or `fix_variables()` failed.
+  /// Waits for `exec`.
+  void check_last_step(const Kokkos::DefaultExecutionSpace& exec) const;
+
+  /// The time stepper history of the elements, empty and at the starting
+  /// order of the `time_stepper`
+  TimeSteppers::DeviceHistory<> initial_history(
+      const TimeStepper& time_stepper) const;
+
+  /// @{
+  /// Save and restore the state, e.g. in the self start (see
+  /// `fd_patch::Patch`)
+  void save_initial_values(const Kokkos::DefaultExecutionSpace& exec,
+                           const EvolvedVariables& evolved_variables,
+                           const PrimitiveVariables& primitives);
+  void restore_initial_values(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<EvolvedVariables*> evolved_variables,
+      gsl::not_null<PrimitiveVariables*> primitives) const;
+  void discard_initial_values();
+  /// @}
+
+  /// Serializes nothing: the patch only holds operations and scratch data,
+  /// which are rebuilt after a restart, as for FD patches
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& p);
+
+ private:
+  using HostFaces =
+      evolution::dg::dg_patch::HostFaces<BoundaryCorrectionOnDevice,
+                                         subcell::evolved_tags_on_device>;
+
+  void fix_primitives_and_update_conservatives(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<EvolvedVariables*> evolved_variables,
+      gsl::not_null<PrimitiveVariables*> primitives);
+  void update_fixing_metric(const Kokkos::DefaultExecutionSpace& exec,
+                            const EvolvedVariables& evolved_variables);
+  // The variables of the elements and the last time derivative, copied to
+  // the host on `exec`, which is fenced
+  std::vector<ElementVariables> copy_element_variables(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives);
+  size_t number_of_grid_points() const {
+    return patch_elements_.dg_mesh().number_of_grid_points();
+  }
+
+  evolution::dg::dg_patch::DgPatchElements patch_elements_{};
+  HostFaces host_faces_{};
+  // The neighbors outside patches, as (slot, neighbor, the key of the data in
+  // the neighbor's inbox)
+  std::vector<std::tuple<size_t, ElementId<3>, DirectionalId<3>>>
+      initial_tci_neighbors_{};
+  ValenciaDivClean::fd_patch::FixingAndRecovery<
+      OrderedListOfPrimitiveRecoverySchemes>
+      fixing_{};
+
+  // Configuration
+  std::unique_ptr<BoundaryCorrectionOnDevice> boundary_correction_{};
+  VariableFixing::LimitLorentzFactor limit_lorentz_factor_{};
+  double constraint_damping_parameter_ = 0.0;
+  double atmosphere_density_ = 0.0;
+  std::array<
+      std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
+      damping_functions_{};
+  DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
+      gaussian_sums_{"GhValenciaDivClean DG patch damping functions"};
+
+  // Scratch data
+  VolumeTermsOnDevice volume_terms_{};
+  // The volume terms of the substep, computed before sending
+  BatchedVariables<subcell::dt_tags_on_device> volume_dt_{};
+  // For each face direction: the packaged data, the normals, the exterior
+  // packaged data, the boundary corrections and the `Hll` decisions
+  std::vector<BatchedVariables<packaged_data_tags>> packaged_data_{};
+  std::vector<BatchedVariables<face_normal_tags>> normals_{};
+  std::vector<BatchedVariables<packaged_data_tags>> exterior_data_{};
+  std::vector<BatchedVariables<subcell::evolved_tags_on_device>> corrections_{};
+  std::vector<Kokkos::View<bool*>> use_hydro_speeds_{};
+  // For each face direction, the packaged data and the boundary corrections
+  // of the faces processed on the host in it (see
+  // `DgPatchElements::host_faces_in_direction`), in pinned host memory that
+  // the device writes and reads directly
+  using PinnedSpace = Kokkos::SharedHostPinnedSpace;
+  std::vector<BatchedVariables<packaged_data_tags, PinnedSpace>>
+      host_packaged_data_{};
+  std::vector<BatchedVariables<subcell::evolved_tags_on_device, PinnedSpace>>
+      host_corrections_{};
+  // The packaged data and corrections of each face processed on the host (in
+  // the order of `DgPatchElements::host_faces()`), referring to the pinned
+  // batches. The packaged data is that of the last `prepare_send()`.
+  std::vector<typename HostFaces::PackagedData> host_face_packaged_data_{};
+  std::vector<typename HostFaces::Corrections> host_face_corrections_{};
+  BatchedVariables<subcell::fixing_metric_tags> fixing_metric_{};
+  // The time derivative in the latest record of the history, for the element
+  // boxes
+  BatchedVariables<subcell::dt_tags_on_device> dt_variables_{};
+  // The dense output, its fixing metric and the failures of its fixing,
+  // allocated at the first dense output
+  EvolvedVariables dense_evolved_variables_{};
+  PrimitiveVariables dense_primitives_{};
+  BatchedVariables<subcell::fixing_metric_tags> dense_fixing_metric_{};
+  typename ValenciaDivClean::fd_patch::FixingAndRecovery<
+      OrderedListOfPrimitiveRecoverySchemes>::Statuses dense_statuses_{};
+  // The variables of the elements copied to the host for the element boxes
+  evolution::patches::HostCopy<typename System::variables_tag::tags_list>
+      host_evolved_variables_{};
+  evolution::patches::HostCopy<
+      typename System::primitive_variables_tag::tags_list>
+      host_primitives_{};
+  evolution::patches::HostCopy<subcell::dt_tags_on_device> host_dt_variables_{};
+  evolution::patches::SavedBatches<EvolvedVariables, PrimitiveVariables>
+      initial_values_{};
+  std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
+      stepper_errors_{};
+};
+}  // namespace grmhd::GhValenciaDivClean::dg_patch
+#endif  // SPECTRE_KOKKOS

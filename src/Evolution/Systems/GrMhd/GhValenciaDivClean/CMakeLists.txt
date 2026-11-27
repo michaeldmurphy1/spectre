@@ -9,6 +9,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   ApplyTensorYlmFilter.cpp
+  BoundaryTermsKokkos.cpp
   StressEnergy.cpp
   TimeDerivativeTerms.cpp
   VolumeTermsKokkos.cpp
@@ -20,6 +21,7 @@ spectre_target_headers(
   HEADERS
   AllSolutions.hpp
   ApplyTensorYlmFilter.hpp
+  BoundaryTermsKokkos.hpp
   Characteristics.hpp
   Constraints.hpp
   NeutrinoSystems.hpp

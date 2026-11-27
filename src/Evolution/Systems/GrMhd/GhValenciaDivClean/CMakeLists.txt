@@ -11,6 +11,7 @@ spectre_target_sources(
   ApplyTensorYlmFilter.cpp
   StressEnergy.cpp
   TimeDerivativeTerms.cpp
+  VolumeTermsKokkos.cpp
   )
 
 spectre_target_headers(
@@ -29,6 +30,7 @@ spectre_target_headers(
   StressEnergy.tpp
   Tags.hpp
   TimeDerivativeTerms.hpp
+  VolumeTermsKokkos.hpp
   )
 
 target_link_libraries(

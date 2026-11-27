@@ -14,6 +14,7 @@
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "Options/String.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 #include "Utilities/Serialization/CharmPupable.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -176,7 +177,11 @@ namespace gh::BoundaryCorrections {
  */
 template <size_t Dim>
 class UpwindPenalty final : public evolution::BoundaryCorrection {
- private:
+ public:
+  /// @{
+  /// Tags of the packaged data. They are public so that device kernels,
+  /// whose generated host stubs name the types of their arguments, can use
+  /// them.
   struct NormalTimesVPlus : db::SimpleTag {
     using type = tnsr::iaa<DataVector, Dim, Frame::Inertial>;
   };
@@ -189,8 +194,8 @@ class UpwindPenalty final : public evolution::BoundaryCorrection {
   struct CharSpeedsTensor : db::SimpleTag {
     using type = tnsr::a<DataVector, 3, Frame::Inertial>;
   };
+  /// @}
 
- public:
   using options = tmpl::list<>;
   static constexpr Options::String help = {
       "Computes the UpwindPenalty boundary correction term for the generalized "
@@ -291,6 +296,82 @@ class UpwindPenalty final : public evolution::BoundaryCorrection {
           char_speed_constraint_gamma2_v_spacetime_metric_ext,
       const tnsr::a<DataVector, 3, Frame::Inertial>& char_speeds_ext,
       dg::Formulation /*dg_formulation*/) const;
+
+  /*!
+   * \brief The computations done by `dg_package_data`, for `DataType`
+   * `DataVector` or `double` (e.g. at one grid point in a device kernel).
+   *
+   * `normal_dot_mesh_velocity` is `nullptr` if the mesh isn't moving. The
+   * largest characteristic speed that `dg_package_data` returns is the
+   * largest of the `packaged_char_speeds`.
+   */
+  template <typename DataType>
+  KOKKOS_FUNCTION static void dg_package_data_impl(
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_v_spacetime_metric,
+      gsl::not_null<tnsr::iaa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_v_zero,
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_v_plus,
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_v_minus,
+      gsl::not_null<tnsr::iaa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_n_times_v_plus,
+      gsl::not_null<tnsr::iaa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_n_times_v_minus,
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          packaged_char_speed_gamma2_v_spacetime_metric,
+      gsl::not_null<tnsr::a<DataType, 3, Frame::Inertial>*>
+          packaged_char_speeds,
+
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& spacetime_metric,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& pi,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>& phi,
+
+      const Scalar<DataType>& constraint_gamma1,
+      const Scalar<DataType>& constraint_gamma2, const Scalar<DataType>& lapse,
+      const tnsr::I<DataType, Dim, Frame::Inertial>& shift,
+
+      const tnsr::i<DataType, Dim, Frame::Inertial>& normal_covector,
+      const tnsr::I<DataType, Dim, Frame::Inertial>& normal_vector,
+      const Scalar<DataType>* normal_dot_mesh_velocity);
+
+  /// The computations done by `dg_boundary_terms`, for `DataType`
+  /// `DataVector` or `double`
+  template <typename DataType>
+  KOKKOS_FUNCTION static void dg_boundary_terms_impl(
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          boundary_correction_spacetime_metric,
+      gsl::not_null<tnsr::aa<DataType, Dim, Frame::Inertial>*>
+          boundary_correction_pi,
+      gsl::not_null<tnsr::iaa<DataType, Dim, Frame::Inertial>*>
+          boundary_correction_phi,
+
+      const tnsr::aa<DataType, Dim, Frame::Inertial>&
+          char_speed_v_spacetime_metric_int,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>& char_speed_v_zero_int,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& char_speed_v_plus_int,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& char_speed_v_minus_int,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>&
+          char_speed_normal_times_v_plus_int,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>&
+          char_speed_normal_times_v_minus_int,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>&
+          char_speed_constraint_gamma2_v_spacetime_metric_int,
+      const tnsr::a<DataType, 3, Frame::Inertial>& char_speeds_int,
+
+      const tnsr::aa<DataType, Dim, Frame::Inertial>&
+          char_speed_v_spacetime_metric_ext,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>& char_speed_v_zero_ext,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& char_speed_v_plus_ext,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>& char_speed_v_minus_ext,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>&
+          char_speed_normal_times_v_plus_ext,
+      const tnsr::iaa<DataType, Dim, Frame::Inertial>&
+          char_speed_normal_times_v_minus_ext,
+      const tnsr::aa<DataType, Dim, Frame::Inertial>&
+          char_speed_constraint_gamma2_v_spacetime_metric_ext,
+      const tnsr::a<DataType, 3, Frame::Inertial>& char_speeds_ext);
 };
 
 template <size_t Dim>

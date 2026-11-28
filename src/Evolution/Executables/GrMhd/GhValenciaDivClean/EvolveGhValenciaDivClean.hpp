@@ -47,7 +47,10 @@ struct EvolutionMetavars
 /// The metavariables of `EvolutionMetavars` with the FD elements evolved on the
 /// device in FD patches (`evolution::patches::PatchArray`, see
 /// `grmhd::GhValenciaDivClean::fd_patch::Patch` for what is supported). The DG
-/// elements are evolved on the host as in `EvolutionMetavars`.
+/// elements are evolved on the host as in `EvolutionMetavars`, except that with
+/// the option `Patches.DgPatches` those that can be are evolved on the device
+/// in DG patches (see `evolution::dg::subcell::fd_patch::patch_table` and
+/// `grmhd::GhValenciaDivClean::dg_patch::Patch`).
 ///
 /// With control systems, the patches wait for the functions of time as the
 /// elements do, switch the grid rotation if they hold the zeroth element, and

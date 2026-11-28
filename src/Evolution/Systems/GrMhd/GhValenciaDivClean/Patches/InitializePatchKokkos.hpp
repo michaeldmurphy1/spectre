@@ -5,11 +5,13 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
@@ -18,7 +20,9 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
+#include "Domain/Creators/Tags/InitialExtents.hpp"
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
@@ -29,8 +33,13 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
+#include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
+#include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/PatchVariantKokkos.hpp"
+#include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
@@ -38,6 +47,7 @@
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Tags/GaugeCondition.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Actions/SetInitialData.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/AllSolutions.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/Tag.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservatives.hpp"
@@ -48,7 +58,12 @@
 #include "Evolution/VariableFixing/Tags.hpp"
 #include "IO/Importers/Actions/ReadVolumeData.hpp"
 #include "IO/Importers/Tags.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/Tags/Formulation.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/Filter.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/Tag.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/Tags.hpp"
@@ -73,29 +88,40 @@
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
-namespace grmhd::GhValenciaDivClean::fd_patch {
+/// The GhValenciaDivClean system in patches of either method (see
+/// `evolution::patches`)
+namespace grmhd::GhValenciaDivClean::patches {
+/// A GhValenciaDivClean patch of FD elements (`fd_patch::Patch`) or of DG
+/// elements (`dg_patch::Patch`), depending on the method of the patch in the
+/// patch table
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+using Patch = evolution::patches::PatchVariant<
+    fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>,
+    dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>>;
+
+using fd_patch::initial_data_tags;
+using fd_patch::System;
+
 namespace Tags {
 /// The GhValenciaDivClean patch of an `evolution::patches::PatchArray` member
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 struct Patch : db::SimpleTag {
-  using type = fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>;
+  using type = patches::Patch<OrderedListOfPrimitiveRecoverySchemes>;
 };
 }  // namespace Tags
 
 namespace detail {
-// The patch of the `evolution::patches::PatchArray` member `array_index`, with
-// the geometry at `::Tags::Time`
-template <typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList,
-          typename Metavariables>
-fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
-    const db::DataBox<DbTagsList>& box,
-    const Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
+// ERRORs if the options ask for something that patches of either method don't
+// support
+template <typename DbTagsList, typename Metavariables>
+void check_options(const db::DataBox<DbTagsList>& box,
+                   const Parallel::GlobalCache<Metavariables>& cache) {
   evolution::dg::subcell::fd_patch::check_options(box, cache);
-  // The device time derivative computes the GH time derivative in the
+  // The device time derivatives compute the GH time derivative in the
   // harmonic gauge
   const auto& gauge_condition = db::get<gh::gauges::Tags::GaugeCondition>(box);
   if (dynamic_cast<const gh::gauges::Harmonic*>(&gauge_condition) == nullptr) {
-    ERROR("FD patches only support the Harmonic gauge, but got "
+    ERROR("Patches only support the Harmonic gauge, but got "
           << pretty_type::get_runtime_type_name(gauge_condition));
   }
   // With control systems, the DG elements shorten their steps for the
@@ -105,18 +131,101 @@ fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
   if constexpr (Metavariables::use_control_systems) {
     if (not db::get<::Tags::TimeStepper<TimeStepper>>(box).monotonic()) {
       ERROR(
-          "FD patches with control systems need a monotonic time stepper "
+          "Patches with control systems need a monotonic time stepper "
           "(e.g. AdamsMoultonPcMonotonic), but got "
           << pretty_type::get_runtime_type_name(
                  db::get<::Tags::TimeStepper<TimeStepper>>(box)));
     }
   }
+}
+
+// ERRORs if the options ask for something that DG patches don't support, for
+// the elements of the DG patch `patch`
+template <typename DbTagsList, typename Metavariables>
+void check_dg_options(const db::DataBox<DbTagsList>& box,
+                      const Parallel::GlobalCache<Metavariables>& cache,
+                      const size_t patch) {
+  if (Parallel::get<evolution::patches::Tags::ObserveOnDevice>(cache)) {
+    ERROR(
+        "DG patches don't observe on the device yet. Set "
+        "Patches.ObserveOnDevice to false.");
+  }
+  if (db::get<::dg::Tags::Formulation>(box) !=
+      ::dg::Formulation::StrongInertial) {
+    ERROR("DG patches only support the StrongInertial formulation, but got "
+          << db::get<::dg::Tags::Formulation>(box));
+  }
+  // The filter of each element as `evolution::dg::Initialization::
+  // SpectralFilters` selects it, which must never filter
+  const auto& patch_table =
+      db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
+  const auto& domain = db::get<domain::Tags::Domain<3>>(box);
+  for (const auto& element_id : patch_table.element_ids(patch)) {
+    std::unique_ptr<
+        Filters::Filter<3, typename System::variables_tag::tags_list>>
+        filter{};
+    evolution::dg::Initialization::
+        SpectralFilters<3, typename System::variables_tag::tags_list>::apply(
+            make_not_null(&filter),
+            db::get<Filters::Tags::SpectralFilters<
+                3, typename System::variables_tag::tags_list>>(box),
+            domain::create_initial_element(
+                element_id, domain.blocks(),
+                db::get<domain::Tags::InitialRefinementLevels<3>>(box)),
+            patch_table.dg_mesh(patch));
+    if (filter->apply_volume_filter_on_substep() or
+        filter->apply_volume_filter_on_this_step(0) or
+        filter->apply_boundary_filter_on_substep() or
+        filter->apply_boundary_filter_on_this_step(0)) {
+      ERROR("DG patches don't support spectral filters, but the filter "
+            << filter->name() << " is active in element " << element_id
+            << ". Disable it in the blocks of DG patches.");
+    }
+  }
+}
+
+// The patch of the `evolution::patches::PatchArray` member `array_index`, of
+// the method of the patch in the patch table, with the geometry at
+// `::Tags::Time`
+template <typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList,
+          typename Metavariables>
+Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
+    const db::DataBox<DbTagsList>& box,
+    const Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
+  check_options(box, cache);
   const auto patch = static_cast<size_t>(array_index);
-  return fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>{
-      Parallel::device_execution_space(),
-      db::get<domain::Tags::Domain<3>>(box),
-      db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box),
-      patch,
+  const auto& patch_table =
+      db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
+  const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
+      damping_functions{
+          &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
+          &db::get<gh::Tags::DampingFunctionGamma1<3, Frame::Grid>>(box),
+          &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)};
+  if (patch_table.method(patch) ==
+      evolution::patches::Method::DiscontinuousGalerkin) {
+    check_dg_options(box, cache, patch);
+    return Patch<OrderedListOfPrimitiveRecoverySchemes>{dg_patch::Patch<
+        OrderedListOfPrimitiveRecoverySchemes>{
+        Parallel::device_execution_space(),
+        db::get<domain::Tags::Domain<3>>(box), patch_table, patch,
+        db::get<domain::Tags::InitialRefinementLevels<3>>(box),
+        db::get<domain::Tags::InitialExtents<3>>(box),
+        db::get<evolution::dg::Tags::Quadrature>(box),
+        db::get<::Tags::Time>(box),
+        Parallel::get<domain::Tags::FunctionsOfTime>(cache),
+        db::get<evolution::Tags::BoundaryCorrection>(box),
+        db::get<hydro::Tags::GrmhdEquationOfState>(box),
+        db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(box),
+        db::get<::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>>(box),
+        db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
+        db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
+        db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
+        damping_functions}};
+  }
+  return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
+      OrderedListOfPrimitiveRecoverySchemes>{
+      Parallel::device_execution_space(), db::get<domain::Tags::Domain<3>>(box),
+      patch_table, patch,
       db::get<domain::Tags::InitialRefinementLevels<3>>(box),
       db::get<::Tags::Time>(box),
       Parallel::get<domain::Tags::FunctionsOfTime>(cache),
@@ -128,60 +237,101 @@ fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
       db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
       db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-      {&db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
-       &db::get<gh::Tags::DampingFunctionGamma1<3, Frame::Grid>>(box),
-       &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)},
-      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation};
+      damping_functions,
+      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation}};
 }
 
-// Set Pi and Phi of the element in `slot` of the `patch` from the
-// constraints if `set_pi_and_phi`, as `SetPiAndPhiFromConstraints` on the
-// subcell grid
-template <typename Metavariables,
-          typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList>
+// The points at which the host sets the initial data of the elements of a
+// patch, as an element on the host sets it on its active grid: the cell
+// centers of FD patches and the DG grid of DG patches. For each element, the
+// inertial coordinates and the logical to inertial inverse Jacobian.
+using initial_data_geometry_tags = tmpl::list<
+    domain::Tags::Coordinates<3, Frame::Inertial>,
+    domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>>;
+struct InitialDataGrid {
+  Mesh<3> mesh;
+  std::vector<Variables<initial_data_geometry_tags>> geometry;
+};
+
+// The cell centers, with the geometry that the subcell compute tags of an
+// element give (evaluated on the device if the mesh moves)
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+InitialDataGrid initial_data_grid(
+    const fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>& patch,
+    const double time, const domain::FunctionsOfTimeMap& functions_of_time) {
+  const auto& patch_elements = patch.patch_elements();
+  patch.prepare_element_boxes(Parallel::device_execution_space(), time,
+                              functions_of_time);
+  InitialDataGrid result{patch_elements.subcell_mesh(), {}};
+  for (size_t slot = 0; slot < patch_elements.number_of_elements(); ++slot) {
+    const auto cell_geometry = patch_elements.host_inertial_cell_geometry(slot);
+    auto& geometry =
+        result.geometry.emplace_back(result.mesh.number_of_grid_points());
+    get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry) =
+        get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Inertial>>(
+            cell_geometry);
+    get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                      Frame::Inertial>>(geometry) =
+        get<evolution::dg::subcell::fd::Tags::InverseJacobianLogicalToInertial<
+            3>>(cell_geometry);
+  }
+  return result;
+}
+
+// The DG grid, with the geometry that the compute tags of an element give
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+InitialDataGrid initial_data_grid(
+    const dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>& patch,
+    const double time, const domain::FunctionsOfTimeMap& functions_of_time) {
+  const auto& patch_elements = patch.patch_elements();
+  InitialDataGrid result{patch_elements.dg_mesh(), {}};
+  for (size_t slot = 0; slot < patch_elements.number_of_elements(); ++slot) {
+    result.geometry.push_back(
+        patch_elements.host_inertial_geometry(slot, time, functions_of_time));
+  }
+  return result;
+}
+
+// Set Pi and Phi of the element in `slot` of the patch with the
+// `patch_elements` from the constraints if `set_pi_and_phi`, as
+// `SetPiAndPhiFromConstraints` on the `grid`
+template <typename Metavariables, typename DbTagsList>
 void set_pi_and_phi_from_constraints(
     const gsl::not_null<Variables<initial_data_tags>*> vars,
     const db::DataBox<DbTagsList>& box,
     const Parallel::GlobalCache<Metavariables>& cache,
-    const fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>& patch,
-    const size_t slot, const bool set_pi_and_phi) {
-  const auto& patch_elements = patch.patch_elements();
-  const Mesh<3>& subcell_mesh = patch_elements.subcell_mesh();
+    const evolution::patches::PatchElements& patch_elements,
+    const InitialDataGrid& grid, const size_t slot, const bool set_pi_and_phi) {
   gh::gauges::SetPiAndPhiFromConstraints<
       ghmhd::GhValenciaDivClean::InitialData::analytic_solutions_and_data_list,
       3>::impl(make_not_null(&get<gh::Tags::Pi<DataVector, 3>>(*vars)),
                make_not_null(&get<gh::Tags::Phi<DataVector, 3>>(*vars)),
-               db::get<::Tags::Time>(box), subcell_mesh,
+               db::get<::Tags::Time>(box), grid.mesh,
                patch_elements.element_maps()[slot],
                patch_elements.grid_to_inertial_map(slot),
                Parallel::get<domain::Tags::FunctionsOfTime>(cache),
-               logical_coordinates(subcell_mesh),
+               logical_coordinates(grid.mesh),
                get<gr::Tags::SpacetimeMetric<DataVector, 3>>(*vars),
                db::get<gh::gauges::Tags::GaugeCondition>(box), set_pi_and_phi);
 }
 
-// The GH and primitive variables of the element in `slot` of the `patch`, as
-// an FD element on the host sets them from initial data evaluated at its grid
-// points (`Actions::SetInitialData`) and the constraints
-// (`SetPiAndPhiFromConstraints`)
-template <typename Metavariables,
-          typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList>
+// The GH and primitive variables of the element in `slot` of the patch with
+// the `patch_elements`, as an element on the host sets them from initial data
+// evaluated at the points of its active grid (`Actions::SetInitialData`) and
+// the constraints (`SetPiAndPhiFromConstraints`)
+template <typename Metavariables, typename DbTagsList>
 Variables<initial_data_tags> initial_data_of_element(
     const db::DataBox<DbTagsList>& box,
     const Parallel::GlobalCache<Metavariables>& cache,
-    const fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>& patch,
-    const size_t slot) {
-  const auto& patch_elements = patch.patch_elements();
-  const Mesh<3>& subcell_mesh = patch_elements.subcell_mesh();
+    const evolution::patches::PatchElements& patch_elements,
+    const InitialDataGrid& grid, const size_t slot) {
+  const Mesh<3>& mesh = grid.mesh;
   const double time = db::get<::Tags::Time>(box);
-  // The cell geometry as the subcell compute tags of an element give it
-  const auto cell_geometry = patch_elements.host_inertial_cell_geometry(slot);
   const auto& inertial_coords =
-      get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Inertial>>(
-          cell_geometry);
+      get<domain::Tags::Coordinates<3, Frame::Inertial>>(grid.geometry[slot]);
   const auto& inverse_jacobian = get<
-      evolution::dg::subcell::fd::Tags::InverseJacobianLogicalToInertial<3>>(
-      cell_geometry);
+      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>>(
+      grid.geometry[slot]);
 
   using initial_data_classes =
       tmpl::at<typename Metavariables::factory_creation::factory_classes,
@@ -191,8 +341,7 @@ Variables<initial_data_tags> initial_data_of_element(
                  gr::Tags::Lapse<DataVector>, gr::Tags::Shift<DataVector, 3>,
                  gr::Tags::ExtrinsicCurvature<DataVector, 3>>,
       hydro::grmhd_tags<DataVector>>;
-  Variables<adm_and_hydro_tags> adm_and_hydro{
-      subcell_mesh.number_of_grid_points()};
+  Variables<adm_and_hydro_tags> adm_and_hydro{mesh.number_of_grid_points()};
   call_with_dynamic_type<void, initial_data_classes>(
       &db::get<evolution::initial_data::Tags::InitialData>(box),
       [&](const auto* const initial_data) {
@@ -213,7 +362,7 @@ Variables<initial_data_tags> initial_data_of_element(
         }
       });
 
-  Variables<initial_data_tags> result{subcell_mesh.number_of_grid_points()};
+  Variables<initial_data_tags> result{mesh.number_of_grid_points()};
   result.assign_subset(adm_and_hydro);
   // As `Actions::SetInitialData` for analytic data
   gh::initial_gh_variables_from_adm<3>(
@@ -223,46 +372,37 @@ Variables<initial_data_tags> initial_data_of_element(
       get<gr::Tags::SpatialMetric<DataVector, 3>>(adm_and_hydro),
       get<gr::Tags::Lapse<DataVector>>(adm_and_hydro),
       get<gr::Tags::Shift<DataVector, 3>>(adm_and_hydro),
-      get<gr::Tags::ExtrinsicCurvature<DataVector, 3>>(adm_and_hydro),
-      subcell_mesh, inverse_jacobian, inertial_coords);
+      get<gr::Tags::ExtrinsicCurvature<DataVector, 3>>(adm_and_hydro), mesh,
+      inverse_jacobian, inertial_coords);
   set_pi_and_phi_from_constraints(
-      make_not_null(&result), box, cache, patch, slot,
+      make_not_null(&result), box, cache, patch_elements, grid, slot,
       Parallel::get<gh::Tags::SetPiAndPhiFromConstraints>(cache));
   return result;
 }
 
-// The GH and primitive variables of all elements of the `patch` from numeric
-// initial data, as the elements of the `DgElementArray` import them
-// (`Actions::SetInitialData` and `Actions::ReceiveNumericInitialData`) and
-// set Pi and Phi from the constraints. The volume data is interpolated to the
-// cell centers of all elements at once, as the importer does
+// The GH and primitive variables of all elements of the patch with the
+// `patch_elements` from numeric initial data, as the elements of the
+// `DgElementArray` import them (`Actions::SetInitialData` and
+// `Actions::ReceiveNumericInitialData`) and set Pi and Phi from the
+// constraints. The volume data is interpolated to the points of the `grid` of
+// all elements at once, as the importer does
 // (`importers::Actions::ReadAllVolumeDataAndDistribute`); the patch always
 // interpolates, also if the importer copies the data of identical elements.
-template <typename Metavariables,
-          typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList>
+template <typename Metavariables, typename DbTagsList>
 std::vector<Variables<initial_data_tags>> numeric_initial_data_of_elements(
     const db::DataBox<DbTagsList>& box,
     Parallel::GlobalCache<Metavariables>& cache,
-    const fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>& patch,
-    const NumericInitialData& initial_data) {
+    const evolution::patches::PatchElements& patch_elements,
+    const InitialDataGrid& grid, const NumericInitialData& initial_data) {
   using all_vars = NumericInitialData::all_vars;
-  const auto& patch_elements = patch.patch_elements();
   const size_t number_of_elements = patch_elements.number_of_elements();
-  const Mesh<3>& subcell_mesh = patch_elements.subcell_mesh();
+  const Mesh<3>& mesh = grid.mesh;
 
-  // The cell geometry as the subcell compute tags of an element give it
-  std::vector<decltype(patch_elements.host_inertial_cell_geometry(0))>
-      cell_geometries{};
   std::vector<const tnsr::I<DataVector, 3, Frame::Inertial>*> target_coords{};
-  cell_geometries.reserve(number_of_elements);
   target_coords.reserve(number_of_elements);
-  for (size_t slot = 0; slot < number_of_elements; ++slot) {
-    cell_geometries.push_back(patch_elements.host_inertial_cell_geometry(slot));
-  }
-  for (const auto& cell_geometry : cell_geometries) {
+  for (const auto& geometry : grid.geometry) {
     target_coords.push_back(
-        &get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Inertial>>(
-            cell_geometry));
+        &get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry));
   }
 
   // The data the importer would send to the elements
@@ -315,8 +455,8 @@ std::vector<Variables<initial_data_tags>> numeric_initial_data_of_elements(
   std::vector<Variables<initial_data_tags>> result{};
   result.reserve(number_of_elements);
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
-    const auto& cell_geometry = cell_geometries[slot];
-    auto& vars = result.emplace_back(subcell_mesh.number_of_grid_points());
+    const auto& geometry = grid.geometry[slot];
+    auto& vars = result.emplace_back(mesh.number_of_grid_points());
     initial_data.set_initial_data(
         make_not_null(&get<gr::Tags::SpacetimeMetric<DataVector, 3>>(vars)),
         make_not_null(&get<gh::Tags::Pi<DataVector, 3>>(vars)),
@@ -332,14 +472,13 @@ std::vector<Variables<initial_data_tags>> numeric_initial_data_of_elements(
         make_not_null(&get<hydro::Tags::LorentzFactor<DataVector>>(vars)),
         make_not_null(&get<hydro::Tags::Pressure<DataVector>>(vars)),
         make_not_null(&get<hydro::Tags::Temperature<DataVector>>(vars)),
-        make_not_null(&numeric_data[slot]), subcell_mesh,
-        get<evolution::dg::subcell::fd::Tags::InverseJacobianLogicalToInertial<
-            3>>(cell_geometry),
-        get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Inertial>>(
-            cell_geometry),
+        make_not_null(&numeric_data[slot]), mesh,
+        get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                          Frame::Inertial>>(geometry),
+        get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry),
         equation_of_state);
     set_pi_and_phi_from_constraints(
-        make_not_null(&vars), box, cache, patch, slot,
+        make_not_null(&vars), box, cache, patch_elements, grid, slot,
         not gh_variables_imported and
             Parallel::get<gh::Tags::SetPiAndPhiFromConstraints>(cache));
   }
@@ -351,20 +490,28 @@ namespace Actions {
 /*!
  * \brief Set up the GhValenciaDivClean patch of an
  * `evolution::patches::PatchArray` member and the initial state of its elements
- * (see `fd_patch::Patch`).
+ * (see `fd_patch::Patch` and `dg_patch::Patch`, of the method of the patch in
+ * the patch table).
  *
- * The initial data is evaluated at the cell centers at `::Tags::Time` on the
- * host as `EvolveGhValenciaDivClean` sets it on FD elements (see
- * `fd_patch::Patch::initial_state`): analytic data and solutions, and the
- * initial data that SpEC or FUKA interpolate to the grid points. The
- * `NumericInitialData` from volume data files is interpolated to the cell
- * centers as the importer does it for the elements of the `DgElementArray`
- * (see `detail::numeric_initial_data_of_elements`). The time stepper history of
- * the elements is
+ * The initial data is evaluated at `::Tags::Time` on the host at the cell
+ * centers of FD patches and the DG grid points of DG patches, as
+ * `EvolveGhValenciaDivClean` sets it on FD and DG elements (see
+ * `fd_patch::Patch::initial_state` and `dg_patch::Patch::initial_state`):
+ * analytic data and solutions, and the initial data that SpEC or FUKA
+ * interpolate to the grid points. The `NumericInitialData` from volume data
+ * files is interpolated to the points as the importer does it for the elements
+ * of the `DgElementArray` (see `detail::numeric_initial_data_of_elements`).
+ * The time stepper history of the elements is
  * `::Tags::DeviceHistoryEvolvedVariables`. The time stepping tags must be
  * initialized before, e.g. by `Initialization::TimeStepping`. The step size
  * isn't controlled by error estimates, so
  * `::Tags::StepperErrorEstimatesEnabled` is `false`.
+ *
+ * \note The geometry at the points of FD patches is evaluated on the device
+ * if the mesh moves (see `FdPatchElements::host_inertial_cell_geometry`), and
+ * that of DG patches on the host as the compute tags of an element evaluate
+ * it (see `DgPatchElements::host_inertial_geometry`), so that the initial data
+ * of DG patches is that of the host.
  */
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 struct InitializePatch {
@@ -376,7 +523,9 @@ struct InitializePatch {
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
-      tmpl::list<domain::Tags::InitialRefinementLevels<3>, ::Tags::Time,
+      tmpl::list<domain::Tags::InitialRefinementLevels<3>,
+                 domain::Tags::InitialExtents<3>,
+                 evolution::dg::Tags::Quadrature, ::Tags::Time,
                  ::Tags::EventsAndDenseTriggers>;
   using const_global_cache_tags =
       tmpl::list<domain::Tags::Domain<3>, fd::Tags::Reconstructor<System>,
@@ -392,7 +541,10 @@ struct InitializePatch {
                  gh::Tags::DampingFunctionGamma2<3, Frame::Grid>,
                  gh::gauges::Tags::GaugeCondition,
                  evolution::initial_data::Tags::InitialData,
-                 evolution::dg::subcell::Tags::SubcellOptions<3>>;
+                 evolution::dg::subcell::Tags::SubcellOptions<3>,
+                 ::dg::Tags::Formulation,
+                 Filters::Tags::SpectralFilters<
+                     3, typename System::variables_tag::tags_list>>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -404,25 +556,31 @@ struct InitializePatch {
     const auto& exec = Parallel::device_execution_space();
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index);
-    // The inertial geometry at the cell centers on the host
-    new_patch.prepare_element_boxes(
-        exec, db::get<::Tags::Time>(box),
-        Parallel::get<domain::Tags::FunctionsOfTime>(cache));
-    std::vector<Variables<initial_data_tags>> initial_data{};
-    if (const auto* const numeric_initial_data =
-            dynamic_cast<const NumericInitialData*>(
-                &db::get<evolution::initial_data::Tags::InitialData>(box));
-        numeric_initial_data != nullptr) {
-      initial_data = detail::numeric_initial_data_of_elements(
-          box, cache, new_patch, *numeric_initial_data);
-    } else {
-      for (size_t slot = 0;
-           slot < new_patch.patch_elements().number_of_elements(); ++slot) {
-        initial_data.push_back(detail::initial_data_of_element<Metavariables>(
-            box, cache, new_patch, slot));
-      }
-    }
-    auto state = new_patch.initial_state(exec, initial_data);
+    auto state = std::visit(
+        [&](auto& patch) {
+          const auto& patch_elements = patch.patch_elements();
+          const auto grid = detail::initial_data_grid(
+              patch, db::get<::Tags::Time>(box),
+              Parallel::get<domain::Tags::FunctionsOfTime>(cache));
+          std::vector<Variables<initial_data_tags>> initial_data{};
+          if (const auto* const numeric_initial_data =
+                  dynamic_cast<const NumericInitialData*>(
+                      &db::get<evolution::initial_data::Tags::InitialData>(
+                          box));
+              numeric_initial_data != nullptr) {
+            initial_data = detail::numeric_initial_data_of_elements(
+                box, cache, patch_elements, grid, *numeric_initial_data);
+          } else {
+            for (size_t slot = 0; slot < patch_elements.number_of_elements();
+                 ++slot) {
+              initial_data.push_back(
+                  detail::initial_data_of_element<Metavariables>(
+                      box, cache, patch_elements, grid, slot));
+            }
+          }
+          return patch.initial_state(exec, initial_data);
+        },
+        new_patch.variant());
     auto history = new_patch.initial_history(
         db::get<::Tags::TimeStepper<TimeStepper>>(box));
     evolution::patches::store_initial_patch<patch_tag, history_tag>(
@@ -467,7 +625,8 @@ struct RebuildPatch {
  * \brief Fix the primitive variables of the elements of the patch to the
  * atmosphere, limit their Lorentz factor and recompute the conserved
  * variables, as `EvolveGhValenciaDivClean` does at the start of each step of
- * the evolution (see `fd_patch::Patch::fix_variables`).
+ * the evolution (see `fd_patch::Patch::fix_variables` and
+ * `dg_patch::Patch::fix_variables`).
  */
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 struct FixVariables {
@@ -489,5 +648,5 @@ struct FixVariables {
   }
 };
 }  // namespace Actions
-}  // namespace grmhd::GhValenciaDivClean::fd_patch
+}  // namespace grmhd::GhValenciaDivClean::patches
 #endif  // SPECTRE_KOKKOS

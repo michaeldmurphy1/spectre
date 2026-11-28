@@ -273,5 +273,4 @@ Patches:
   MaxElementsPerPatch: 2
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
-  DgPatches: false
   ObserveOnDevice: true

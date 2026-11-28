@@ -36,7 +36,7 @@ enum class ElementVariables {
 
 /*!
  * \brief Calls `function(element_id, box)` with the DataBox of each element of
- * the patch in `PatchTag` (see `Patch::make_element_box`) at the time in the
+ * the patch in `PatchTag` (see `Patch::with_element_box`) at the time in the
  * DataBox of the patch.
  *
  * \details The `variables_source` of the elements is copied from the device,
@@ -86,12 +86,13 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
   for (size_t slot = 0; slot < element_ids.size(); ++slot) {
     std::optional<Kokkos::Profiling::ScopedRegion> make_box_region{
         "patches::element_boxes::make_box"};
-    auto element_box = patch.make_element_box(
-        cache, domain, slot, db::get<::Tags::Time>(box),
-        db::get<::Tags::TimeStepId>(box), db::get<::Tags::TimeStep>(box),
-        std::move(variables[slot]));
-    make_box_region.reset();
-    function(element_ids[slot], element_box);
+    patch.with_element_box(cache, domain, slot, db::get<::Tags::Time>(box),
+                           db::get<::Tags::TimeStepId>(box),
+                           db::get<::Tags::TimeStep>(box),
+                           std::move(variables[slot]), [&](auto& element_box) {
+                             make_box_region.reset();
+                             function(element_ids[slot], element_box);
+                           });
   }
 }
 }  // namespace evolution::patches

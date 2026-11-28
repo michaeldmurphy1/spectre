@@ -256,7 +256,7 @@
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Patches/SlabSize.hpp"
-#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/InitializePatchKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
 #endif  // SPECTRE_KOKKOS and USE_FD_PATCHES
 
 /// \cond
@@ -990,10 +990,12 @@ struct GhValenciaDivCleanTemplateBase<
                          Parallel::Actions::TerminatePhase>>>>>;
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
-  // The FD elements on the device in FD patches, for metavariables that set
-  // `use_patches` (see `evolution::patches::PatchElementArray` and
-  // `grmhd::GhValenciaDivClean::fd_patch::Patch`)
-  using fd_patch_tag = grmhd::GhValenciaDivClean::fd_patch::Tags::Patch<
+  // The FD elements on the device in FD patches, and optionally DG elements in
+  // DG patches, for metavariables that set `use_patches` (see
+  // `evolution::patches::PatchElementArray`,
+  // `grmhd::GhValenciaDivClean::fd_patch::Patch` and
+  // `grmhd::GhValenciaDivClean::dg_patch::Patch`)
+  using fd_patch_tag = grmhd::GhValenciaDivClean::patches::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
   using fd_patch_step_actions = tmpl::list<
       evolution::patches::Actions::SendBoundaryData<fd_patch_tag,
@@ -1012,7 +1014,7 @@ struct GhValenciaDivCleanTemplateBase<
                   Initialization::Actions::InitializeItems<
                       Initialization::TimeStepping<derived_metavars,
                                                    TimeStepper, false, true>>,
-                  grmhd::GhValenciaDivClean::fd_patch::Actions::InitializePatch<
+                  grmhd::GhValenciaDivClean::patches::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
                   // The functions of time, as in the DataBox of the DG
                   // elements (see `evolution::dg::Initialization::Domain`),
@@ -1056,7 +1058,7 @@ struct GhValenciaDivCleanTemplateBase<
           Parallel::PhaseActions<
               Parallel::Phase::Restart,
               tmpl::list<
-                  grmhd::GhValenciaDivClean::fd_patch::Actions::RebuildPatch<
+                  grmhd::GhValenciaDivClean::patches::Actions::RebuildPatch<
                       ordered_list_of_primitive_recovery_schemes>,
                   evolution::patches::Actions::RegisterWithObservers<
                       fd_patch_tag>,
@@ -1068,7 +1070,7 @@ struct GhValenciaDivCleanTemplateBase<
                   // functions of time of the substep (e.g. the maps)
                   ::domain::Actions::CheckFunctionsOfTimeAreReady<volume_dim>,
                   // As the DG elements at the start of each step
-                  grmhd::GhValenciaDivClean::fd_patch::Actions::FixVariables<
+                  grmhd::GhValenciaDivClean::patches::Actions::FixVariables<
                       ordered_list_of_primitive_recovery_schemes>,
                   evolution::patches::Actions::RunEventsAndTriggers<
                       Triggers::WhenToCheck::AtSteps, fd_patch_tag>,

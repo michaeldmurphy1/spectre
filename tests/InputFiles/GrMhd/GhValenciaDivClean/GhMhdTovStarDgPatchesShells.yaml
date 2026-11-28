@@ -1,0 +1,426 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# The core of a TOV star in SphericalShells (SphericalHarmonic) with an excised
+# center and the hard-coded moving mesh (rotation, expansion, translation): the
+# inner two shells are evolved in a DG patch on the device, the innermost and
+# outermost shells (with the external boundaries) in the DgElementArray. No
+# filter, since DG patches don't filter yet.
+
+Executable: EvolveGhValenciaDivCleanFdPatches
+Testing:
+  Check: parse;execute_check_output
+  Timeout: 120
+  Priority: Normal
+  RequiresKokkos: True
+ExpectedOutput:
+  - GhMhdTovStarDgPatchesShellsVolume0.h5
+  - GhMhdTovStarDgPatchesShellsReductions.h5
+
+# The reductions of this input with `DgPatches: false` (all elements in the
+# DgElementArray)
+OutputFileChecks:
+  - Label: Norms as on the host
+    Subfile: Norms.dat
+    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
+    ExpectedData:
+      - [0.0, 4284.0, 263.8937829015424, 0.001229512733550392,
+        0.4959251749103098, 0.0, 0.0, 0.0, 1.8894360363154865, 0.0, 0.0,
+        1.8894360363154865, 0.0, 1.8894360363154865, 0.0,
+        0.0024135520522150303, 0.002413552052215, 0.003218069402953439, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.01619450903330207, 0.01619450903330206,
+        0.02159267871106947, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.04681026744886283, 0.04681026744886291, 0.0624136899318169, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.04681026744886283, 0.04681026744886291,
+        0.0624136899318169, 0.0, 0.0, 0.0, 0.04681026744886283,
+        0.04681026744886291, 0.0624136899318169, 0.002649894559821182,
+        0.0002822149273250231, 0.0, 0.0, 0.0, 0.00010474911118931163]
+      - [0.01, 4284.0, 263.8950394097279, 0.0012295856072689116,
+        0.4959188079644931, 1.703157344892589e-05, 1.703175571569107e-05,
+        2.270913430880142e-05, 1.889454122142386, 1.4390591964162465e-08,
+        1.6660264543019945e-08, 1.8894541221424812, 1.66602748174778e-08,
+        1.8894541339383837, 2.939206538225297e-07, 0.0023964137447639723,
+        0.0023964123807933098, 0.0031952156231865843, 3.7188012912471646e-05,
+        4.004851817016047e-06, 4.636494557795587e-06, 3.718830214468423e-05,
+        4.636494334455562e-06, 3.46698777857249e-05, 0.01619372685724442,
+        0.01619372628847187, 0.02159163471663878, 8.03615388314986e-05,
+        4.5878412478887855e-05, 5.3110402333383214e-05, 4.587856239222088e-05,
+        8.034190702715996e-05, 5.310410699707771e-05, 5.311063017478221e-05,
+        5.310416150943581e-05, 0.00012012704109698343, 0.046808380920207844,
+        0.04680837901973492, 0.06241116716537533, 7.320901544488835e-08,
+        7.320821616658905e-08, 4.6830575258295535e-08, 8.049001643172185e-08,
+        4.6830572741130086e-08, 9.299072980842986e-08, 0.046808380375018624,
+        0.046808379564612125, 0.062411167165348815, 4.68305991188964e-08,
+        8.048851958089656e-08, 9.299002716467068e-08, 0.04680838440110521,
+        0.04680838304579091, 0.062411184904601784, 0.002650019867296314,
+        0.0002822351582850967, 0.0, 0.0, 0.0, 0.00010475576386063128]
+      - [0.015628992347404502, 4284.0, 263.8957465794261, 0.001229628280691459,
+        0.4959152064311439, 2.656475401374873e-05, 2.6565160000233925e-05,
+        3.542049628314347e-05, 1.8894641105428969, 3.5089833348410514e-08,
+        4.0624178245709624e-08, 1.8894641105432506, 4.062421436330441e-08,
+        1.8894641393175933, 6.427135935861135e-07, 0.002388583492083539,
+        0.0023885805983993604, 0.0031847722538384184, 5.792657290402375e-05,
+        6.244423032194043e-06, 7.229289638452566e-06, 5.79272756379548e-05,
+        7.229288797160114e-06, 5.400756981926777e-05, 0.01619332851660043,
+        0.016193327092152272, 0.02159110196780397, 0.00012042329230580423,
+        6.867942652946095e-05, 7.950653617378732e-05, 6.867978298590379e-05,
+        0.00012040069090714554, 7.949886218259895e-05, 7.950707843129577e-05,
+        7.949899194701279e-05, 0.00017990615963884608, 0.04680720034205572,
+        0.046807197099288204, 0.062409584495013, 1.7378013441346047e-07,
+        1.737782472033387e-07, 1.1113130788672792e-07, 1.9111909985367598e-07,
+        1.1113130501859137e-07, 2.2069281855247873e-07, 0.04680720022646571,
+        0.04680719721372126, 0.06240958449491555, 1.111314025412917e-07,
+        1.9111579354153558e-07, 2.2069137751647934e-07, 0.04680720984297463,
+        0.046807206715683725, 0.062409625283329016, 0.002650090079490694,
+        0.00028224651720876165, 6.566634951693263e-12, 4.7979493338823965e-12,
+        4.769269106775616e-12, 0.00010475952230246558]
+      - [0.021257984694809003, 4284.0, 263.8964536599439,
+        0.0012296718496058656, 0.4959115938622091, 3.606500778579202e-05,
+        3.60656927391351e-05, 4.808806904091361e-05, 1.8894739690392794,
+        6.480865952714934e-08, 7.503025815028472e-08, 1.8894739690401472,
+        7.503034150515246e-08, 1.889474022203447, 1.1169905789159623e-06,
+        0.002381812278914521, 0.0023818076398759856, 0.003175740509749952,
+        7.856125725916474e-05, 8.474407936770906e-06, 9.810986560715541e-06,
+        7.856254889111633e-05, 9.81098446909586e-06, 7.325067388748616e-05,
+        0.016192953629908916, 0.016192950929563195, 0.02159059970765239,
+        0.00015706434469878593, 8.947746678748883e-05, 0.00010358447825315185,
+        8.947811036675996e-05, 0.00015704347412679587, 0.00010357668103010862,
+        0.00010358545609147372, 0.0001035769143926745, 0.00023449350832427642,
+        0.04680595200791459, 0.04680594849765481, 0.06240791023410187,
+        3.125466749122301e-07, 3.125432928047888e-07, 1.9980910229331762e-07,
+        3.4383578862950664e-07, 1.9980913345787294e-07, 3.9683673993295076e-07,
+        0.046805953946468366, 0.0468059465562653, 0.06240791023386451,
+        1.9980936889920912e-07, 3.43830270089461e-07, 3.9683454641210537e-07,
+        0.04680597135148343, 0.046805965902393346, 0.062407981192728834,
+        0.002650160063554971, 0.00028225785316221, 2.3035397403512598e-11,
+        2.021719095126429e-11, 2.472348309441812e-11, 0.0001047632886406788]
+    AbsoluteTolerance: 1e-14
+    RelativeTolerance: 1e-12
+  - Label: DenseNorms as on the host
+    Subfile: DenseNorms.dat
+    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
+    ExpectedData:
+      - [0.015, 4284.0, 263.8956675635484, 0.001229623588830582,
+        0.49591560876083074, 2.5499957950773903e-05, 2.550034062893617e-05,
+        3.400071473536269e-05, 1.8894629974770782, 3.235080813831582e-08,
+        3.745315946992559e-08, 1.8894629974773482, 3.745318782441681e-08,
+        1.8894630240004384]
+    AbsoluteTolerance: 1e-14
+    RelativeTolerance: 1e-12
+  - Label: TimeSteps as on the host
+    Subfile: TimeSteps.dat
+    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
+    SkipColumns: [6, 7]  # Walltime
+    ExpectedData:
+      - [0.0, 257040.0, 0.01, 0.01, 0.01, 0.01]
+      - [0.01, 257040.0, 0.01, 0.01, 0.01, 0.01]
+      - [0.015628992347404502, 257040.0, 0.0056289923474045,
+        0.0056289923474045, 0.0056289923474045, 0.0056289923474045]
+      - [0.021257984694809003, 257040.0, 0.0056289923474045,
+        0.0056289923474045, 0.0056289923474045, 0.0056289923474045]
+    AbsoluteTolerance: 1e-14
+    RelativeTolerance: 1e-12
+
+---
+
+Parallelization:
+  ElementDistribution: NumGridPoints
+  UseSubcellGridPointsForDistribution: False
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+  Singletons: Auto
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+  LtsStepChoosers:
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(TovStar):
+    CentralDensity: 1.28e-3
+    EquationOfState:
+        PolytropicFluid:
+            PolytropicConstant: 100.0
+            PolytropicExponent: 2.0
+    Coordinates: Isotropic
+
+EquationOfState:
+  FromInitialData
+
+DomainCreator:
+  SphericalShells:
+    InnerRadius: 1.0
+    OuterRadius: 4.0
+    InitialRadialRefinement: 0
+    InitialNumberOfRadialGridPoints: 7
+    InitialSphericalHarmonicL: 8
+    RadialPartitioning: [1.75, 2.5, 3.25]
+    RadialDistribution: Linear
+    TimeDependentMaps:
+      InitialTime: 0.0
+      ShapeMap: None
+      RotationMap:
+        InitialAngularVelocity: [0.0, 0.0, 0.1]
+      ExpansionMap:
+        InitialValues: [1.0, -0.01, 0.0]
+        AsymptoticVelocityOuterBoundary: -0.01
+        DecayTimescaleOuterBoundary: 50.0
+      TranslationMap:
+        InitialValues: [[0.0, 0.0, 0.0], [0.05, -0.03, 0.02], [0.0, 0.0, 0.0]]
+      TransitionRotScaleTrans: True
+      NumberOfRadialShellsWithShapeMap: Auto
+    InnerBoundaryCondition:
+      DirichletAnalytic:
+        AnalyticPrescription: *InitialData
+    OuterBoundaryCondition:
+      DirichletAnalytic:
+        AnalyticPrescription: *InitialData
+
+VariableFixing:
+  FixConservatives:
+    Enable: false # Only needed when not using Kastaun for recovery
+    CutoffD: &CutoffD 1.1e-15
+    MinimumValueOfD: &MinimumD 1.0e-15
+    CutoffYe: 0.0
+    MinimumValueOfYe: 0.0
+    SafetyFactorForB: &BSafetyFactor 1.0e-12
+    SafetyFactorForS: 1.0e-12
+    SafetyFactorForSCutoffD: 1.0e-8
+    SafetyFactorForSSlope: 0.0001
+    MagneticField: AssumeZero
+  FixToAtmosphere:
+    DensityOfAtmosphere: 1.0e-15
+    DensityCutoff: &AtmosphereDensityCutoff 1.1e-15
+    VelocityLimiting:
+      AtmosphereMaxVelocity: 0
+      NearAtmosphereMaxVelocity: 1.0e-4
+      AtmosphereDensityCutoff: 3.0e-15
+      TransitionDensityBound: 3.0e-14
+    KappaLimiting:
+      DensityLowerBound: 2.0e-14
+      EplisonKappaMinus: 1.0e-3
+      DensityUpperBound: 2.0e-13
+      EpsilonKappaMax: 0.01
+      LimitAboveDensityUpperBound: False
+      MinTemperature: FromEos
+  LimitLorentzFactor:
+    Enable: true
+    MaxDensityCutoff: 1.0e-12
+    LorentzFactorCap: 10.0
+
+PrimitiveFromConservative:
+  CutoffDForInversion: *CutoffD
+  DensityWhenSkippingInversion: *MinimumD
+  KastaunMaxLorentzFactor: 10.0
+
+EvolutionSystem:
+  ValenciaDivClean:
+    DampingParameter: 0.0
+  GeneralizedHarmonic:
+    GaugeCondition:
+      Harmonic:
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 0.01
+        Amplitude: 0.12
+        Width: 7.884855
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -0.999
+        Amplitude: 0.999
+        Width: 30.0
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 0.01
+        Amplitude: 1.2
+        Width: 7.884855
+        Center: [0.0, 0.0, 0.0]
+
+SpatialDiscretization:
+  BoundaryCorrection:
+    ProductUpwindPenaltyAndHll:
+      UpwindPenalty:
+      Hll:
+        MagneticFieldMagnitudeForHydro: 1.0e-30
+        LightSpeedDensityCutoff: 1.0e-8
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - None:
+          BlocksToFilter: All
+    OnlyDgBlocksAndGroups: []
+    NumberOfSubcellPoints: Auto
+    Subcell:
+      TroubledCellIndicator:
+        PerssonTci:
+          Exponent: 4.0
+          NumHighestModes: 1
+        RdmpTci:
+          Delta0: 1.0e-7
+          Epsilon: 1.0e-3
+        FdToDgTci:
+          NumberOfStepsBetweenTciCalls: 1
+          MinTciCallsAfterRollback: 1
+          MinimumClearTcis: 1
+        AlwaysUseSubcells: true
+        EnableExtensionDirections: false
+        UseHalo: false
+      SubcellToDgReconstructionMethod: DimByDim
+      FiniteDifferenceDerivativeOrder: 2
+      FdInterpolationOrder: 1
+    TciOptions:
+      MinimumValueOfD: 1.0e-20
+      MinimumValueOfYe: 1.0e-20
+      MinimumValueOfTildeTau: 1.0e-50
+      AtmosphereDensity: *AtmosphereDensityCutoff
+      SafetyFactorForB: *BSafetyFactor
+      MagneticFieldCutoff: DoNotCheckMagneticField
+  SubcellSolver:
+    Reconstructor:
+      MonotonisedCentralPrim:
+        AtmosphereTreatment: Never
+        ReconstructRhoTimesTemperature: true
+    FilterOptions:
+      SpacetimeDissipation: 0.1
+
+EventsAndTriggersAtCheckpoints:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [0]
+    Events:
+      - ChangeSlabSize:
+          DelayChange: 0
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.2
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeD
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeTau
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeS
+              NormType: L2Norm
+              Components: Individual
+            - Name: RestMassDensity
+              NormType: Max
+              Components: Individual
+            - Name: Pressure
+              NormType: L2Norm
+              Components: Individual
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [3]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+            - TildeD
+            - TildeYe
+            - TildeTau
+            - TildeS
+            - TildeB
+            - TildePhi
+            - RestMassDensity
+            - Pressure
+            - SpatialVelocity
+            - LorentzFactor
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.015]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: RestMassDensity
+              NormType: Max
+              Components: Individual
+
+Patches:
+  MaxElementsPerPatch: Auto
+  DedicatedProcs: false
+  DgPatches: true
+  ObserveOnDevice: false
+
+EventsRunAtCleanup:
+  ObservationValue: -1000.0
+  Events:
+
+Observers:
+  VolumeFileName: "GhMhdTovStarDgPatchesShellsVolume"
+  ReductionFileName: "GhMhdTovStarDgPatchesShellsReductions"
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 16
+    Radius: [1]
+    Center: [0, 0, 0]
+    AngularOrdering: Cce
+
+Cce:
+  BondiSachsOutputFilePrefix: "BondiSachs"
+
+Interpolator:
+  Verbosity: Silent

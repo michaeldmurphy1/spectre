@@ -35,6 +35,17 @@ struct MaxElementsPerPatch {
 };
 
 /// \ingroup OptionTagsGroup
+/// The largest number of elements in a DG patch, if different from
+/// `MaxElementsPerPatch`
+struct MaxElementsPerDgPatch {
+  using type = Options::Auto<size_t>;
+  static constexpr Options::String help{
+      "The largest number of elements in a DG patch (see DgPatches), split "
+      "as for MaxElementsPerPatch. 'Auto' uses MaxElementsPerPatch."};
+  using group = PatchesGroup;
+};
+
+/// \ingroup OptionTagsGroup
 /// Whether patches compute the observations they support on the device (see
 /// `evolution::patches::Tags::ObserveOnDevice`)
 struct ObserveOnDevice {

@@ -538,5 +538,6 @@ InitialData:
 
 Patches:
   MaxElementsPerPatch: Auto
-  DedicatedProcs: false
+  MaxElementsPerDgPatch: Auto
+  Partitions: Auto
   ObserveOnDevice: true

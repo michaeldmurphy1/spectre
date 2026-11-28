@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "Domain/Block.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
@@ -30,7 +31,7 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     const bool subcell_enabled_at_external_boundary, const bool dg_patches,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs) {
+    const bool dedicated_procs, const bool dg_patches) {
   return evolution::patches::PatchTable<Dim>{
       blocks,
       initial_refinement_levels,
@@ -46,47 +47,18 @@ evolution::patches::PatchTable<Dim> patch_table(
           return not subcell_allowed_in_element(
               candidate, dg_mesh_of(candidate), only_dg_block_ids);
         };
-        // Elements that use subcell for the whole evolution, which are in FD
-        // patches
-        const auto always_fd = [&](const Element<Dim>& candidate) {
-          return starts_on_subcell_grid(candidate, dg_mesh_of(candidate),
-                                        only_dg_block_ids,
-                                        subcell_enabled_at_external_boundary);
-        };
         Mesh<Dim> dg_mesh = dg_mesh_of(element);
-        // The neighbors that elements of DG patches support: those that never
-        // use subcell, and FD elements that are the only neighbor in their
-        // direction, in the same block (so aligned and conforming) and with the
-        // same mesh
-        const auto supported_neighbor = [&](const auto& neighbors,
-                                            const ElementId<Dim>& id) {
-          const Element<Dim> neighbor = domain::create_initial_element(
-              id, blocks, initial_refinement_levels);
-          return never_fd(neighbor) or
-                 (neighbors.size() == 1 and
-                  id.block_id() == element.id().block_id() and
-                  dg_mesh_of(neighbor) == dg_mesh and always_fd(neighbor));
-        };
         if (dg_patches and never_fd(element)) {
-          const auto supported = [&](const Direction<Dim>& direction) {
-            const size_t block = element.id().block_id();
-            return block < dg_patch_external_boundaries.size() and
-                   dg_patch_external_boundaries[block].contains(direction);
-          };
-          if (not alg::all_of(element.external_boundaries(), supported) or
+          if (not element.external_boundaries().empty() or
               not alg::all_of(element.neighbors(), [&](const auto& neighbors) {
                 return alg::all_of(neighbors.second, [&](const auto& id) {
-                  return supported_neighbor(neighbors.second, id);
+                  return never_fd(domain::create_initial_element(
+                      id, blocks, initial_refinement_levels));
                 });
               })) {
             return std::nullopt;
           }
-          return typename evolution::patches::PatchTable<Dim>::Kind{
-              evolution::patches::Method::DiscontinuousGalerkin,
-              std::move(dg_mesh)};
         }
-        Mesh<Dim> dg_mesh = domain::create_initial_mesh(
-            initial_extents, element, Spectral::Basis::Legendre, i1_quadrature);
         if (not starts_on_subcell_grid(element, dg_mesh, only_dg_block_ids,
                                        subcell_enabled_at_external_boundary)) {
           return std::nullopt;
@@ -109,7 +81,7 @@ evolution::patches::PatchTable<Dim> patch_table(
       const std::vector<size_t>& only_dg_block_ids,                      \
       bool subcell_enabled_at_external_boundary, bool dg_patches,        \
       const std::optional<size_t>& max_elements_per_patch,               \
-      bool dedicated_procs);
+      bool dedicated_procs, bool dg_patches);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

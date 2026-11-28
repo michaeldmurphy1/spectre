@@ -25,6 +25,7 @@ spectre_target_headers(
   PatchElementsKokkos.hpp
   PatchState.hpp
   PatchTable.hpp
+  PatchVariantKokkos.hpp
   RunOnZerothElement.hpp
   SavedBatchesKokkos.hpp
   SelfStartKokkos.hpp

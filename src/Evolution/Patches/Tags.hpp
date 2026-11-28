@@ -34,6 +34,19 @@ struct MaxElementsPerPatch {
 };
 
 /// \ingroup OptionTagsGroup
+/// Whether the DG elements that can be evolved in DG patches are (see
+/// `evolution::dg::subcell::fd_patch::patch_table`)
+struct DgPatches {
+  using type = bool;
+  static constexpr Options::String help{
+      "Whether the DG elements that never use subcell (in or bordering "
+      "DG-only blocks), have no external boundaries, and whose neighbors "
+      "never use subcell either are evolved in DG patches on the device. "
+      "Otherwise they stay on the host."};
+  using group = PatchesGroup;
+};
+
+/// \ingroup OptionTagsGroup
 /// Whether patches compute the observations they support on the device (see
 /// `evolution::patches::Tags::ObserveOnDevice`)
 struct ObserveOnDevice {

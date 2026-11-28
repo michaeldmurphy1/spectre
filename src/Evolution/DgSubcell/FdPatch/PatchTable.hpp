@@ -36,11 +36,21 @@ namespace evolution::dg::subcell::fd_patch {
  * \brief The `evolution::patches::PatchTable` of the FD elements: the
  * elements that use the subcell (FD) grid for the whole evolution, i.e. for
  * which `evolution::dg::subcell::starts_on_subcell_grid()` is true (this
- * assumes `AlwaysUseSubcells`).
+ * assumes `AlwaysUseSubcells`). With `dg_patches`, also of the DG elements
+ * that can be evolved in DG patches (see `evolution::dg::dg_patch`).
  *
  * \details The DG meshes of the elements are Legendre meshes with
  * `i1_quadrature`, as `domain::create_initial_mesh()` creates them. The
  * elements of the `only_dg_block_ids` are never FD elements.
+ *
+ * The DG elements in DG patches (`evolution::patches::Method` is
+ * `DiscontinuousGalerkin`) are the elements that never use subcell (see
+ * `evolution::dg::subcell::subcell_allowed_in_element()`: those in or
+ * bordering one of the `only_dg_block_ids`, or whose meshes don't support it)
+ * that have no external boundaries and whose neighbors never use subcell
+ * either. So they never border FD elements, whose boundary data DG patches
+ * don't support, nor elements that may switch to FD. (The other elements
+ * that never use subcell stay in the `DgElementArray`.)
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -51,7 +61,7 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     bool subcell_enabled_at_external_boundary,
     const std::optional<size_t>& max_elements_per_patch = std::nullopt,
-    bool dedicated_procs = false);
+    bool dedicated_procs = false, bool dg_patches = false);
 
 namespace Tags {
 /// \ingroup DataBoxTagsGroup
@@ -66,6 +76,7 @@ struct PatchTable : db::SimpleTag {
       tmpl::list<::domain::OptionTags::DomainCreator<Dim>,
                  evolution::dg::OptionTags::OnlyDgBlocksAndGroups,
                  evolution::dg::OptionTags::Quadrature,
+                 evolution::patches::OptionTags::DgPatches,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
                  evolution::patches::OptionTags::DedicatedProcs>;
 
@@ -75,7 +86,7 @@ struct PatchTable : db::SimpleTag {
       const std::unique_ptr<::DomainCreator<Dim>>& domain_creator,
       const std::optional<std::vector<std::string>>&
           only_dg_block_and_group_names,
-      const Spectral::Quadrature i1_quadrature,
+      const Spectral::Quadrature i1_quadrature, const bool dg_patches,
       const std::optional<size_t>& max_elements_per_patch,
       const bool dedicated_procs) {
     const auto domain = domain_creator->create_domain();
@@ -86,7 +97,7 @@ struct PatchTable : db::SimpleTag {
             only_dg_block_and_group_names, domain_creator->block_names(),
             domain_creator->block_groups(), domain.blocks()),
         Metavariables::SubcellOptions::subcell_enabled_at_external_boundary,
-        max_elements_per_patch, dedicated_procs);
+        max_elements_per_patch, dedicated_procs, dg_patches);
   }
 };
 }  // namespace Tags

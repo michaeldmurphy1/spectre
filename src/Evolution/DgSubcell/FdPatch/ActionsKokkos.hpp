@@ -33,6 +33,8 @@ namespace evolution::dg::subcell::fd_patch::Actions {
  *
  * \details The elements of a patch never switch to DG, so they don't run the
  * initial TCI and send it their neighbors only for the DG elements' handshake.
+ * The elements of DG patches, which never switch to FD, send theirs as DG
+ * elements that can't use FD do (see `Patch::initial_rdmp_data`).
  */
 template <typename PatchTag, typename DgElementArray>
 struct SendInitialTciData {
@@ -69,7 +71,7 @@ struct SendInitialTciData {
 /*!
  * \brief Wait for the initial RDMP data and TCI decisions that the DG
  * neighbors send to the patch's elements during initialization, and discard
- * them, since the elements of a patch never switch to DG.
+ * them, since the elements of a patch never switch between FD and DG.
  */
 template <size_t Dim, typename PatchTag>
 struct ReceiveInitialTciData {
@@ -83,7 +85,7 @@ struct ReceiveInitialTciData {
       const int /*array_index*/, ActionList /*meta*/,
       const ParallelComponent* const /*meta*/) {
     const size_t number_of_dg_faces =
-        db::get<PatchTag>(box).patch_elements().number_of_dg_faces();
+        db::get<PatchTag>(box).number_of_dg_faces();
     if (number_of_dg_faces == 0) {
       return {Parallel::AlgorithmExecution::Continue, std::nullopt};
     }

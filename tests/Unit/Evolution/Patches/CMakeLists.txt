@@ -16,6 +16,7 @@ if (SPECTRE_KOKKOS)
     Test_ActionsKokkos.cpp
     Test_DeviceObservationsKokkos.cpp
     Test_HostCopyKokkos.cpp
+    Test_PatchVariantKokkos.cpp
     Test_SavedBatchesKokkos.cpp
     )
 endif()

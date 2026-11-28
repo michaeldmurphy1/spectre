@@ -182,8 +182,7 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
   const auto& patch = db::get<PatchTag>(*box);
   const auto& element_ids = patch.patch_elements().element_ids();
   const auto& domain = db::get<::domain::Tags::Domain<dim>>(*box);
-  const size_t number_of_points =
-      patch.patch_elements().subcell_mesh().number_of_grid_points();
+  const size_t number_of_points = sources.number_of_grid_points();
   const std::optional<std::string> section_observation_key =
       observers::get_section_observation_key<void>(*box);
   for_each_event([&](const auto* const derived_event) {

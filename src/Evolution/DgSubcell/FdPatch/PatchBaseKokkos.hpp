@@ -144,6 +144,13 @@ class PatchBase {
                                                         functions_of_time);
   }
 
+  /// The number of initial TCI messages that the patch receives from its DG
+  /// neighbors for each temporal id (see
+  /// `FdPatchElements::number_of_dg_faces()`)
+  size_t number_of_dg_faces() const {
+    return patch_elements_.number_of_dg_faces();
+  }
+
   /// Whether `messages` hold all the boundary data that the patch receives in
   /// a substep (see `FdPatchElements::received_all()`)
   bool received_all(

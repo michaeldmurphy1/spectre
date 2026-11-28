@@ -1,0 +1,230 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+#include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "Utilities/TMPL.hpp"
+
+#ifdef SPECTRE_KOKKOS
+/// \cond
+namespace PUP {
+class er;
+}  // namespace PUP
+/// \endcond
+
+namespace evolution::patches {
+/*!
+ * \brief A patch of any of the `Patches` (e.g. an FD patch or a DG patch of a
+ * system), so that one array of patches (see `PatchArray`) holds patches of
+ * different methods.
+ *
+ * \details The patch of each array element is constructed with the method of
+ * its patch in the patch table (see `PatchTable::method()`), by the system's
+ * actions that set up patches, which use `variant()`. The generic actions of
+ * patches (see `evolution::patches::Actions`) call the patch's operations
+ * through this class, which forwards them to the patch it holds. So all
+ * `Patches` have the same state (`state_tags`), the same host variables of
+ * the elements for events (`ElementVariables`), and the same sources of
+ * observables on the device (`device_observable_sources`), and their
+ * operations take the same arguments.
+ *
+ * The patch's `with_element_box()` calls a function with the DataBox of an
+ * element, whose type depends on the patch it holds, so the function must be
+ * callable with the DataBoxes of all `Patches`.
+ *
+ * Like the patches, this serializes nothing: the patches are rebuilt after a
+ * restart from a checkpoint.
+ */
+template <typename... Patches>
+class PatchVariant {
+  using FirstPatch = tmpl::front<tmpl::list<Patches...>>;
+
+ public:
+  using state_tags = typename FirstPatch::state_tags;
+  using ElementVariables = typename FirstPatch::ElementVariables;
+  using device_observable_sources =
+      typename FirstPatch::device_observable_sources;
+  /// The TCI status that the elements send to their neighbors
+  static constexpr int tci_status_sent = FirstPatch::tci_status_sent;
+
+  static_assert((... and
+                 std::is_same_v<typename Patches::state_tags, state_tags>),
+                "All patches must have the same state.");
+  static_assert(
+      (... and
+       std::is_same_v<typename Patches::ElementVariables, ElementVariables>),
+      "All patches must give their elements the same variables.");
+  static_assert((... and
+                 std::is_same_v<typename Patches::device_observable_sources,
+                                device_observable_sources>),
+                "All patches must have the same sources of observables.");
+  static_assert((... and (Patches::tci_status_sent == tci_status_sent)),
+                "All patches must send the same TCI status.");
+
+  PatchVariant() = default;
+  PatchVariant(const PatchVariant&) = delete;
+  PatchVariant& operator=(const PatchVariant&) = delete;
+  PatchVariant(PatchVariant&&) = default;
+  PatchVariant& operator=(PatchVariant&&) = default;
+  ~PatchVariant() = default;
+
+  template <typename Patch>
+    requires(... or std::is_same_v<Patch, Patches>)
+  explicit PatchVariant(Patch patch) : patch_(std::move(patch)) {}
+
+  /// @{
+  /// The patch
+  const std::variant<Patches...>& variant() const { return patch_; }
+  std::variant<Patches...>& variant() { return patch_; }
+  /// @}
+
+  /// The elements of the patch
+  const PatchElements& patch_elements() const {
+    return std::visit(
+        [](const auto& patch) -> const PatchElements& {
+          return patch.patch_elements();
+        },
+        patch_);
+  }
+
+  /// @{
+  /// Forwarded to the patch
+  template <typename... Args>
+  decltype(auto) prepare_send(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.prepare_send(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) received_all(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.received_all(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) receive(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.receive(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) compute_time_derivative(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.compute_time_derivative(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) update_variables(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.update_variables(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) fix_variables(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.fix_variables(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) check_last_step(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.check_last_step(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) initial_history(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.initial_history(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) initial_rdmp_data(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.initial_rdmp_data(std::forward<Args>(args)...);
+    });
+  }
+  size_t number_of_dg_faces() const {
+    return visit([](const auto& patch) { return patch.number_of_dg_faces(); });
+  }
+  template <typename... Args>
+  decltype(auto) save_initial_values(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.save_initial_values(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) restore_initial_values(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.restore_initial_values(std::forward<Args>(args)...);
+    });
+  }
+  void discard_initial_values() {
+    visit([](auto& patch) { patch.discard_initial_values(); });
+  }
+  template <typename... Args>
+  decltype(auto) element_variables_without_values(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.element_variables_without_values(
+          std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) element_variables(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.element_variables(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) dense_output(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.dense_output(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) dense_element_variables(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.dense_element_variables(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) observable_sources(Args&&... args) {
+    return visit([&](auto& patch) -> decltype(auto) {
+      return patch.observable_sources(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) prepare_element_boxes(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.prepare_element_boxes(std::forward<Args>(args)...);
+    });
+  }
+  template <typename... Args>
+  decltype(auto) with_element_box(Args&&... args) const {
+    return visit([&](const auto& patch) -> decltype(auto) {
+      return patch.with_element_box(std::forward<Args>(args)...);
+    });
+  }
+  /// @}
+
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& /*p*/) {}
+
+ private:
+  template <typename Function>
+  decltype(auto) visit(Function&& function) {
+    return std::visit(std::forward<Function>(function), patch_);
+  }
+  template <typename Function>
+  decltype(auto) visit(Function&& function) const {
+    return std::visit(std::forward<Function>(function), patch_);
+  }
+
+  std::variant<Patches...> patch_{};
+};
+}  // namespace evolution::patches
+#endif  // SPECTRE_KOKKOS

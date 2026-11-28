@@ -257,7 +257,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const PrimitiveVariables& primitives,
     const CellSpacetimeVariables& /*cell_spacetime_variables*/,
     const FaceSpacetimeVariables& /*face_spacetime_variables*/,
-    const TimeStepId& next_time_step_id, const size_t integration_order) {
+    const TimeStepId& /*time_step_id*/, const TimeStepId& next_time_step_id,
+    const size_t integration_order,
+    const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "ValenciaDivClean::fd_patch::Patch::prepare_send"};
   subcell::primitive_ghost_variables_on_device(

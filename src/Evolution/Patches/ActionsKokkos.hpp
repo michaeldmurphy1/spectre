@@ -50,7 +50,9 @@ namespace evolution::patches::Actions {
  * patches.
  *
  * The data is sent with the current `TimeStepId`, as elements send it, so the
- * neighbors in the `DgElementArray` receive it as from an element there.
+ * neighbors in the `DgElementArray` receive it as from an element there. The
+ * patch gets the current and next `TimeStepId` and the functions of time,
+ * since DG patches compute the volume terms of the substep before sending.
  */
 template <typename PatchTag, typename DgElementArray>
 struct SendBoundaryData {
@@ -67,22 +69,24 @@ struct SendBoundaryData {
         db::get<::Tags::Next<::Tags::TimeStepId>>(box);
     const size_t integration_order =
         db::get<history_tag<DbTagsList>>(box).integration_order();
-    auto outgoing = with_state<PatchTag>(
-        box,
-        [&box, &next_time_step_id, &integration_order](const auto&... state) {
-          return db::mutate<PatchTag>(
-              [&](const auto patch) {
-                return patch->prepare_send(Parallel::device_execution_space(),
-                                           state..., next_time_step_id,
-                                           integration_order);
-              },
-              make_not_null(&box));
-        });
+    const auto& functions_of_time =
+        Parallel::get<::domain::Tags::FunctionsOfTime>(cache);
+    auto outgoing = with_state<PatchTag>(box, [&](const auto&... state) {
+      return db::mutate<PatchTag>(
+          [&](const auto patch) {
+            return patch->prepare_send(
+                Parallel::device_execution_space(), state..., time_step_id,
+                next_time_step_id, integration_order, functions_of_time);
+          },
+          make_not_null(&box));
+    });
     const auto& patch_table =
         db::get<typename Metavariables::patch_table_tag>(box);
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
     auto& dg_proxy = Parallel::get_parallel_component<DgElementArray>(cache);
+    const Kokkos::Profiling::ScopedRegion region{
+        "patches::SendBoundaryData::send"};
     for (auto& message : outgoing) {
       if (message.receiver_is_dg) {
         Parallel::receive_data<
@@ -122,15 +126,16 @@ struct ReceiveBoundaryData {
     auto& inbox = tuples::get<Tags::BoundaryDataInbox<Dim>>(inboxes);
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
     const auto messages = inbox.find(time_step_id);
-    const typename Tags::BoundaryDataInbox<Dim>::messages_type no_messages{};
-    const auto& received =
-        messages == inbox.end() ? no_messages : messages->second;
+    typename Tags::BoundaryDataInbox<Dim>::messages_type no_messages{};
+    auto& received = messages == inbox.end() ? no_messages : messages->second;
     if (not db::get<PatchTag>(box).received_all(received)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
     db::mutate<PatchTag>(
         [&received](const auto patch) {
-          patch->receive(Parallel::device_execution_space(), received);
+          // The patch may take the data out of the messages, which are erased
+          patch->receive(Parallel::device_execution_space(),
+                         std::move(received));
         },
         make_not_null(&box));
     if (messages != inbox.end()) {

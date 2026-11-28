@@ -286,8 +286,9 @@ std::vector<patch_ns::OutgoingBoundaryData<3>>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
-    const PrimitiveVariables& primitives, const TimeStepId& next_time_step_id,
-    const size_t integration_order) {
+    const PrimitiveVariables& primitives, const TimeStepId& /*time_step_id*/,
+    const TimeStepId& next_time_step_id, const size_t integration_order,
+    const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::fd_patch::Patch::prepare_send"};
   subcell::primitive_ghost_variables_on_device(

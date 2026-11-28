@@ -120,6 +120,20 @@ class PatchBase {
         std::move(variables));
   }
 
+  /// Call `function` with the DataBox of the element in `slot` (see
+  /// `make_element_box()`), so that patches whose elements have DataBoxes of
+  /// different types can be used alike
+  template <typename Metavariables, typename Function>
+  void with_element_box(Parallel::GlobalCache<Metavariables>& cache,
+                        const Domain<3>& domain, const size_t slot,
+                        const double time, const TimeStepId& time_step_id,
+                        const TimeDelta& time_step, ElementVariables variables,
+                        const Function& function) const {
+    auto element_box = make_element_box(cache, domain, slot, time, time_step_id,
+                                        time_step, std::move(variables));
+    function(element_box);
+  }
+
   /// Prepare what the DataBoxes of `make_element_box()` at `time` share, on
   /// `exec`, which is fenced (see
   /// `FdPatchElements::prepare_host_inertial_cell_geometry()`)

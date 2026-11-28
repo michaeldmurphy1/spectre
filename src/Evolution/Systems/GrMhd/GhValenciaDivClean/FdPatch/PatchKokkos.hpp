@@ -287,14 +287,17 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
 
   /// Compute the ghost variables and fill the ghost zones between the
   /// elements of the patch, and return the boundary data for the neighbors
-  /// outside the patch, valid until `next_time_step_id`. The
-  /// `integration_order` is that of the time stepper history. The received
-  /// boundary data goes to `receive()`.
+  /// outside the patch for the substep `time_step_id`, valid until
+  /// `next_time_step_id`. The `integration_order` is that of the time stepper
+  /// history. The received boundary data goes to `receive()`. (The substep
+  /// and the functions of time aren't needed here; DG patches need them.)
   std::vector<evolution::dg::subcell::fd_patch::OutgoingBoundaryData<3>>
   prepare_send(const Kokkos::DefaultExecutionSpace& exec,
                const EvolvedVariables& evolved_variables,
                const PrimitiveVariables& primitives,
-               const TimeStepId& next_time_step_id, size_t integration_order);
+               const TimeStepId& time_step_id,
+               const TimeStepId& next_time_step_id, size_t integration_order,
+               const domain::FunctionsOfTimeMap& functions_of_time);
 
   /// The RDMP data that the elements send to their DG neighbors during
   /// initialization (see `initial_rdmp_data_for_dg_neighbors`)

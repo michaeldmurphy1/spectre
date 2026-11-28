@@ -73,8 +73,11 @@ struct MockPatch {
 
   std::vector<evolution::dg::subcell::fd_patch::OutgoingBoundaryData<3>>
   prepare_send(const Kokkos::DefaultExecutionSpace& /*exec*/,
-               const int& /*state*/, const TimeStepId& next_time_step_id,
-               const size_t integration_order) {
+               const int& /*state*/, const TimeStepId& time_step_id,
+               const TimeStepId& next_time_step_id,
+               const size_t integration_order,
+               const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
+    sent_time_step_id = time_step_id;
     sent_next_time_step_id = next_time_step_id;
     sent_integration_order = integration_order;
     evolution::dg::BoundaryData<3> data{};
@@ -142,6 +145,7 @@ struct MockPatch {
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& /*p*/) {}
 
+  std::optional<TimeStepId> sent_time_step_id{};
   std::optional<TimeStepId> sent_next_time_step_id{};
   size_t sent_integration_order = 0;
   size_t received = 0;
@@ -294,6 +298,7 @@ void test_step_actions() {
 
   // SendBoundaryData
   ActionTesting::next_action<patch_component>(make_not_null(&runner), 0);
+  CHECK(patch(runner).sent_time_step_id == time_step_id);
   CHECK(patch(runner).sent_next_time_step_id == next_time_step_id);
   CHECK(patch(runner).sent_integration_order == 2);
   const auto& dg_messages =

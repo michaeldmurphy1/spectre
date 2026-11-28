@@ -44,10 +44,15 @@ struct EvolutionMetavars
 };
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
-/// The metavariables of `EvolutionMetavars` with the FD elements evolved on the
-/// device in FD patches (`evolution::patches::PatchElementArray`, see
-/// `grmhd::GhValenciaDivClean::fd_patch::Patch` for what is supported). The DG
-/// elements are evolved on the host as in `EvolutionMetavars`.
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
+
+/// The metavariables of `EvolutionMetavars` with all elements evolved on the
+/// device in patches (`evolution::patches::PatchElementArray`): the FD
+/// elements in FD patches (see `grmhd::GhValenciaDivClean::fd_patch::Patch`)
+/// and the DG elements in DG patches (see
+/// `grmhd::GhValenciaDivClean::dg_patch::Patch`). There is no
+/// `DgElementArray`, and the patch table ERRORs for elements that patches
+/// can't evolve (see `evolution::dg::subcell::patches::patch_table`).
 ///
 /// With control systems, the patches wait for the functions of time as the
 /// elements do, switch the grid rotation if they hold the zeroth element, and

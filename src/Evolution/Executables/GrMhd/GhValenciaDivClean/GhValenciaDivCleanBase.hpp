@@ -262,7 +262,6 @@
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
-#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ReassignElementsKokkos.hpp"
 #endif  // SPECTRE_KOKKOS and USE_PATCHES
 
 /// \cond
@@ -1012,10 +1011,11 @@ struct GhValenciaDivCleanTemplateBase<
                          Parallel::Actions::TerminatePhase>>>>>;
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
-  // The FD elements on the device in FD patches, for metavariables that set
-  // `use_patches` (see `evolution::patches::PatchElementArray` and
-  // `grmhd::GhValenciaDivClean::fd_patch::Patch`)
-  using patch_tag = grmhd::GhValenciaDivClean::fd_patch::Tags::Patch<
+  // All elements on the device in FD and DG patches, for the metavariables of
+  // executables with patches (see `evolution::patches::PatchElementArray`,
+  // `grmhd::GhValenciaDivClean::fd_patch::Patch` and
+  // `grmhd::GhValenciaDivClean::dg_patch::Patch`)
+  using patch_tag = grmhd::GhValenciaDivClean::patches::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
   using patch_step_actions = tmpl::list<
       evolution::patches::Actions::SendBoundaryData<patch_tag>,
@@ -1032,7 +1032,10 @@ struct GhValenciaDivCleanTemplateBase<
                   Initialization::Actions::InitializeItems<
                       Initialization::TimeStepping<derived_metavars,
                                                    TimeStepper, false, true>>,
-                  grmhd::GhValenciaDivClean::fd_patch::Actions::InitializePatch<
+                  Initialization::Actions::InitializeItems<
+                      evolution::patches::InitializeElementCacheItems<
+                          derived_metavars, use_control_systems>>,
+                  grmhd::GhValenciaDivClean::patches::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
                   // As the elements of the `dg_element_array_component`, so
                   // that the patches have the measurements of the control
@@ -1092,7 +1095,7 @@ struct GhValenciaDivCleanTemplateBase<
           Parallel::PhaseActions<
               Parallel::Phase::Restart,
               tmpl::list<
-                  grmhd::GhValenciaDivClean::fd_patch::Actions::RebuildPatch<
+                  grmhd::GhValenciaDivClean::patches::Actions::RebuildPatch<
                       ordered_list_of_primitive_recovery_schemes>,
                   evolution::patches::Actions::RegisterWithObservers<patch_tag>,
                   Parallel::Actions::TerminatePhase>>,

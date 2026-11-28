@@ -144,8 +144,8 @@ class PatchBase {
                                                         functions_of_time);
   }
 
-  /// Whether `messages` hold all the boundary data that the patch receives in
-  /// a substep (see `FdPatchElements::received_all()`)
+  /// Whether `messages` and `device_messages` hold all the boundary data that
+  /// the patch receives in a substep (see `FdPatchElements::received_all()`)
   bool received_all(
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
           messages) const {

@@ -32,6 +32,7 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/Literals.hpp"
 
 namespace {
@@ -284,6 +285,72 @@ void test_different_meshes() {
   }
 }
 
+// With `dg_patches`, the elements that never use subcell (in or bordering a
+// DG-only block) without external boundaries whose neighbors never use
+// subcell either go into DG patches. In the 3x3 blocks of
+// `test_dg_only_surrounding_blocks` (12x12 elements), these are the elements
+// of the outer blocks except the 44 on the external boundary, and the 4
+// corner elements of the central block: its other 8 border elements border
+// its 4 FD elements.
+void test_dg_patches() {
+  const auto domain = rectilinear_domain<2>(
+      Index<2>{3, 3}, std::array<std::vector<double>, 2>{
+                          {{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0, 2.0, 3.0}}});
+  const std::vector<std::array<size_t, 2>> refinement(9, {{2, 2}});
+  const std::vector<std::array<size_t, 2>> extents(9, {{5, 5}});
+  const std::vector<size_t> only_dg_block_ids{0, 1, 2, 3, 5, 6, 7, 8};
+  const Mesh<2> mesh{5, Spectral::Basis::Legendre,
+                     Spectral::Quadrature::GaussLobatto};
+  const auto patches = patch_table<2>(
+      domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
+      only_dg_block_ids, true, std::nullopt, false, true);
+  // The FD patch is unchanged, numbered by its first element (in block 4),
+  // after the DG patch (from block 0)
+  REQUIRE(patches.number_of_patches() == 2);
+  CHECK(patches.method(0) == evolution::patches::Method::DiscontinuousGalerkin);
+  CHECK(patches.method(1) == evolution::patches::Method::FiniteDifference);
+  CHECK(patches.dg_mesh(0) == mesh);
+  CHECK(patches.dg_mesh(1) == mesh);
+  CHECK(patches.element_ids(0).size() == 128 - 44 + 4);
+  CHECK(patches.element_ids(1).size() == 4);
+  CHECK(patches.number_of_elements_outside_patches() == 144 - 88 - 4);
+  const auto never_fd = [&](const Element<2>& element) {
+    return not evolution::dg::subcell::subcell_allowed_in_element(
+        element, mesh, only_dg_block_ids);
+  };
+  for (const auto& element_id : patches.element_ids(0)) {
+    const auto element =
+        domain::create_initial_element(element_id, domain.blocks(), refinement);
+    CHECK(never_fd(element));
+    CHECK(element.external_boundaries().empty());
+    for (const auto& [direction, neighbors] : element.neighbors()) {
+      for (const auto& neighbor : neighbors) {
+        CHECK(never_fd(domain::create_initial_element(neighbor, domain.blocks(),
+                                                      refinement)));
+      }
+    }
+  }
+  // In a DG patch
+  CHECK(patches.location(ElementId<2>{1, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
+            .has_value());
+  // Borders the central block, whose elements next to it never use subcell
+  CHECK(patches.location(ElementId<2>{1, {{SegmentId{2, 1}, SegmentId{2, 3}}}})
+            .has_value());
+  // A corner of the central block, next to DG-only blocks and its border
+  // elements
+  CHECK(patches.location(ElementId<2>{4, {{SegmentId{2, 0}, SegmentId{2, 0}}}})
+            .has_value());
+  // Borders an FD element of the central block
+  CHECK_FALSE(
+      patches.location(ElementId<2>{4, {{SegmentId{2, 1}, SegmentId{2, 0}}}})
+          .has_value());
+  // On the external boundary
+  CHECK_FALSE(
+      patches.location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
+          .has_value());
+  test_serialization(patches);
+}
+
 template <bool EnabledAtExternalBoundary>
 struct Metavariables {
   struct SubcellOptions {
@@ -304,36 +371,45 @@ void test_tag() {
   // Periodic: no external boundaries, so all 4 elements are FD.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(true), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
             .number_of_elements() == 4);
   // The 2 elements at the ends are on the external boundary.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
             .number_of_elements() == 2);
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
             .number_of_elements() == 4);
   // Split into patches of at most 3 elements
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, 3, false)
+            Spectral::Quadrature::GaussLobatto, false, 3, false)
             .number_of_patches() == 2);
   // The other elements may avoid the processors of the patches
   CHECK_FALSE(tag::create_from_options<Metavariables<true>>(
                   make_interval(false), std::nullopt,
-                  Spectral::Quadrature::GaussLobatto, std::nullopt, false)
+                  Spectral::Quadrature::GaussLobatto, false, std::nullopt,
+                  false)
                   .dedicated_procs());
   const auto dedicated = tag::create_from_options<Metavariables<true>>(
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
-      std::nullopt, true);
+      false, std::nullopt, true);
   CHECK(dedicated.dedicated_procs());
   test_serialization(dedicated);
+  // DG patches of the DG-only interval without external boundaries
+  const auto with_dg_patches = tag::create_from_options<Metavariables<true>>(
+      make_interval(true), std::vector<std::string>{"Interval"},
+      Spectral::Quadrature::GaussLobatto, true, std::nullopt, false);
+  REQUIRE(with_dg_patches.number_of_patches() == 1);
+  CHECK(with_dg_patches.method(0) ==
+        evolution::patches::Method::DiscontinuousGalerkin);
+  CHECK(with_dg_patches.number_of_elements() == 4);
   CHECK(dedicated != tag::create_from_options<Metavariables<true>>(
                          make_interval(false), std::nullopt,
-                         Spectral::Quadrature::GaussLobatto, std::nullopt,
-                         false));
+                         Spectral::Quadrature::GaussLobatto, false,
+                         std::nullopt, false));
 }
 }  // namespace
 
@@ -344,5 +420,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.FdPatch.PatchTable",
   test_block_without_fd_elements();
   test_split_blocks();
   test_different_meshes();
+  test_dg_patches();
   test_tag();
 }

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "Domain/Block.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
@@ -30,18 +31,37 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     const bool subcell_enabled_at_external_boundary,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs) {
+    const bool dedicated_procs, const bool dg_patches) {
   return evolution::patches::PatchTable<Dim>{
       blocks, initial_refinement_levels,
       [&](const Element<Dim>& element)
           -> std::optional<typename evolution::patches::PatchTable<Dim>::Kind> {
-        // Elements of DG-only blocks can't use subcell, so don't build their
-        // meshes
-        if (alg::found(only_dg_block_ids, element.id().block_id())) {
-          return std::nullopt;
+        const auto dg_mesh_of = [&](const Element<Dim>& candidate) {
+          return domain::create_initial_mesh(initial_extents, candidate,
+                                             Spectral::Basis::Legendre,
+                                             i1_quadrature);
+        };
+        // Elements that never use subcell: in or bordering a DG-only block,
+        // or with meshes that don't support it
+        const auto never_fd = [&](const Element<Dim>& candidate) {
+          return not subcell_allowed_in_element(
+              candidate, dg_mesh_of(candidate), only_dg_block_ids);
+        };
+        Mesh<Dim> dg_mesh = dg_mesh_of(element);
+        if (dg_patches and never_fd(element)) {
+          if (not element.external_boundaries().empty() or
+              not alg::all_of(element.neighbors(), [&](const auto& neighbors) {
+                return alg::all_of(neighbors.second, [&](const auto& id) {
+                  return never_fd(domain::create_initial_element(
+                      id, blocks, initial_refinement_levels));
+                });
+              })) {
+            return std::nullopt;
+          }
+          return typename evolution::patches::PatchTable<Dim>::Kind{
+              evolution::patches::Method::DiscontinuousGalerkin,
+              std::move(dg_mesh)};
         }
-        Mesh<Dim> dg_mesh = domain::create_initial_mesh(
-            initial_extents, element, Spectral::Basis::Legendre, i1_quadrature);
         if (not starts_on_subcell_grid(element, dg_mesh, only_dg_block_ids,
                                        subcell_enabled_at_external_boundary)) {
           return std::nullopt;
@@ -64,7 +84,7 @@ evolution::patches::PatchTable<Dim> patch_table(
       const std::vector<size_t>& only_dg_block_ids,                      \
       bool subcell_enabled_at_external_boundary,                         \
       const std::optional<size_t>& max_elements_per_patch,               \
-      bool dedicated_procs);
+      bool dedicated_procs, bool dg_patches);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

@@ -372,6 +372,7 @@ EventsAndDenseTriggers:
 Patches:
   MaxElementsPerPatch: Auto
   DedicatedProcs: false
+  DgPatches: false
   ObserveOnDevice: true
 
 EventsRunAtCleanup:

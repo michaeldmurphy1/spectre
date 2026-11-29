@@ -16,6 +16,7 @@ spectre_target_headers(
   GeometryKokkos.hpp
   HostFaces.hpp
   HostFaces.tpp
+  TensorYlmFilterKokkos.hpp
   )
 
 spectre_target_sources(
@@ -24,6 +25,7 @@ spectre_target_sources(
   DgPatchElementsKokkos.cpp
   FilterKokkos.cpp
   GeometryKokkos.cpp
+  TensorYlmFilterKokkos.cpp
   )
 
 target_link_libraries(
@@ -45,4 +47,6 @@ target_link_libraries(
 
   PRIVATE
   ErrorHandling
+  SphericalHarmonics
+  TensorYlm
   )

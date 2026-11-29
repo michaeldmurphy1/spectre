@@ -379,6 +379,28 @@ void test_supports_mesh() {
                                           Spectral::Quadrature::Equiangular}}));
 }
 
+// The filter applied by `apply` (to a `gsl::not_null<Variables<TagList>*>`)
+// filters a non-owning view in place, as `ApplyBoundaryCorrections` passes the
+// boundary corrections, and gives the `expected` values
+template <typename Apply>
+void check_filters_view_in_place(const Variables<TagList>& initial,
+                                 const Variables<TagList>& expected,
+                                 const Apply& apply,
+                                 const Approx& custom_approx) {
+  // Filtered through the view
+  Variables<TagList> backing_vars{initial.number_of_grid_points()};
+  backing_vars = initial;
+  auto view =
+      backing_vars
+          .template reference_with_different_prefixes<Variables<TagList>>();
+  const auto* const original_data = backing_vars.data();
+  REQUIRE_FALSE(view.is_owning());
+  apply(make_not_null(&view));
+  CHECK_FALSE(view.is_owning());
+  CHECK(view.data() == original_data);
+  CHECK_VARIABLES_CUSTOM_APPROX(backing_vars, expected, custom_approx);
+}
+
 void test_apply_in_volume() {
   INFO("apply_in_volume");
   const Approx custom_approx = Approx::custom().epsilon(5.0e-13);
@@ -410,6 +432,12 @@ void test_apply_in_volume() {
         expected_volume(mesh, initial_vars, p.num_modes_to_kill, p.angular_half,
                         p.radial_half, p.z_half);
     CHECK_VARIABLES_CUSTOM_APPROX(vars, expected, custom_approx);
+    check_filters_view_in_place(
+        initial_vars, expected,
+        [&](const auto view) {
+          filter.apply_in_volume(view, mesh, std::nullopt, std::nullopt);
+        },
+        custom_approx);
   }
 
   // The top-mode cutoff genuinely removes the highest angular modes: with a
@@ -456,6 +484,12 @@ void test_apply_on_boundary() {
         Spectral::filtering::exponential_filter(
             face.slice_through(1), 36.0, static_cast<unsigned>(*z_half)));
     CHECK_VARIABLES_CUSTOM_APPROX(vars, expected, custom_approx);
+    check_filters_view_in_place(
+        initial, expected,
+        [&](const auto view) {
+          filter.apply_on_boundary(view, face, std::nullopt, std::nullopt);
+        },
+        custom_approx);
   }
 
   // Angular faces do not exist: the angular (Fourier) direction is periodic, so
@@ -492,6 +526,12 @@ void test_apply_on_boundary() {
                          Spectral::filtering::zero_highest_modes(
                              face.slice_through(1), num_modes_to_kill));
     CHECK_VARIABLES_CUSTOM_APPROX(vars, expected, custom_approx);
+    check_filters_view_in_place(
+        initial, expected,
+        [&](const auto view) {
+          filter.apply_on_boundary(view, face, std::nullopt, std::nullopt);
+        },
+        custom_approx);
   }
 }
 

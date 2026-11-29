@@ -221,7 +221,13 @@ void SphericalShell<TagList>::apply_in_volume(
     const std::array<std::reference_wrapper<const Matrix>, 3> radial_filter{
         std::cref(cached_radial_filter_matrix_), std::cref(empty),
         std::cref(empty)};
-    *vars = apply_matrices(radial_filter, *vars, mesh.extents());
+    // Filter a non-owning `vars` in place, e.g. the view of the boundary
+    // corrections that `ApplyBoundaryCorrections` passes
+    if (vars->is_owning()) {
+      *vars = apply_matrices(radial_filter, *vars, mesh.extents());
+    } else {
+      vars->assign_subset(apply_matrices(radial_filter, *vars, mesh.extents()));
+    }
   }
 }
 

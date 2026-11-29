@@ -352,6 +352,28 @@ void make_jacobians(
                           *jac_grid_to_inertial);
 }
 
+// The filter applied by `apply` (to a `gsl::not_null<Variables<TagList>*>`)
+// filters a non-owning view in place, as `ApplyBoundaryCorrections` passes the
+// boundary corrections, and gives the `expected` values
+template <typename Apply>
+void check_filters_view_in_place(const Variables<TagList>& initial,
+                                 const Variables<TagList>& expected,
+                                 const Apply& apply,
+                                 const Approx& custom_approx) {
+  // Filtered through the view
+  Variables<TagList> backing_vars{initial.number_of_grid_points()};
+  backing_vars = initial;
+  auto view =
+      backing_vars
+          .template reference_with_different_prefixes<Variables<TagList>>();
+  const auto* const original_data = backing_vars.data();
+  REQUIRE_FALSE(view.is_owning());
+  apply(make_not_null(&view));
+  CHECK_FALSE(view.is_owning());
+  CHECK(view.data() == original_data);
+  CHECK_VARIABLES_CUSTOM_APPROX(backing_vars, expected, custom_approx);
+}
+
 void test_apply_in_volume() {
   INFO("apply_in_volume");
   const Approx custom_approx = Approx::custom().epsilon(5.0e-12);
@@ -426,6 +448,13 @@ void test_apply_in_volume() {
     const auto vars = run_filter(filter);
     const auto expected = expected_after(2, 16, 8);
     CHECK_VARIABLES_CUSTOM_APPROX(vars, expected, custom_approx);
+    check_filters_view_in_place(
+        initial_vars, expected,
+        [&](const auto view) {
+          filter.apply_in_volume(view, mesh, inv_jac_grid_to_inertial,
+                                 jac_grid_to_inertial);
+        },
+        custom_approx);
   }
 
   // Case 3: radial filter only, no angular cutoff.
@@ -436,6 +465,13 @@ void test_apply_in_volume() {
     const auto vars = run_filter(filter);
     const auto expected = expected_after(0, std::nullopt, 4);
     CHECK_VARIABLES_CUSTOM_APPROX(vars, expected, custom_approx);
+    check_filters_view_in_place(
+        initial_vars, expected,
+        [&](const auto view) {
+          filter.apply_in_volume(view, mesh, inv_jac_grid_to_inertial,
+                                 jac_grid_to_inertial);
+        },
+        custom_approx);
   }
 
   // Case 4: SphericalShell::apply_in_volume errors when jacobians are absent.

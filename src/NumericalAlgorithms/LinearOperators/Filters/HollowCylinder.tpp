@@ -227,7 +227,13 @@ void HollowCylinder<TagList>::apply_in_volume(
   }
   const std::array<std::reference_wrapper<const Matrix>, 3> filter{
       std::cref(radial), std::cref(angular), std::cref(z)};
-  *vars = apply_matrices(filter, *vars, mesh.extents());
+  // Filter a non-owning `vars` in place, e.g. the view of the boundary
+  // corrections that `ApplyBoundaryCorrections` passes
+  if (vars->is_owning()) {
+    *vars = apply_matrices(filter, *vars, mesh.extents());
+  } else {
+    vars->assign_subset(apply_matrices(filter, *vars, mesh.extents()));
+  }
 }
 
 template <typename TagList>
@@ -279,7 +285,13 @@ void HollowCylinder<TagList>::apply_on_boundary(
   if (filter[0].get().columns() == 0 and filter[1].get().columns() == 0) {
     return;
   }
-  *vars = apply_matrices(filter, *vars, mesh.extents());
+  // Filter a non-owning `vars` in place, e.g. the view of the boundary
+  // corrections that `ApplyBoundaryCorrections` passes
+  if (vars->is_owning()) {
+    *vars = apply_matrices(filter, *vars, mesh.extents());
+  } else {
+    vars->assign_subset(apply_matrices(filter, *vars, mesh.extents()));
+  }
 }
 
 template <typename TagList>

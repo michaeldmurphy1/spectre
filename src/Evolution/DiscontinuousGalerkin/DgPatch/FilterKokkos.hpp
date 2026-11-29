@@ -1,0 +1,169 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "DataStructures/ApplyMatricesKokkos.hpp"
+#include "DataStructures/DataVector.hpp"
+#include "DataStructures/Index.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+
+#ifdef SPECTRE_KOKKOS
+/// \cond
+namespace Filters {
+template <size_t Dim, typename TagList>
+class Filter;
+}  // namespace Filters
+/// \endcond
+
+namespace evolution::dg::dg_patch {
+namespace FilterKokkos_detail {
+// A linear operator that acts on each component separately, applied to the
+// values of up to `number_of_components` components at the grid points
+struct Operator {
+  size_t number_of_components = 0;
+  std::function<std::vector<DataVector>(const std::vector<DataVector>&)>
+      apply{};
+};
+
+// What a dimension of the points that a filter acts on is: a line (Legendre,
+// Chebyshev or Fourier), the radius or the angle of a disk (ZernikeB2), or
+// absent (extent 1, the normal dimension of a face)
+enum class DimensionKind { Line, DiskRadius, DiskAngle, Absent };
+
+// The kinds of the dimensions of the `mesh`, or of the face of the mesh in
+// the `direction` (with the normal dimension absent)
+std::array<DimensionKind, 3> dimension_kinds(
+    const Mesh<3>& mesh, const std::optional<Direction<3>>& direction);
+
+// The stages of `DeviceMatrixStages` that apply the `filter` to the points
+// with the `extents`, of the `kinds`. The filter must be a product of
+// operators in the lines and the disk, each of which keeps constants, which
+// `check_stages` verifies. The matrices are extracted by applying the filter
+// to a delta function in one dimension (times a Fourier mode in a disk's
+// angle) and constants in the others.
+std::vector<DeviceMatrixStages::Stage> filter_stages(
+    const Operator& filter, const Index<3>& extents,
+    const std::array<DimensionKind, 3>& kinds);
+
+// The `stages` applied on the host to the `data` with the `extents`
+DataVector apply_stages(const std::vector<DeviceMatrixStages::Stage>& stages,
+                        const Index<3>& extents, const DataVector& data);
+
+// Pseudo-random values in [-1, 1] at the points of `number_of_points`, from
+// the `seed`
+DataVector random_values(size_t number_of_points, size_t seed);
+
+// ERRORs if the `stages` (on the `extents`) don't give the filter's
+// `expected` values on the `data`, naming the `filter_name` and `where`
+void check_stages(const std::vector<DeviceMatrixStages::Stage>& stages,
+                  const Index<3>& extents, const DataVector& data,
+                  const DataVector& expected, const std::string& filter_name,
+                  const std::string& where);
+}  // namespace FilterKokkos_detail
+
+/*!
+ * \brief A spectral filter (`Filters::Filter`) of some elements of a DG patch
+ * on the device, in the volume and on the faces.
+ *
+ * \details The filter is applied as the host applies it to an element: in the
+ * volume to the evolved variables after the update of a substep (as
+ * `dg::Actions::SpectralFilter`), and on the faces to the boundary
+ * corrections before lifting (as `ApplyBoundaryCorrections`), in the substeps
+ * that the filter chooses. DG patches use global time stepping with one step
+ * per slab, so the step number within the slab is 0.
+ *
+ * The filter is a sequence of stages of 1D matrices (`DeviceMatrixStages`),
+ * extracted from the host filter on construction (see `make_device_filter`)
+ * and checked against it on pseudo-random data, so the device applies the same
+ * linear operator as the host, to roundoff. This supports filters that act on
+ * each component separately and are products of operators in each line
+ * (Legendre, Chebyshev, Fourier) and in the disk (ZernikeB2) of the mesh, e.g.
+ * `Filters::Hypercube`, `Filters::HollowCylinder` and
+ * `Filters::FilledCylinder`. Filters that need Jacobians (e.g.
+ * `Filters::SphericalShell`) are an error.
+ */
+class DeviceFilter {
+ public:
+  using View = Kokkos::View<double***, Kokkos::LayoutStride>;
+
+  /// When the filter acts, as `Filters::Filter` says for step number 0
+  struct Schedule {
+    bool volume_on_substep = false;
+    bool volume_on_step = false;
+    bool boundary_on_substep = false;
+    bool boundary_on_step = false;
+  };
+
+  DeviceFilter() = default;
+  /// The filter with the `volume` stages (none if it doesn't filter the
+  /// volume) on the `mesh` and the `face` stages for each of the
+  /// `face_directions` (none if it doesn't filter the faces), acting on the
+  /// elements in the `slots` of a patch of `number_of_elements`
+  DeviceFilter(
+      const Mesh<3>& mesh, const std::vector<Direction<3>>& face_directions,
+      const std::optional<std::vector<DeviceMatrixStages::Stage>>&
+          volume_stages,
+      const std::optional<std::vector<std::vector<DeviceMatrixStages::Stage>>>&
+          face_stages,
+      Schedule schedule, std::vector<size_t> slots, size_t number_of_elements);
+
+  /// The slots of the elements that the filter acts on
+  const std::vector<size_t>& slots() const { return slots_; }
+
+  /// Whether the filter acts in the volume (on the faces) in a substep that
+  /// completes a step or not
+  bool filters_volume(bool step_complete) const;
+  bool filters_faces(bool step_complete) const;
+
+  /// Filter the `variables` (indexed by point, component and slot) of the
+  /// filter's elements in place, enqueued on `exec`
+  void apply_in_volume(const Kokkos::DefaultExecutionSpace& exec,
+                       const View& variables);
+
+  /// Filter the `corrections` (indexed by point, component and slot) on the
+  /// face `face` (an index into the `face_directions`) of the filter's
+  /// elements in place, enqueued on `exec`
+  void apply_on_face(const Kokkos::DefaultExecutionSpace& exec, size_t face,
+                     const View& corrections);
+
+ private:
+  void apply(const Kokkos::DefaultExecutionSpace& exec,
+             DeviceMatrixStages& stages, const View& data);
+
+  Schedule schedule_{};
+  std::optional<DeviceMatrixStages> volume_{};
+  std::vector<DeviceMatrixStages> faces_{};
+  std::vector<size_t> slots_{};
+  // The slots on the device, empty if the filter acts on all elements
+  Kokkos::View<size_t*> device_slots_{};
+  // The data of the filter's elements and the filtered data, reused while
+  // their sizes don't grow
+  std::array<Kokkos::View<double*>, 2> buffers_{};
+};
+
+/*!
+ * \brief The `filter` on the device (see `DeviceFilter`) of the elements in the
+ * `slots` of a DG patch with `number_of_elements` and the `mesh`, whose faces
+ * are in the `face_directions` (see `DgPatchElements::face_directions()`).
+ *
+ * \details Only the parts that the filter applies (volume or faces, in any
+ * substep or step) are extracted. ERRORs if the filter isn't supported on the
+ * device or if its stages don't reproduce the host filter.
+ */
+template <typename TagList>
+DeviceFilter make_device_filter(
+    const Filters::Filter<3, TagList>& filter, const Mesh<3>& mesh,
+    const std::vector<Direction<3>>& face_directions, std::vector<size_t> slots,
+    size_t number_of_elements);
+}  // namespace evolution::dg::dg_patch
+#endif  // SPECTRE_KOKKOS

@@ -35,6 +35,8 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/FixingAndRecoveryKokkos.hpp"
 #include "Evolution/VariableFixing/LimitLorentzFactor.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "PointwiseFunctions/ConstraintDamping/DampingFunction.hpp"
 #include "PointwiseFunctions/ConstraintDamping/GaussianSum.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
@@ -472,14 +474,23 @@ class Patch {
   // computes: those with neighbors in the patch and the faces processed on
   // the host whose corrections follow from the neighbors' data on the face
   std::vector<Kokkos::View<bool*>> boundary_terms_on_device_{};
-  // Faces processed on the host in one direction with the same mortar onto
-  // which their data is projected (see `HostFaces::corrections_on_mortar`),
-  // whose boundary corrections the device computes on the mortar: the
-  // projections, the neighbors' data on the mortars (in pinned memory, and on
-  // the device), and the data and corrections on the faces and mortars
+  // Faces in one direction with the same mortar onto which their data is
+  // projected, whose boundary corrections the device computes on the mortar:
+  // faces processed on the host (see `HostFaces::corrections_on_mortar`) or
+  // exchanged faces (see `DgPatchElements::exchanged_faces()`), their indices
+  // there and slots, the meshes, the projections, the neighbors' data on the
+  // mortars (for faces processed on the host in pinned memory, and on the
+  // device), and the data and corrections on the faces and mortars. The
+  // packaged data on the mortars is that of the last `prepare_send()`.
+  using MortarSize = std::array<Spectral::SegmentSize, 2>;
   struct MortarFaces {
     size_t face = 0;
-    std::vector<size_t> host_faces{};
+    bool exchanged = false;
+    Mesh<2> face_mesh{};
+    Mesh<2> mortar_mesh{};
+    MortarSize mortar_size{};
+    std::vector<size_t> faces{};
+    std::vector<size_t> host_slots{};
     Kokkos::View<size_t*> slots{};
     DeviceMatrixStages to_mortar{};
     DeviceMatrixStages from_mortar{};
@@ -491,6 +502,11 @@ class Patch {
     BatchedVariables<subcell::evolved_tags_on_device> corrections_on_face{};
   };
   std::vector<MortarFaces> mortar_faces_{};
+  // The batches of the data of the exchanged faces on their mortars: the
+  // packaged data of the faces in each direction, followed by that on the
+  // mortars of the `mortar_faces_` (see `DeviceFaceExchange`)
+  std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>
+  exchange_batches() const;
   // The packaged data and corrections of each face processed on the host (in
   // the order of `DgPatchElements::host_faces()`), referring to the pinned
   // batches. The packaged data is that of the last `prepare_send()`.

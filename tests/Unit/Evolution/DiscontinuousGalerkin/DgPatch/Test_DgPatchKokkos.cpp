@@ -26,6 +26,8 @@
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/Element.hpp"
+#include "Domain/Structure/OrientationMap.hpp"
+#include "Domain/Structure/OrientationMapHelpers.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
@@ -53,6 +55,7 @@
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -358,8 +361,8 @@ void test_exchanged_faces() {
                                    local_patches};
     CHECK(elements.host_faces().size() == 6);
     CHECK(elements.exchanged_faces().empty());
-    const evolution::dg::dg_patch::DeviceFaceExchange exchange{exec, 3,
-                                                               elements, 3};
+    const evolution::dg::dg_patch::DeviceFaceExchange exchange{
+        exec, 3, elements, 3, {}, {}};
     CHECK(exchange.neighbor_patches().empty());
   }
 
@@ -372,7 +375,13 @@ void test_exchanged_faces() {
                           ::domain::FunctionsOfTimeMap{}, local_patches);
     CHECK(elements.back().host_faces().empty());
     REQUIRE(elements.back().exchanged_faces().size() == 6);
-    exchanges.emplace_back(exec, patch, elements.back(), 3);
+    // The faces' data is in the batches of the faces' directions
+    std::vector<std::pair<size_t, size_t>> batches{};
+    for (const auto& face : elements.back().exchanged_faces()) {
+      CHECK_FALSE(face.projected);
+      batches.emplace_back(face.face, face.slot);
+    }
+    exchanges.emplace_back(exec, patch, elements.back(), 3, batches, batches);
   }
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
     // The neighbors are the patches whose elements are the faces' neighbors
@@ -433,6 +442,145 @@ void test_exchanged_faces() {
           for (size_t c = 0; c < 3; ++c) {
             CHECK(host_exterior(f, c, 0) == approx(host_interior(f, c, 0)));
           }
+        }
+      }
+    }
+  }
+}
+
+// With one element per patch and 4 and 5 points per dimension in the lower
+// and upper blocks in z, the faces between them are exchanged with the data of
+// the side with fewer points projected onto the mortar, and each face gathers
+// the neighbor's data that `HostFaces` would send: on the neighbor's mortar,
+// oriented
+void test_exchanged_projected_faces() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  const PatchTable<3> patch_table{
+      domain.blocks(), domain_creator.initial_refinement_levels(),
+      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+        return PatchTable<3>::Kind{
+            .method = evolution::patches::Method::DiscontinuousGalerkin,
+            .dg_mesh = Mesh<3>{element.id().block_id() < 4 ? 4_st : 5_st,
+                               Spectral::Basis::Legendre,
+                               Spectral::Quadrature::GaussLobatto}};
+      },
+      1};
+  const size_t number_of_patches = patch_table.number_of_patches();
+  REQUIRE(number_of_patches == 8);
+  const Kokkos::DefaultExecutionSpace exec{};
+  const std::vector<bool> local_patches(number_of_patches, true);
+  std::vector<DgPatchElements> elements{};
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    elements.emplace_back(exec, domain, patch_table, patch,
+                          domain_creator.initial_refinement_levels(), 0.0,
+                          ::domain::FunctionsOfTimeMap{}, local_patches);
+    CHECK(elements.back().host_faces().empty());
+    REQUIRE(elements.back().exchanged_faces().size() == 6);
+  }
+  using Data = Variables<tmpl::list<::Tags::TempI<0, 3>>>;
+  // The data that the face `face` of the patch `patch` sends: on its mortar,
+  // projected if it has fewer points
+  const auto sent_data =
+      [&](const size_t patch,
+          const DgPatchElements::ExchangedFace& face) -> Data {
+    const Mesh<3>& mesh = elements[patch].dg_mesh();
+    const Direction<3>& direction =
+        elements[patch].face_directions()[face.face];
+    const auto on_face = face_values(
+        values(elements[patch].element_maps()[0], mesh), mesh, direction);
+    Data result{on_face.get(0).size()};
+    get<::Tags::TempI<0, 3>>(result) = on_face;
+    if (face.projected) {
+      result = ::dg::project_to_mortar(result,
+                                       mesh.slice_away(direction.dimension()),
+                                       face.mortar_mesh, face.mortar_size);
+    }
+    return result;
+  };
+
+  // Each face's data in its own batch
+  std::vector<evolution::dg::dg_patch::DeviceFaceExchange> exchanges{};
+  std::vector<std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>>> sources(
+      number_of_patches);
+  std::vector<std::vector<std::pair<size_t, size_t>>> notices(
+      number_of_patches);
+  size_t number_of_projected = 0;
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    std::vector<std::pair<size_t, size_t>> batches{};
+    std::vector<evolution::dg::dg_patch::DeviceFaceExchange::ConstView>
+        source_views{};
+    const auto& faces = elements[patch].exchanged_faces();
+    for (size_t k = 0; k < faces.size(); ++k) {
+      batches.emplace_back(k, 0);
+      number_of_projected += faces[k].projected ? 1 : 0;
+      const Data data = sent_data(patch, faces[k]);
+      CHECK(data.number_of_grid_points() ==
+            faces[k].mortar_mesh.number_of_grid_points());
+      const Kokkos::View<double***, Kokkos::LayoutLeft> source{
+          "source", data.number_of_grid_points(), 3, 1};
+      const auto host_source = Kokkos::create_mirror_view(source);
+      for (size_t f = 0; f < data.number_of_grid_points(); ++f) {
+        for (size_t c = 0; c < 3; ++c) {
+          host_source(f, c, 0) = get<::Tags::TempI<0, 3>>(data).get(c)[f];
+        }
+      }
+      Kokkos::deep_copy(source, host_source);
+      sources[patch].push_back(source);
+      source_views.emplace_back(source);
+    }
+    exchanges.emplace_back(exec, patch, elements[patch], 3, batches, batches);
+    const size_t buffer = exchanges.back().write(exec, source_views);
+    for (const size_t neighbor : exchanges.back().neighbor_patches()) {
+      notices[neighbor].emplace_back(patch, buffer);
+    }
+  }
+  exec.fence();
+  // The faces between the lower and upper blocks in z, from both sides
+  CHECK(number_of_projected == 8);
+
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    CAPTURE(patch);
+    const Element<3>& element = elements[patch].elements()[0];
+    const auto& faces = elements[patch].exchanged_faces();
+    for (size_t k = 0; k < faces.size(); ++k) {
+      const auto& face = faces[k];
+      CAPTURE(face.neighbor);
+      CAPTURE(face.neighbor_direction);
+      const size_t mortar_points = face.mortar_mesh.number_of_grid_points();
+      const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
+          "exterior", mortar_points, 3, 1};
+      exchanges[patch].gather(exec, exterior, k, notices[patch]);
+      const auto host_exterior =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
+
+      // The neighbor's face, its data and the orientation of the neighbor
+      const size_t neighbor_patch = face.neighbor_patch;
+      const auto& neighbor_faces = elements[neighbor_patch].exchanged_faces();
+      const auto neighbor_face = std::ranges::find_if(
+          neighbor_faces, [&](const DgPatchElements::ExchangedFace& other) {
+            return other.neighbor == element.id() and
+                   elements[neighbor_patch].face_directions()[other.face] ==
+                       face.neighbor_direction;
+          });
+      REQUIRE(neighbor_face != neighbor_faces.end());
+      CHECK_FALSE((face.projected and neighbor_face->projected));
+      CHECK(neighbor_face->mortar_mesh.number_of_grid_points() ==
+            mortar_points);
+      const OrientationMap<3>& neighbor_orientation =
+          elements[neighbor_patch]
+              .elements()[0]
+              .neighbors()
+              .at(face.neighbor_direction)
+              .orientation(element.id());
+      const Data neighbor_data = sent_data(neighbor_patch, *neighbor_face);
+      for (size_t c = 0; c < 3; ++c) {
+        const DataVector expected = orient_variables_on_slice(
+            get<::Tags::TempI<0, 3>>(neighbor_data).get(c),
+            neighbor_face->mortar_mesh.extents(),
+            face.neighbor_direction.dimension(), neighbor_orientation);
+        for (size_t f = 0; f < mortar_points; ++f) {
+          CHECK(host_exterior(f, c, 0) == approx(expected[f]));
         }
       }
     }
@@ -764,6 +912,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
   test_device_faces();
   test_host_faces();
   test_exchanged_faces();
+  test_exchanged_projected_faces();
   test_host_geometry();
   test_gather_and_scatter();
   test_device_filters();

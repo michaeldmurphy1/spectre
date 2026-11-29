@@ -203,9 +203,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   host_face_packaged_data_.resize(host_faces.size());
   host_face_corrections_.resize(host_faces.size());
   host_face_exterior_.resize(host_faces.size());
-  face_exchange_ = evolution::dg::dg_patch::DeviceFaceExchange{
-      exec, patch, patch_elements_,
-      Variables<packaged_data_tags>::number_of_independent_components};
   const auto& face_directions = patch_elements_.face_directions();
   for (size_t face = 0; face < face_directions.size(); ++face) {
     const size_t number_of_face_points =
@@ -236,7 +233,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         }
       }
       for (const auto& exchanged : patch_elements_.exchanged_faces()) {
-        if (exchanged.face == face) {
+        if (exchanged.face == face and not exchanged.projected) {
           host_on_device(exchanged.slot) = true;
         }
       }
@@ -266,49 +263,71 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
 
-  // The faces processed on the host whose corrections the device computes on
-  // their mortars, grouped by direction and mortar
+  // The faces whose corrections the device computes on their mortars,
+  // grouped by direction and mortar: those processed on the host and the
+  // exchanged faces whose data is projected
+  const auto add_mortar_face =
+      [this](const bool exchanged, const size_t index, const size_t face,
+             const size_t slot, const Mesh<2>& face_mesh,
+             const Mesh<2>& mortar_mesh, const MortarSize& mortar_size) {
+        auto group =
+            std::ranges::find_if(mortar_faces_, [&](const MortarFaces& faces) {
+              return faces.exchanged == exchanged and faces.face == face and
+                     faces.mortar_mesh == mortar_mesh and
+                     faces.mortar_size == mortar_size;
+            });
+        if (group == mortar_faces_.end()) {
+          group = mortar_faces_.insert(mortar_faces_.end(),
+                                       MortarFaces{.face = face,
+                                                   .exchanged = exchanged,
+                                                   .face_mesh = face_mesh,
+                                                   .mortar_mesh = mortar_mesh,
+                                                   .mortar_size = mortar_size});
+        }
+        group->faces.push_back(index);
+        group->host_slots.push_back(slot);
+      };
   for (size_t f = 0; f < host_faces.size(); ++f) {
-    if (not host_faces_.corrections_on_mortar(f)) {
-      continue;
-    }
-    const size_t face = patch_elements_.host_faces()[f].second;
-    const auto group =
-        std::ranges::find_if(mortar_faces_, [&](const MortarFaces& faces) {
-          const size_t other = faces.host_faces.front();
-          return faces.face == face and
-                 host_faces_.mortar_mesh(other) ==
-                     host_faces_.mortar_mesh(f) and
-                 host_faces_.mortar_size(other) == host_faces_.mortar_size(f);
-        });
-    if (group == mortar_faces_.end()) {
-      mortar_faces_.emplace_back().face = face;
-      mortar_faces_.back().host_faces.push_back(f);
-    } else {
-      group->host_faces.push_back(f);
+    if (host_faces_.corrections_on_mortar(f)) {
+      add_mortar_face(false, f, patch_elements_.host_faces()[f].second,
+                      patch_elements_.host_faces()[f].first,
+                      host_faces_.face_mesh(f), host_faces_.mortar_mesh(f),
+                      host_faces_.mortar_size(f));
     }
   }
-  for (MortarFaces& faces : mortar_faces_) {
-    const size_t first = faces.host_faces.front();
-    const size_t number_of_faces = faces.host_faces.size();
-    const size_t face_points =
-        host_faces_.face_mesh(first).number_of_grid_points();
-    const size_t mortar_points =
-        host_faces_.mortar_mesh(first).number_of_grid_points();
+  const auto& exchanged_faces = patch_elements_.exchanged_faces();
+  for (size_t k = 0; k < exchanged_faces.size(); ++k) {
+    const auto& exchanged = exchanged_faces[k];
+    if (exchanged.projected) {
+      add_mortar_face(
+          true, k, exchanged.face, exchanged.slot,
+          mesh.on_interface(face_directions[exchanged.face].dimension()),
+          exchanged.mortar_mesh, exchanged.mortar_size);
+    }
+  }
+  // The sources and destinations of the exchanged faces' data: the batches of
+  // the faces, followed by those of the mortars
+  std::vector<std::pair<size_t, size_t>> exchange_batches(
+      exchanged_faces.size());
+  for (size_t k = 0; k < exchanged_faces.size(); ++k) {
+    exchange_batches[k] = {exchanged_faces[k].face, exchanged_faces[k].slot};
+  }
+  for (size_t g = 0; g < mortar_faces_.size(); ++g) {
+    MortarFaces& faces = mortar_faces_[g];
+    const size_t number_of_faces = faces.faces.size();
+    const size_t face_points = faces.face_mesh.number_of_grid_points();
+    const size_t mortar_points = faces.mortar_mesh.number_of_grid_points();
     std::tie(faces.to_mortar, faces.from_mortar) =
         evolution::dg::dg_patch::device_mortar_projections(
-            host_faces_.face_mesh(first), host_faces_.mortar_mesh(first),
-            host_faces_.mortar_size(first));
+            faces.face_mesh, faces.mortar_mesh, faces.mortar_size);
     faces.slots = Kokkos::View<size_t*>{
         Kokkos::view_alloc(exec, "DG patch mortar faces"), number_of_faces};
     const auto host_slots = Kokkos::create_mirror_view(faces.slots);
     for (size_t k = 0; k < number_of_faces; ++k) {
-      host_slots(k) = patch_elements_.host_faces()[faces.host_faces[k]].first;
+      host_slots(k) = faces.host_slots[k];
     }
     Kokkos::deep_copy(exec, faces.slots, host_slots);
     exec.fence("DG patch mortar faces");
-    faces.host_exterior = BatchedVariables<packaged_data_tags, PinnedSpace>{
-        exec, mortar_points, number_of_faces};
     faces.exterior = BatchedVariables<packaged_data_tags>{exec, mortar_points,
                                                           number_of_faces};
     faces.packaged_on_face = BatchedVariables<packaged_data_tags>{
@@ -320,12 +339,29 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     faces.corrections_on_face =
         BatchedVariables<subcell::evolved_tags_on_device>{exec, face_points,
                                                           number_of_faces};
-    for (size_t k = 0; k < number_of_faces; ++k) {
-      set_data_ref_to_element(
-          make_not_null(&host_face_exterior_[faces.host_faces[k]]),
-          faces.host_exterior, k);
+    if (faces.exchanged) {
+      for (size_t j = 0; j < number_of_faces; ++j) {
+        exchange_batches[faces.faces[j]] = {face_directions.size() + g, j};
+      }
+    } else {
+      faces.host_exterior = BatchedVariables<packaged_data_tags, PinnedSpace>{
+          exec, mortar_points, number_of_faces};
+      for (size_t j = 0; j < number_of_faces; ++j) {
+        set_data_ref_to_element(
+            make_not_null(&host_face_exterior_[faces.faces[j]]),
+            faces.host_exterior, j);
+      }
     }
   }
+  // Each side sends its data on the mortar and receives the neighbor's there,
+  // so the sources are the destinations
+  face_exchange_ = evolution::dg::dg_patch::DeviceFaceExchange{
+      exec,
+      patch,
+      patch_elements_,
+      Variables<packaged_data_tags>::number_of_independent_components,
+      exchange_batches,
+      exchange_batches};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -623,16 +659,18 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
           in_direction.slots);
     }
   }
+  // The packaged data on the mortars onto which it's projected, which the
+  // neighbors of exchanged faces read too
+  for (MortarFaces& faces : mortar_faces_) {
+    evolution::dg::dg_patch::gather_device_elements(
+        exec, faces.packaged_on_face.view(), packaged_data_[faces.face].view(),
+        faces.slots);
+    faces.to_mortar.apply(exec, faces.packaged_on_mortar.view(),
+                          faces.packaged_on_face.view());
+  }
   // The faces that other patches of the process read in device memory,
   // complete after the wait below, before the notices are sent
-  {
-    std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> packaged{};
-    packaged.reserve(packaged_data_.size());
-    for (const auto& face_data : packaged_data_) {
-      packaged.emplace_back(face_data.view());
-    }
-    device_data_buffer_ = face_exchange_.write(exec, packaged);
-  }
+  device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
@@ -649,6 +687,20 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The messages copy the packaged data, which the next substep overwrites
   return host_faces_.messages(host_face_packaged_data_, next_time_step_id,
                               integration_order);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>
+Patch<OrderedListOfPrimitiveRecoverySchemes>::exchange_batches() const {
+  std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> result{};
+  result.reserve(packaged_data_.size() + mortar_faces_.size());
+  for (const auto& face_data : packaged_data_) {
+    result.emplace_back(face_data.view());
+  }
+  for (const MortarFaces& faces : mortar_faces_) {
+    result.emplace_back(faces.packaged_on_mortar.view());
+  }
+  return result;
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -753,17 +805,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                              boundary_terms_on_device_[face]);
     // The faces processed on the host whose corrections are computed on their
     // mortars, as `HostFaces::boundary_corrections` does
-    for (MortarFaces& faces : mortar_faces_) {
+    for (size_t g = 0; g < mortar_faces_.size(); ++g) {
+      MortarFaces& faces = mortar_faces_[g];
       if (faces.face != face) {
         continue;
       }
-      evolution::dg::dg_patch::gather_device_elements(
-          exec, faces.packaged_on_face.view(), packaged_data_[face].view(),
-          faces.slots);
-      faces.to_mortar.apply(exec, faces.packaged_on_mortar.view(),
-                            faces.packaged_on_face.view());
-      Kokkos::deep_copy(exec, faces.exterior.view(),
-                        faces.host_exterior.view());
+      // The data on the mortars is that of the last `prepare_send()`
+      if (faces.exchanged) {
+        face_exchange_.gather(exec, faces.exterior.view(),
+                              face_directions.size() + g, device_notices_);
+      } else {
+        Kokkos::deep_copy(exec, faces.exterior.view(),
+                          faces.host_exterior.view());
+      }
       boundary_terms_on_device(exec, make_not_null(&faces.corrections),
                                faces.packaged_on_mortar, faces.exterior);
       faces.from_mortar.apply(exec, faces.corrections_on_face.view(),

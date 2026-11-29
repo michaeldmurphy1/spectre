@@ -5,6 +5,7 @@
 
 #ifdef SPECTRE_KOKKOS
 #include <Kokkos_Profiling_ScopedRegion.hpp>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -32,6 +34,8 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Patches/FixingAndRecoveryKokkos.tpp"
 #include "Evolution/VariableFixing/LimitLorentzFactorOnDeviceKokkos.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/Filter.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/None.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorTolerances.hpp"
 #include "Time/TimeStepId.hpp"
@@ -81,7 +85,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         primitive_from_conservative_options,
     const double constraint_damping_parameter,
     const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*,
-                     3>& damping_functions)
+                     3>& damping_functions,
+    const std::vector<std::unique_ptr<
+        Filters::Filter<3, typename System::variables_tag::tags_list>>>&
+        filters)
     : patch_elements_(exec, domain, patch_table, patch,
                       initial_refinement_levels, time, functions_of_time),
       fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
@@ -148,17 +155,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
   for (auto& [filter, slots] : filter_groups) {
-    if (const auto* const shell =
-            dynamic_cast<const Filters::SphericalShell<FilterTags>*>(filter);
-        shell != nullptr) {
-      shell_filters_.push_back(make_device_shell_filter(
-          exec, *shell, mesh, patch_elements_.face_directions(),
-          std::move(slots), number_of_elements));
-    } else {
-      filters_.push_back(evolution::dg::dg_patch::make_device_filter(
-          *filter, mesh, patch_elements_.face_directions(), std::move(slots),
-          number_of_elements));
-    }
+    filters_.push_back(evolution::dg::dg_patch::make_device_filter(
+        *filter, mesh, patch_elements_.face_directions(), std::move(slots),
+        number_of_elements));
   }
 
   // The faces
@@ -391,6 +390,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // enqueued, except where the host waits)
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
   stage.emplace("GhValenciaDivClean::dg_patch::geometry");
+  step_complete_ = next_time_step_id.substep() == 0;
   const double time = time_step_id.substep_time();
   patch_elements_.update_geometry(exec, time, functions_of_time);
   std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
@@ -541,6 +541,12 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
                              packaged_data_[face], exterior_data_[face],
                              device_faces.on_device);
+    // As `ApplyBoundaryCorrections` filters the corrections before lifting
+    for (auto& filter : filters_) {
+      if (filter.filters_faces(step_complete_)) {
+        filter.apply_on_face(exec, face, corrections_[face].view());
+      }
+    }
     ::dg::lift_flux_on_device(
         exec, dt_variables.view(), 0, mesh, face_directions[face],
         corrections_[face].view(),
@@ -565,6 +571,14 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       time_stepper, time_step_id, next_time_step_id, time_step, false,
       StepperErrorTolerances{});
   history->clean(time_stepper);
+  // As `dg::Actions::SpectralFilter` after the update
+  const bool step_complete = next_time_step_id.substep() == 0;
+  for (auto& filter : filters_) {
+    if (filter.filters_volume(step_complete)) {
+      region.emplace("GhValenciaDivClean::dg_patch::filter");
+      filter.apply_in_volume(exec, evolved_variables->view());
+    }
+  }
   region.emplace("GhValenciaDivClean::dg_patch::fix_and_recover");
 
   // As `TciAndRollback` for elements that can't use FD (its DG-only

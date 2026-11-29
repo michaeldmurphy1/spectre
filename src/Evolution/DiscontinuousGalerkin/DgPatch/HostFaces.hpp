@@ -19,6 +19,7 @@
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/Gsl.hpp"
 
 /// \cond
@@ -57,7 +58,13 @@ namespace evolution::dg::dg_patch {
  *    out of the messages where it needs no projection or interpolation;
  * 3. `boundary_corrections()` computes the boundary corrections of
  *    `BoundaryCorrection` on each mortar and projects them to the face, as
- *    `ApplyBoundaryCorrections` does before lifting.
+ *    `ApplyBoundaryCorrections` does before lifting. Faces with one mortar
+ *    can instead get the neighbor's data on the mortar (`exterior_data()`),
+ *    e.g. to compute their corrections on the device: at the points of the
+ *    face (`corrections_from_exterior()`, e.g. conforming neighbors, or
+ *    non-conforming ones whose data is interpolated to the face), or at the
+ *    points of a mortar onto which the face's data is projected
+ *    (`corrections_on_mortar()`, e.g. neighbors with more points).
  *
  * Each face's data is copied once per substep, into the messages; the
  * packaged data and the neighbors' data are used in place otherwise.
@@ -114,15 +121,56 @@ class HostFaces {
   /// exactly one from each neighbor of each face.
   void receive(Messages messages);
 
+  /// Whether the face `f` has one mortar at the points of the face, so that
+  /// its boundary corrections follow from the packaged data on the face and
+  /// the neighbors' data at the face's points (see `exterior_data()`)
+  bool corrections_from_exterior(const size_t f) const {
+    return faces_[f].mortars.size() == 1 and
+           not faces_[f].mortars.front().needs_projection;
+  }
+
+  /// Whether the face `f` has one mortar onto which its data is projected, so
+  /// that its boundary corrections follow from the packaged data projected to
+  /// the `mortar_mesh(f)` and the neighbor's data on the mortar (see
+  /// `exterior_data()`), projected back to the face
+  bool corrections_on_mortar(const size_t f) const {
+    return faces_[f].mortars.size() == 1 and
+           faces_[f].mortars.front().needs_projection;
+  }
+
+  /// @{
+  /// The mesh and size of the mortar of the face `f` with
+  /// `corrections_from_exterior()` or `corrections_on_mortar()`, and the mesh
+  /// of the face
+  const Mesh<2>& mortar_mesh(const size_t f) const {
+    return faces_[f].mortars.front().mortar_mesh;
+  }
+  const std::array<Spectral::SegmentSize, 2>& mortar_size(
+      const size_t f) const {
+    return faces_[f].mortars.front().info.mortar_size();
+  }
+  const Mesh<2>& face_mesh(const size_t f) const { return faces_[f].face_mesh; }
+  /// @}
+
+  /// Copy the neighbors' data of the last `receive()` on the mortars of the
+  /// faces with `corrections_from_exterior()` or `corrections_on_mortar()`
+  /// into their `exterior` (in the order of the faces; the others are left
+  /// alone). The `exterior` may refer to memory owned elsewhere if it has the
+  /// sizes of the mortars.
+  void exterior_data(gsl::not_null<std::vector<PackagedData>*> exterior) const;
+
   /// The boundary corrections of the `boundary_correction` on each face (in
   /// the order of the faces) from the packaged data on the faces and the
-  /// neighbors' data of the last `receive()`, before lifting. The
-  /// `corrections` may refer to memory owned elsewhere if they have the sizes
-  /// of the faces, since they are filled in place.
+  /// neighbors' data of the last `receive()`, before lifting. Unless
+  /// `all_faces`, the faces with `corrections_from_exterior()` or
+  /// `corrections_on_mortar()` are skipped (their corrections are left
+  /// alone). The `corrections` may refer to
+  /// memory owned elsewhere if they have the sizes of the faces, since they
+  /// are filled in place.
   void boundary_corrections(
       gsl::not_null<std::vector<Corrections>*> corrections,
       const std::vector<PackagedData>& packaged_data,
-      const BoundaryCorrection& boundary_correction) const;
+      const BoundaryCorrection& boundary_correction, bool all_faces) const;
 
  private:
   struct Mortar {

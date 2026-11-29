@@ -15,7 +15,12 @@
 #include <utility>
 #include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Index.hpp"
+#include "DataStructures/Matrix.hpp"
+#include "DataStructures/Tags/TempTensor.hpp"
+#include "DataStructures/Variables.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/ElementMap.hpp"
@@ -349,6 +354,80 @@ void DgPatchElements::gather_exterior(
           exterior(f, c, e) = source(point, c, static_cast<size_t>(slot));
         }
       });
+}
+
+void gather_device_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots) {
+  ASSERT(destination.extent(0) == source.extent(0) and
+             destination.extent(1) == source.extent(1) and
+             destination.extent(2) == slots.extent(0),
+         "The destination doesn't fit the slots of the source");
+  Kokkos::parallel_for(
+      "evolution::dg::dg_patch::gather_device_elements",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {destination.extent(0), destination.extent(1),
+           destination.extent(2)}),
+      KOKKOS_LAMBDA(const size_t i, const size_t c, const size_t k) {
+        destination(i, c, k) = source(i, c, slots(k));
+      });
+}
+
+void scatter_device_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots) {
+  ASSERT(destination.extent(0) == source.extent(0) and
+             destination.extent(1) == source.extent(1) and
+             source.extent(2) == slots.extent(0),
+         "The source doesn't fit the slots of the destination");
+  Kokkos::parallel_for(
+      "evolution::dg::dg_patch::scatter_device_elements",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {source.extent(0), source.extent(1), source.extent(2)}),
+      KOKKOS_LAMBDA(const size_t i, const size_t c, const size_t k) {
+        destination(i, c, slots(k)) = source(i, c, k);
+      });
+}
+
+std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size) {
+  using Values = Variables<tmpl::list<::Tags::TempScalar<0>>>;
+  const size_t face_points = face_mesh.number_of_grid_points();
+  const size_t mortar_points = mortar_mesh.number_of_grid_points();
+  Matrix to_mortar(mortar_points, face_points);
+  Matrix from_mortar(face_points, mortar_points);
+  Values on_face{face_points};
+  for (size_t i = 0; i < face_points; ++i) {
+    on_face.initialize(face_points, 0.0);
+    get(get<::Tags::TempScalar<0>>(on_face))[i] = 1.0;
+    const Values projected =
+        ::dg::project_to_mortar(on_face, face_mesh, mortar_mesh, mortar_size);
+    for (size_t j = 0; j < mortar_points; ++j) {
+      to_mortar(j, i) = get(get<::Tags::TempScalar<0>>(projected))[j];
+    }
+  }
+  Values on_mortar{mortar_points};
+  for (size_t j = 0; j < mortar_points; ++j) {
+    on_mortar.initialize(mortar_points, 0.0);
+    get(get<::Tags::TempScalar<0>>(on_mortar))[j] = 1.0;
+    const Values projected = ::dg::project_from_mortar(
+        on_mortar, face_mesh, mortar_mesh, mortar_size);
+    for (size_t i = 0; i < face_points; ++i) {
+      from_mortar(i, j) = get(get<::Tags::TempScalar<0>>(projected))[i];
+    }
+  }
+  using Stage = DeviceMatrixStages::Stage;
+  return {DeviceMatrixStages{{Stage{1, {std::move(to_mortar)}}},
+                             Index<3>{1, face_points, 1}},
+          DeviceMatrixStages{{Stage{1, {std::move(from_mortar)}}},
+                             Index<3>{1, mortar_points, 1}}};
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

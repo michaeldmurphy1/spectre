@@ -382,10 +382,28 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
 }
 
 template <typename BoundaryCorrection, typename EvolvedTags>
+void HostFaces<BoundaryCorrection, EvolvedTags>::exterior_data(
+    const gsl::not_null<std::vector<PackagedData>*> exterior) const {
+  exterior->resize(faces_.size());
+  for (size_t f = 0; f < faces_.size(); ++f) {
+    if (not(corrections_from_exterior(f) or corrections_on_mortar(f))) {
+      continue;
+    }
+    PackagedData& face_exterior = (*exterior)[f];
+    const PackagedData& neighbor_data =
+        faces_[f].mortars.front().neighbor_variables;
+    // Keeps the memory that the data refers to if it has the face's size
+    face_exterior.initialize(neighbor_data.number_of_grid_points());
+    std::copy(neighbor_data.data(), neighbor_data.data() + neighbor_data.size(),
+              face_exterior.data());
+  }
+}
+
+template <typename BoundaryCorrection, typename EvolvedTags>
 void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
     const gsl::not_null<std::vector<Corrections>*> corrections,
     const std::vector<PackagedData>& packaged_data,
-    const BoundaryCorrection& boundary_correction) const {
+    const BoundaryCorrection& boundary_correction, const bool all_faces) const {
   corrections->resize(faces_.size());
   const auto boundary_terms = [&boundary_correction](
                                   const gsl::not_null<Corrections*> result,
@@ -403,6 +421,10 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
     }(EvolvedTags{}, packaged_tags{});
   };
   for (size_t f = 0; f < faces_.size(); ++f) {
+    if (not all_faces and
+        (corrections_from_exterior(f) or corrections_on_mortar(f))) {
+      continue;
+    }
     const Face& face = faces_[f];
     Corrections& face_corrections = (*corrections)[f];
     const size_t number_of_points = face.face_mesh.number_of_grid_points();

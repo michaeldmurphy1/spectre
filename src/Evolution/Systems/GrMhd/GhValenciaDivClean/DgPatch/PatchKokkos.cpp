@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -199,6 +200,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                           quadrature};
   host_face_packaged_data_.resize(host_faces.size());
   host_face_corrections_.resize(host_faces.size());
+  host_face_exterior_.resize(host_faces.size());
   const auto& face_directions = patch_elements_.face_directions();
   for (size_t face = 0; face < face_directions.size(); ++face) {
     const size_t number_of_face_points =
@@ -212,14 +214,36 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     corrections_.emplace_back(exec, number_of_face_points, number_of_elements);
     use_hydro_speeds_.emplace_back();
     const auto& in_direction = patch_elements_.host_faces_in_direction(face);
+    // The faces whose boundary terms the device computes
+    auto& on_device = boundary_terms_on_device_.emplace_back(
+        Kokkos::view_alloc(exec, "DG patch boundary terms on device"),
+        number_of_elements);
+    {
+      // A copy, as a mirror view would alias the faces' view on host backends
+      const auto host_on_device = Kokkos::create_mirror(
+          Kokkos::HostSpace{}, patch_elements_.device_faces(face).on_device);
+      Kokkos::deep_copy(exec, host_on_device,
+                        patch_elements_.device_faces(face).on_device);
+      exec.fence("DG patch boundary terms on device");
+      for (const size_t f : in_direction.host_faces) {
+        if (host_faces_.corrections_from_exterior(f)) {
+          host_on_device(patch_elements_.host_faces()[f].first) = true;
+        }
+      }
+      Kokkos::deep_copy(exec, on_device, host_on_device);
+      exec.fence("DG patch boundary terms on device");
+    }
     if (in_direction.host_faces.empty()) {
       host_packaged_data_.emplace_back();
       host_corrections_.emplace_back();
+      host_exterior_.emplace_back();
       continue;
     }
     auto& packaged = host_packaged_data_.emplace_back(
         exec, number_of_face_points, in_direction.host_faces.size());
     auto& corrections = host_corrections_.emplace_back(
+        exec, number_of_face_points, in_direction.host_faces.size());
+    auto& exterior = host_exterior_.emplace_back(
         exec, number_of_face_points, in_direction.host_faces.size());
     for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
       const size_t f = in_direction.host_faces[k];
@@ -227,6 +251,69 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                               packaged, k);
       set_data_ref_to_element(make_not_null(&host_face_corrections_[f]),
                               corrections, k);
+      set_data_ref_to_element(make_not_null(&host_face_exterior_[f]), exterior,
+                              k);
+    }
+  }
+
+  // The faces processed on the host whose corrections the device computes on
+  // their mortars, grouped by direction and mortar
+  for (size_t f = 0; f < host_faces.size(); ++f) {
+    if (not host_faces_.corrections_on_mortar(f)) {
+      continue;
+    }
+    const size_t face = patch_elements_.host_faces()[f].second;
+    const auto group =
+        std::ranges::find_if(mortar_faces_, [&](const MortarFaces& faces) {
+          const size_t other = faces.host_faces.front();
+          return faces.face == face and
+                 host_faces_.mortar_mesh(other) ==
+                     host_faces_.mortar_mesh(f) and
+                 host_faces_.mortar_size(other) == host_faces_.mortar_size(f);
+        });
+    if (group == mortar_faces_.end()) {
+      mortar_faces_.emplace_back().face = face;
+      mortar_faces_.back().host_faces.push_back(f);
+    } else {
+      group->host_faces.push_back(f);
+    }
+  }
+  for (MortarFaces& faces : mortar_faces_) {
+    const size_t first = faces.host_faces.front();
+    const size_t number_of_faces = faces.host_faces.size();
+    const size_t face_points =
+        host_faces_.face_mesh(first).number_of_grid_points();
+    const size_t mortar_points =
+        host_faces_.mortar_mesh(first).number_of_grid_points();
+    std::tie(faces.to_mortar, faces.from_mortar) =
+        evolution::dg::dg_patch::device_mortar_projections(
+            host_faces_.face_mesh(first), host_faces_.mortar_mesh(first),
+            host_faces_.mortar_size(first));
+    faces.slots = Kokkos::View<size_t*>{
+        Kokkos::view_alloc(exec, "DG patch mortar faces"), number_of_faces};
+    const auto host_slots = Kokkos::create_mirror_view(faces.slots);
+    for (size_t k = 0; k < number_of_faces; ++k) {
+      host_slots(k) = patch_elements_.host_faces()[faces.host_faces[k]].first;
+    }
+    Kokkos::deep_copy(exec, faces.slots, host_slots);
+    exec.fence("DG patch mortar faces");
+    faces.host_exterior = BatchedVariables<packaged_data_tags, PinnedSpace>{
+        exec, mortar_points, number_of_faces};
+    faces.exterior = BatchedVariables<packaged_data_tags>{exec, mortar_points,
+                                                          number_of_faces};
+    faces.packaged_on_face = BatchedVariables<packaged_data_tags>{
+        exec, face_points, number_of_faces};
+    faces.packaged_on_mortar = BatchedVariables<packaged_data_tags>{
+        exec, mortar_points, number_of_faces};
+    faces.corrections = BatchedVariables<subcell::evolved_tags_on_device>{
+        exec, mortar_points, number_of_faces};
+    faces.corrections_on_face =
+        BatchedVariables<subcell::evolved_tags_on_device>{exec, face_points,
+                                                          number_of_faces};
+    for (size_t k = 0; k < number_of_faces; ++k) {
+      set_data_ref_to_element(
+          make_not_null(&host_face_exterior_[faces.host_faces[k]]),
+          faces.host_exterior, k);
     }
   }
 }
@@ -572,17 +659,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   auto& dt_variables = dt_variables_;
   deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
 
-  // The boundary corrections of the faces processed on the host, which are
-  // copied to the device first, so that the device corrections of the other
-  // faces overwrite the rest of the batches
+  // The boundary corrections of the faces processed on the host that need
+  // projections, which are copied to the device first, so that the device
+  // corrections of the other faces overwrite the rest of the batches. For the
+  // other faces processed on the host, the neighbors' data on the faces.
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
   if (host_faces_.size() > 0) {
     stage.emplace("GhValenciaDivClean::dg_patch::host_corrections");
     // Into the pinned memory, which the device reads directly. The previous
     // substep's reads are done, since `prepare_send()` waited for the device.
+    host_faces_.exterior_data(make_not_null(&host_face_exterior_));
     host_faces_.boundary_corrections(make_not_null(&host_face_corrections_),
                                      host_face_packaged_data_,
-                                     *boundary_correction_);
+                                     *boundary_correction_, false);
     for (size_t face = 0; face < corrections_.size(); ++face) {
       const auto& in_direction = patch_elements_.host_faces_in_direction(face);
       if (not in_direction.host_faces.empty()) {
@@ -604,12 +693,39 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     packaged.emplace_back(face_data.view());
   }
   for (size_t face = 0; face < face_directions.size(); ++face) {
-    const auto& device_faces = patch_elements_.device_faces(face);
     patch_elements_.gather_exterior(exec, exterior_data_[face].view(), packaged,
                                     face);
+    // The neighbors' data of the faces processed on the host
+    const auto& in_direction = patch_elements_.host_faces_in_direction(face);
+    if (not in_direction.host_faces.empty()) {
+      evolution::dg::dg_patch::scatter_elements(
+          exec, exterior_data_[face].view(), host_exterior_[face].view(),
+          in_direction.slots);
+    }
     boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
                              packaged_data_[face], exterior_data_[face],
-                             device_faces.on_device);
+                             boundary_terms_on_device_[face]);
+    // The faces processed on the host whose corrections are computed on their
+    // mortars, as `HostFaces::boundary_corrections` does
+    for (MortarFaces& faces : mortar_faces_) {
+      if (faces.face != face) {
+        continue;
+      }
+      evolution::dg::dg_patch::gather_device_elements(
+          exec, faces.packaged_on_face.view(), packaged_data_[face].view(),
+          faces.slots);
+      faces.to_mortar.apply(exec, faces.packaged_on_mortar.view(),
+                            faces.packaged_on_face.view());
+      Kokkos::deep_copy(exec, faces.exterior.view(),
+                        faces.host_exterior.view());
+      boundary_terms_on_device(exec, make_not_null(&faces.corrections),
+                               faces.packaged_on_mortar, faces.exterior);
+      faces.from_mortar.apply(exec, faces.corrections_on_face.view(),
+                              faces.corrections.view());
+      evolution::dg::dg_patch::scatter_device_elements(
+          exec, corrections_[face].view(), faces.corrections_on_face.view(),
+          faces.slots);
+    }
     // As `ApplyBoundaryCorrections` filters the corrections before lifting
     for (auto& filter : filters_) {
       if (filter.filters_faces(step_complete_)) {

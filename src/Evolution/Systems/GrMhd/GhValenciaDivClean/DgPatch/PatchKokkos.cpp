@@ -93,9 +93,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                      3>& damping_functions,
     const std::vector<std::unique_ptr<
         Filters::Filter<3, typename System::variables_tag::tags_list>>>&
-        filters)
+        filters,
+    const std::vector<bool>& local_patches)
     : patch_elements_(exec, domain, patch_table, patch,
-                      initial_refinement_levels, time, functions_of_time),
+                      initial_refinement_levels, time, functions_of_time,
+                      local_patches),
       fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
@@ -201,6 +203,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   host_face_packaged_data_.resize(host_faces.size());
   host_face_corrections_.resize(host_faces.size());
   host_face_exterior_.resize(host_faces.size());
+  face_exchange_ = evolution::dg::dg_patch::DeviceFaceExchange{
+      exec, patch, patch_elements_,
+      Variables<packaged_data_tags>::number_of_independent_components};
   const auto& face_directions = patch_elements_.face_directions();
   for (size_t face = 0; face < face_directions.size(); ++face) {
     const size_t number_of_face_points =
@@ -228,6 +233,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       for (const size_t f : in_direction.host_faces) {
         if (host_faces_.corrections_from_exterior(f)) {
           host_on_device(patch_elements_.host_faces()[f].first) = true;
+        }
+      }
+      for (const auto& exchanged : patch_elements_.exchanged_faces()) {
+        if (exchanged.face == face) {
+          host_on_device(exchanged.slot) = true;
         }
       }
       Kokkos::deep_copy(exec, on_device, host_on_device);
@@ -613,10 +623,27 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
           in_direction.slots);
     }
   }
+  // The faces that other patches of the process read in device memory,
+  // complete after the wait below, before the notices are sent
+  {
+    std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> packaged{};
+    packaged.reserve(packaged_data_.size());
+    for (const auto& face_data : packaged_data_) {
+      packaged.emplace_back(face_data.view());
+    }
+    device_data_buffer_ = face_exchange_.write(exec, packaged);
+  }
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
+  if (not face_exchange_.neighbor_patches().empty()) {
+    // The neighbors read the outbox once notified, and they notify this patch
+    // of the next substep only after their reads of the last outbox completed
+    // (`DeviceFaceExchange`). `check_last_step()` already waited, so this
+    // costs nothing, but the exchange doesn't depend on how it waits.
+    exec.fence("GhValenciaDivClean::dg_patch::face_exchange");
+  }
 
   stage.emplace("GhValenciaDivClean::dg_patch::host_messages");
   // The messages copy the packaged data, which the next substep overwrites
@@ -626,18 +653,34 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 bool Patch<OrderedListOfPrimitiveRecoverySchemes>::received_all(
-    const BoundaryMessages& messages) const {
+    const BoundaryMessages& messages,
+    const evolution::patches::Tags::DeviceDataInbox::messages_type&
+        device_messages) const {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::received_all"};
-  return host_faces_.received_all(messages);
+  return host_faces_.received_all(messages) and
+         device_messages.size() >= face_exchange_.neighbor_patches().size();
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::receive(
-    const Kokkos::DefaultExecutionSpace& /*exec*/, BoundaryMessages messages) {
+    const Kokkos::DefaultExecutionSpace& /*exec*/, BoundaryMessages messages,
+    evolution::patches::Tags::DeviceDataInbox::messages_type device_messages) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::receive"};
   host_faces_.receive(std::move(messages));
+  // One notice from each neighbor patch, read in `compute_time_derivative()`
+  std::ranges::sort(device_messages);
+  std::vector<size_t> senders{};
+  for (const auto& [sender, buffer] : device_messages) {
+    senders.push_back(sender);
+  }
+  if (senders != face_exchange_.neighbor_patches()) {
+    ERROR("Got notices of data in device memory from "
+          << senders << " instead of the patches "
+          << face_exchange_.neighbor_patches());
+  }
+  device_notices_ = std::move(device_messages);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -702,6 +745,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           exec, exterior_data_[face].view(), host_exterior_[face].view(),
           in_direction.slots);
     }
+    // The neighbors' data of the faces exchanged in device memory
+    face_exchange_.gather(exec, exterior_data_[face].view(), face,
+                          device_notices_);
     boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
                              packaged_data_[face], exterior_data_[face],
                              boundary_terms_on_device_[face]);

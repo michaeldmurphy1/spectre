@@ -61,7 +61,7 @@ struct SendBoundaryData {
   static Parallel::iterable_action_return_t apply(
       db::DataBox<DbTagsList>& box,
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
-      Parallel::GlobalCache<Metavariables>& cache, const int /*array_index*/,
+      Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     constexpr size_t dim = Metavariables::volume_dim;
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
@@ -104,6 +104,15 @@ struct SendBoundaryData {
                        std::move(message.data)});
       }
     }
+    // The patches that read the data of their faces with this patch's
+    // elements from device memory
+    const auto& patch = db::get<PatchTag>(box);
+    for (const size_t neighbor : patch.device_neighbor_patches()) {
+      Parallel::receive_data<Tags::DeviceDataInbox>(
+          patch_proxy[static_cast<int>(neighbor)], time_step_id,
+          std::pair{static_cast<size_t>(array_index),
+                    patch.device_data_buffer()});
+    }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };
@@ -114,7 +123,8 @@ struct SendBoundaryData {
  */
 template <size_t Dim, typename PatchTag>
 struct ReceiveBoundaryData {
-  using inbox_tags = tmpl::list<Tags::BoundaryDataInbox<Dim>>;
+  using inbox_tags =
+      tmpl::list<Tags::BoundaryDataInbox<Dim>, Tags::DeviceDataInbox>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -124,22 +134,31 @@ struct ReceiveBoundaryData {
       const int /*array_index*/, ActionList /*meta*/,
       const ParallelComponent* const /*meta*/) {
     auto& inbox = tuples::get<Tags::BoundaryDataInbox<Dim>>(inboxes);
+    auto& device_inbox = tuples::get<Tags::DeviceDataInbox>(inboxes);
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
     const auto messages = inbox.find(time_step_id);
+    const auto device_messages = device_inbox.find(time_step_id);
     typename Tags::BoundaryDataInbox<Dim>::messages_type no_messages{};
+    Tags::DeviceDataInbox::messages_type no_device_messages{};
     auto& received = messages == inbox.end() ? no_messages : messages->second;
-    if (not db::get<PatchTag>(box).received_all(received)) {
+    auto& device_received = device_messages == device_inbox.end()
+                                ? no_device_messages
+                                : device_messages->second;
+    if (not db::get<PatchTag>(box).received_all(received, device_received)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
     db::mutate<PatchTag>(
-        [&received](const auto patch) {
+        [&received, &device_received](const auto patch) {
           // The patch may take the data out of the messages, which are erased
           patch->receive(Parallel::device_execution_space(),
-                         std::move(received));
+                         std::move(received), std::move(device_received));
         },
         make_not_null(&box));
     if (messages != inbox.end()) {
       inbox.erase(messages);
+    }
+    if (device_messages != device_inbox.end()) {
+      device_inbox.erase(device_messages);
     }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }

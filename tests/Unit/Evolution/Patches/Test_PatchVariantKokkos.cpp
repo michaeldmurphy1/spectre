@@ -74,6 +74,10 @@ struct MockPatch {
     return record("initial_rdmp_data", state);
   }
   size_t number_of_dg_faces() const { return static_cast<size_t>(10 * Id); }
+  const std::vector<size_t>& device_neighbor_patches() const {
+    return neighbor_patches;
+  }
+  size_t device_data_buffer() const { return static_cast<size_t>(20 * Id); }
   void save_initial_values(const int state) {
     record("save_initial_values", state);
   }
@@ -112,6 +116,7 @@ struct MockPatch {
 
   std::vector<std::string>* calls = nullptr;
   evolution::patches::PatchElements elements{};
+  std::vector<size_t> neighbor_patches{static_cast<size_t>(Id)};
 };
 
 struct FdBox {
@@ -167,6 +172,9 @@ void test_forwarding() {
   CHECK(const_patch.initial_rdmp_data(8) == Id);
   CHECK(calls.back() == expected("initial_rdmp_data", 8));
   CHECK(const_patch.number_of_dg_faces() == static_cast<size_t>(10 * Id));
+  CHECK(&const_patch.device_neighbor_patches() ==
+        &std::get<HeldPatch>(patch.variant()).neighbor_patches);
+  CHECK(const_patch.device_data_buffer() == static_cast<size_t>(20 * Id));
 
   patch.save_initial_values(9);
   CHECK(calls.back() == expected("save_initial_values", 9));

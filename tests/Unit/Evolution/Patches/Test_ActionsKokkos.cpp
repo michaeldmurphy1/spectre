@@ -92,18 +92,31 @@ struct MockPatch {
              .data = data}};
   }
 
+  // Two messages and a notice of data in device memory from patch 1
   static bool received_all(
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages) {
-    return messages.size() == 2;
+          messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages) {
+    return messages.size() == 2 and device_messages.size() == 1;
   }
 
   void receive(
       const Kokkos::DefaultExecutionSpace& /*exec*/,
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages) {
+          messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages) {
     received += messages.size();
+    received_device_messages = device_messages;
   }
+
+  // Patch 1 reads data of faces with this patch from device memory
+  static const std::vector<size_t>& device_neighbor_patches() {
+    static const std::vector<size_t> neighbors{1};
+    return neighbors;
+  }
+  static size_t device_data_buffer() { return 1; }
 
   void compute_time_derivative(
       const Kokkos::DefaultExecutionSpace& /*exec*/,
@@ -149,6 +162,8 @@ struct MockPatch {
   std::optional<TimeStepId> sent_next_time_step_id{};
   size_t sent_integration_order = 0;
   size_t received = 0;
+  evolution::patches::Tags::DeviceDataInbox::messages_type
+      received_device_messages{};
   std::vector<TimeStepId> derivative_time_step_ids{};
   std::vector<size_t> derivative_integration_orders{};
   std::vector<size_t> update_orders{};
@@ -180,6 +195,7 @@ struct MockPatchTableTag : db::SimpleTag {
 using DgInbox =
     evolution::dg::Tags::BoundaryCorrectionAndGhostCellsInbox<3, false>;
 using PatchInbox = evolution::patches::Tags::BoundaryDataInbox<3>;
+using DeviceInbox = evolution::patches::Tags::DeviceDataInbox;
 
 // Declares the inbox of the DG elements
 struct ReceiveOnDg {
@@ -314,6 +330,12 @@ void test_step_actions() {
   REQUIRE(patch_1_inbox.count(time_step_id) == 1);
   REQUIRE(patch_1_inbox.at(time_step_id).size() == 1);
   CHECK(std::get<0>(patch_1_inbox.at(time_step_id)[0]) == neighbor_in_patch_1);
+  // The notice of the data in device memory, with the patch and its buffer
+  const auto& patch_1_device_inbox =
+      ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(runner, 1);
+  REQUIRE(patch_1_device_inbox.count(time_step_id) == 1);
+  CHECK(patch_1_device_inbox.at(time_step_id) ==
+        DeviceInbox::messages_type{{0, 1}});
 
   // ReceiveBoundaryData retries until all data of the substep has arrived,
   // and keeps the data of later substeps
@@ -330,11 +352,20 @@ void test_step_actions() {
   CHECK(patch(runner).received == 0);
   patch_0_inbox[time_step_id].emplace_back(patch_element, from_dg,
                                            evolution::dg::BoundaryData<3>{});
+  CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
+      make_not_null(&runner), 0));
+  auto& patch_0_device_inbox =
+      ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(
+          make_not_null(&runner), 0);
+  patch_0_device_inbox[time_step_id].emplace_back(1, 0);
   CHECK(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));
   CHECK(patch(runner).received == 2);
+  CHECK(patch(runner).received_device_messages ==
+        DeviceInbox::messages_type{{1, 0}});
   CHECK_FALSE(patch_0_inbox.contains(time_step_id));
   CHECK(patch_0_inbox.contains(next_time_step_id));
+  CHECK_FALSE(patch_0_device_inbox.contains(time_step_id));
 
   // ComputeTimeDerivative and UpdateVariables
   ActionTesting::next_action<patch_component>(make_not_null(&runner), 0);

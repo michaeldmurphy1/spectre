@@ -137,12 +137,10 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  *   process (`local_patches`) with the same bases on the face: the patches
  *   exchange the packaged data in device memory, projected onto the mortar
  *   where it has more points than the face (`exchanged_faces()`);
- * - a face on an external boundary (`boundary_faces()`), whose boundary
- *   condition the system's patch applies;
- * - any other face (neighbors in patches on other processes, several or
- *   non-conforming neighbors, mortars that need projections): the
- *   `host_faces()`, whose data the patch exchanges and processes on the host,
- *   as an element does (see the system's patch).
+ * - any other face (neighbors outside patches or on other processes, several
+ *   or non-conforming neighbors, mortars that need projections, external
+ *   boundaries): the `host_faces()`, whose data the patch exchanges and
+ *   processes on the host, as an element does (see the system's patch).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -207,16 +205,24 @@ class DgPatchElements : public evolution::patches::PatchElements {
   /// A face whose packaged data the patch exchanges with another patch of the
   /// same process in device memory: the element's slot and the index of the
   /// face's direction in `face_directions()`, the neighbor (in the
-  /// `neighbor_patch`) and the direction of the face from the neighbor, and
-  /// for each point of the face the point of the neighbor's face
+  /// `neighbor_patch`) and the direction of the face from the neighbor, the
+  /// mortar (its mesh and size in our frame, and whether the face's data is
+  /// `projected` onto it), and for each point of the mortar the point of the
+  /// neighbor's data on its mortar. Each side sends its packaged data on the
+  /// mortar, i.e., projected if it has fewer points than the mortar, as
+  /// `HostFaces` sends it, and the receiver orients it.
   struct ExchangedFace {
     size_t slot = 0;
     size_t face = 0;
     size_t neighbor_patch = 0;
     ElementId<3> neighbor{};
     Direction<3> neighbor_direction{};
+    Mesh<2> mortar_mesh{};
+    std::array<Spectral::SegmentSize, 2> mortar_size{};
+    bool projected = false;
     std::vector<size_t> neighbor_points{};
   };
+
   /// The faces whose data the patch exchanges with other patches of its
   /// process in device memory. The exchange is symmetric: the neighbors'
   /// faces are their patches' `exchanged_faces()`.

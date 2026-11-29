@@ -18,12 +18,20 @@ namespace evolution::dg::dg_patch {
  * `DgPatchElements::exchanged_faces()` between DG patches of the same process
  * in device memory.
  *
- * \details Each patch writes the packaged data of its exchanged faces into one
- * of two outboxes in device memory (`write()`), alternating between them, and
- * publishes the outboxes in its process on construction. Its neighbor patches
- * (`neighbor_patches()`) are notified with the index of the outbox (the
- * `evolution::patches::Tags::DeviceDataInbox`), and gather the exterior data
- * of their faces from it (`gather()`).
+ * \details Each patch writes the packaged data of its exchanged faces on their
+ * mortars (projected where `DgPatchElements::ExchangedFace::projected`) into
+ * one of two outboxes in device memory (`write()`), alternating between them,
+ * and publishes the outboxes in its process on construction. Its neighbor
+ * patches (`neighbor_patches()`) are notified with the index of the outbox
+ * (the `evolution::patches::Tags::DeviceDataInbox`), and gather the exterior
+ * data on the mortars from it, oriented (`gather()`).
+ *
+ * The patch keeps the batches of the data: each exchanged face `k` reads its
+ * data from the element `sources[k].second` of the batch
+ * `sources[k].first` in `write()`, and writes the neighbor's data into the
+ * element `destinations[k].second` of the batch `destinations[k].first` in
+ * `gather()`. The batches are indexed by point (of the face or mortar),
+ * component and element.
  *
  * The patches synchronize through the device waits of their substeps: a patch
  * waits for the device after writing an outbox and before notifying its
@@ -42,46 +50,56 @@ class DeviceFaceExchange {
 
   DeviceFaceExchange() = default;
   /// The exchange of the faces of the `patch` with the `elements`, whose
-  /// packaged data has `number_of_components` components. Publishes the
-  /// patch's outboxes in the process.
-  DeviceFaceExchange(const Kokkos::DefaultExecutionSpace& exec, size_t patch,
-                     const DgPatchElements& elements,
-                     size_t number_of_components);
+  /// packaged data has `number_of_components` components, with the `sources`
+  /// and `destinations` of the data of each of the
+  /// `elements.exchanged_faces()` (batch, element). Publishes the patch's
+  /// outboxes in the process.
+  DeviceFaceExchange(
+      const Kokkos::DefaultExecutionSpace& exec, size_t patch,
+      const DgPatchElements& elements, size_t number_of_components,
+      const std::vector<std::pair<size_t, size_t>>& sources,
+      const std::vector<std::pair<size_t, size_t>>& destinations);
 
   /// The patches that read the faces of this patch, in increasing order
   const std::vector<size_t>& neighbor_patches() const {
     return neighbor_patches_;
   }
 
-  /// Write the packaged data of the exchanged faces from the `packaged_data`
-  /// of the faces in all directions (indexed by face point, component and
-  /// element) into the next outbox, enqueued on `exec`. Returns the index of
-  /// the outbox, for the notices to the neighbors. The patch must wait for
-  /// the device before notifying them.
+  /// Write the packaged data of the exchanged faces on their mortars from the
+  /// source `batches` into the next outbox, enqueued on `exec`. Returns the
+  /// index of the outbox, for the notices to the neighbors. The patch must
+  /// wait for the device before notifying them.
   size_t write(const Kokkos::DefaultExecutionSpace& exec,
-               const std::vector<ConstView>& packaged_data);
+               const std::vector<ConstView>& batches);
 
-  /// Gather the exterior data of the exchanged faces in the direction
-  /// `face_directions()[face]` into the `exterior` (indexed by face point,
-  /// component and element) from the outboxes of the neighbor patches that the
-  /// `notices` (neighbor patch and outbox) name, enqueued on `exec`. Entries
-  /// of other faces are left unchanged.
+  /// Gather the neighbors' data on the mortars of the exchanged faces whose
+  /// destination is the batch `destination` into the `exterior` (that batch)
+  /// from the outboxes of the neighbor patches that the `notices` (neighbor
+  /// patch and outbox) name, enqueued on `exec`. Entries of other faces are
+  /// left unchanged.
   void gather(const Kokkos::DefaultExecutionSpace& exec, const View& exterior,
-              size_t face,
+              size_t destination,
               const std::vector<std::pair<size_t, size_t>>& notices);
 
  private:
-  // The faces of one direction whose exterior data is in one neighbor patch:
-  // the neighbor's outboxes, the slots, the index of the neighbor's face in
-  // its outboxes, and for each point of the faces the point of the neighbor's
-  // face
+  // The faces of one destination batch whose exterior data is in one
+  // neighbor patch: the neighbor's outboxes, the elements in the destination,
+  // the index of the neighbor's face in its outboxes, and for each point of
+  // the mortars the point of the neighbor's data
   struct Gather {
     size_t neighbor_patch = 0;
-    size_t face = 0;
+    size_t destination = 0;
     std::array<Kokkos::View<double***, Kokkos::LayoutLeft>, 2> outboxes{};
-    Kokkos::View<size_t*> slots{};
+    Kokkos::View<size_t*> elements{};
     Kokkos::View<size_t*> sources{};
     Kokkos::View<size_t**> points{};
+  };
+  // The faces whose data is in one source batch: their indices in the
+  // outboxes and their elements in the batch
+  struct Write {
+    size_t source = 0;
+    Kokkos::View<size_t*> faces{};
+    Kokkos::View<size_t*> elements{};
   };
   void build_gathers(const Kokkos::DefaultExecutionSpace& exec);
 
@@ -90,9 +108,8 @@ class DeviceFaceExchange {
   size_t number_of_faces_ = 0;
   std::vector<size_t> neighbor_patches_{};
   std::vector<DgPatchElements::ExchangedFace> exchanged_faces_{};
-  // The slot and direction index of each face in the outboxes
-  Kokkos::View<size_t*> slots_{};
-  Kokkos::View<size_t*> faces_{};
+  std::vector<std::pair<size_t, size_t>> destinations_{};
+  std::vector<Write> writes_{};
   std::array<Kokkos::View<double***, Kokkos::LayoutLeft>, 2> outboxes_{};
   // Built at the first `gather()`, when the neighbors have published their
   // outboxes

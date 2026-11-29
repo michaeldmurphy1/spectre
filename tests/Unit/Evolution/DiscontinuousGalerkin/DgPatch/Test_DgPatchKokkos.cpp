@@ -27,11 +27,19 @@
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/FilledCylinder.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/FilledCylinder.tpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/HollowCylinder.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/HollowCylinder.tpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/Hypercube.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/Hypercube.tpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
@@ -39,6 +47,7 @@
 #include "Time/Slab.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
@@ -402,6 +411,131 @@ void test_gather_and_scatter() {
     }
   }
 }
+
+using FilterTags = tmpl::list<::Tags::TempScalar<0>, ::Tags::TempI<1, 3>>;
+
+// The device filter of the elements in some slots (`apply_on_device`) on the
+// pseudo-random values of 3 elements at `number_of_points` is the host filter
+// (`apply_on_host`) of these elements, and leaves the others alone
+template <typename ApplyOnDevice, typename ApplyOnHost>
+void check_filtered(const size_t number_of_points,
+                    const std::vector<size_t>& slots,
+                    const ApplyOnDevice& apply_on_device,
+                    const ApplyOnHost& apply_on_host) {
+  constexpr size_t number_of_elements = 3;
+  constexpr size_t number_of_components =
+      Variables<FilterTags>::number_of_independent_components;
+  const Kokkos::DefaultExecutionSpace exec{};
+  std::vector<Variables<FilterTags>> host_values{};
+  const Kokkos::View<double***, Kokkos::LayoutLeft> values{
+      "values", number_of_points, number_of_components, number_of_elements};
+  const auto host_view = Kokkos::create_mirror_view(values);
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    auto& element_values = host_values.emplace_back(number_of_points);
+    const gsl::span<double> element_data{element_values.data(),
+                                         element_values.size()};
+    for (size_t i = 0; i < element_data.size(); ++i) {
+      element_data[i] = std::sin(1.3 * static_cast<double>(i) +
+                                 0.7 * static_cast<double>(slot));
+      host_view(i % number_of_points, i / number_of_points, slot) =
+          element_data[i];
+    }
+  }
+  Kokkos::deep_copy(values, host_view);
+  apply_on_device(exec, values);
+  Kokkos::deep_copy(exec, host_view, values);
+  exec.fence();
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    CAPTURE(slot);
+    auto expected = host_values[slot];
+    if (alg::found(slots, slot)) {
+      apply_on_host(make_not_null(&expected));
+    }
+    const gsl::span<const double> expected_data{expected.data(),
+                                                expected.size()};
+    for (size_t i = 0; i < expected_data.size(); ++i) {
+      CHECK(host_view(i % number_of_points, i / number_of_points, slot) ==
+            approx(expected_data[i]));
+    }
+  }
+}
+
+// The device filter is the host filter in the volume and on each face
+template <typename Filter>
+void check_device_filter(const Filter& filter, const Mesh<3>& mesh) {
+  CAPTURE(mesh);
+  const auto face_directions = evolution::dg::dg_patch::face_directions(mesh);
+  const std::vector<size_t> slots{0, 2};
+  auto device_filter = evolution::dg::dg_patch::make_device_filter(
+      filter, mesh, face_directions, slots, 3);
+  CHECK(device_filter.filters_volume(false));
+  CHECK(device_filter.filters_faces(false));
+  check_filtered(
+      mesh.number_of_grid_points(), slots,
+      [&](const auto& exec, const auto& values) {
+        device_filter.apply_in_volume(exec, values);
+      },
+      [&](const auto vars) {
+        filter.apply_in_volume(vars, mesh, std::nullopt, std::nullopt);
+      });
+  for (size_t face = 0; face < face_directions.size(); ++face) {
+    CAPTURE(face_directions[face]);
+    const Mesh<2> face_mesh =
+        mesh.on_interface(face_directions[face].dimension());
+    check_filtered(
+        face_mesh.number_of_grid_points(), slots,
+        [&](const auto& exec, const auto& values) {
+          device_filter.apply_on_face(exec, face, values);
+        },
+        [&](const auto vars) {
+          filter.apply_on_boundary(vars, face_mesh, std::nullopt, std::nullopt);
+        });
+  }
+  // All elements
+  auto all_elements = evolution::dg::dg_patch::make_device_filter(
+      filter, mesh, face_directions, {0, 1, 2}, 3);
+  check_filtered(
+      mesh.number_of_grid_points(), {0, 1, 2},
+      [&](const auto& exec, const auto& values) {
+        all_elements.apply_in_volume(exec, values);
+      },
+      [&](const auto vars) {
+        filter.apply_in_volume(vars, mesh, std::nullopt, std::nullopt);
+      });
+}
+
+void test_device_filters() {
+  using Spectral::Basis;
+  using Spectral::Quadrature;
+  check_device_filter(
+      Filters::Hypercube<3, FilterTags>{8, true, std::nullopt, true, true,
+                                        std::nullopt, std::nullopt},
+      Mesh<3>{{{5, 6, 4}}, Basis::Legendre, Quadrature::GaussLobatto});
+  check_device_filter(
+      Filters::HollowCylinder<FilterTags>{1, 6, 8, 4, true, std::nullopt, true,
+                                          true, std::nullopt, std::nullopt},
+      Mesh<3>{{{5, 7, 4}},
+              {{Basis::Legendre, Basis::Fourier, Basis::Legendre}},
+              {{Quadrature::GaussLobatto, Quadrature::Equiangular,
+                Quadrature::GaussLobatto}}});
+  check_device_filter(
+      Filters::FilledCylinder<FilterTags>{1, 6, 8, true, std::nullopt, true,
+                                          true, std::nullopt, std::nullopt},
+      Mesh<3>{{{4, 13, 5}},
+              {{Basis::ZernikeB2, Basis::ZernikeB2, Basis::Legendre}},
+              {{Quadrature::GaussRadauUpper, Quadrature::Equiangular,
+                Quadrature::GaussLobatto}}});
+  // A filter that only acts at the end of a step, and not on faces
+  const Filters::Hypercube<3, FilterTags> every_step{
+      8, true, std::nullopt, false, false, 1, std::nullopt};
+  const Mesh<3> mesh{4, Basis::Legendre, Quadrature::GaussLobatto};
+  const auto device_filter = evolution::dg::dg_patch::make_device_filter(
+      every_step, mesh, evolution::dg::dg_patch::face_directions(mesh), {1}, 3);
+  CHECK(device_filter.filters_volume(true));
+  CHECK_FALSE(device_filter.filters_volume(false));
+  CHECK_FALSE(device_filter.filters_faces(true));
+  CHECK(device_filter.slots() == std::vector<size_t>{1});
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
@@ -409,4 +543,5 @@ SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
   test_host_faces();
   test_host_geometry();
   test_gather_and_scatter();
+  test_device_filters();
 }

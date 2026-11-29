@@ -140,12 +140,10 @@ void check_options(const db::DataBox<DbTagsList>& box,
   }
 }
 
-// ERRORs if the options ask for something that DG patches don't support, for
-// the elements of the DG patch `patch`
+// ERRORs if the options ask for something that DG patches don't support
 template <typename DbTagsList, typename Metavariables>
 void check_dg_options(const db::DataBox<DbTagsList>& box,
-                      const Parallel::GlobalCache<Metavariables>& cache,
-                      const size_t patch) {
+                      const Parallel::GlobalCache<Metavariables>& cache) {
   if (Parallel::get<evolution::patches::Tags::ObserveOnDevice>(cache)) {
     ERROR(
         "DG patches don't observe on the device yet. Set "
@@ -156,33 +154,32 @@ void check_dg_options(const db::DataBox<DbTagsList>& box,
     ERROR("DG patches only support the StrongInertial formulation, but got "
           << db::get<::dg::Tags::Formulation>(box));
   }
-  // The filter of each element as `evolution::dg::Initialization::
-  // SpectralFilters` selects it, which must never filter
+}
+
+// The spectral filter of each element of the DG patch `patch` (in slot order),
+// as `evolution::dg::Initialization::SpectralFilters` chooses it
+template <typename DbTagsList>
+std::vector<std::unique_ptr<
+    Filters::Filter<3, typename System::variables_tag::tags_list>>>
+element_filters(const db::DataBox<DbTagsList>& box, const size_t patch) {
   const auto& patch_table =
       db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
   const auto& domain = db::get<domain::Tags::Domain<3>>(box);
+  std::vector<std::unique_ptr<
+      Filters::Filter<3, typename System::variables_tag::tags_list>>>
+      result{};
   for (const auto& element_id : patch_table.element_ids(patch)) {
-    std::unique_ptr<
-        Filters::Filter<3, typename System::variables_tag::tags_list>>
-        filter{};
     evolution::dg::Initialization::
         SpectralFilters<3, typename System::variables_tag::tags_list>::apply(
-            make_not_null(&filter),
+            make_not_null(&result.emplace_back()),
             db::get<Filters::Tags::SpectralFilters<
                 3, typename System::variables_tag::tags_list>>(box),
             domain::create_initial_element(
                 element_id, domain.blocks(),
                 db::get<domain::Tags::InitialRefinementLevels<3>>(box)),
             patch_table.dg_mesh(patch));
-    if (filter->apply_volume_filter_on_substep() or
-        filter->apply_volume_filter_on_this_step(0) or
-        filter->apply_boundary_filter_on_substep() or
-        filter->apply_boundary_filter_on_this_step(0)) {
-      ERROR("DG patches don't support spectral filters, but the filter "
-            << filter->name() << " is active in element " << element_id
-            << ". Disable it in the blocks of DG patches.");
-    }
   }
+  return result;
 }
 
 // The patch of the `evolution::patches::PatchElementArray` member
@@ -205,7 +202,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
           &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)};
   if (patch_table.method(patch) ==
       evolution::patches::Method::DiscontinuousGalerkin) {
-    check_dg_options(box, cache, patch);
+    check_dg_options(box, cache);
     return Patch<OrderedListOfPrimitiveRecoverySchemes>{dg_patch::Patch<
         OrderedListOfPrimitiveRecoverySchemes>{
         Parallel::device_execution_space(),
@@ -222,7 +219,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
         db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
         db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-        damping_functions}};
+        damping_functions, element_filters(box, patch)}};
   }
   return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
       OrderedListOfPrimitiveRecoverySchemes>{

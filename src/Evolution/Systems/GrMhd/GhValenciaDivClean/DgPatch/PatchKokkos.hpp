@@ -18,6 +18,7 @@
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
@@ -54,6 +55,10 @@ class Domain;
 namespace evolution {
 class BoundaryCorrection;
 }  // namespace evolution
+namespace Filters {
+template <size_t Dim, typename TagList>
+class Filter;
+}  // namespace Filters
 namespace evolution::patches {
 template <size_t Dim>
 class PatchTable;
@@ -144,7 +149,11 @@ class Patch {
    * faces processed on the host (with the initial meshes of the neighbors,
    * from the `initial_extents` and the `quadrature`), and the time
    * derivative. The `damping_functions` are those of \f$\gamma_0\f$,
-   * \f$\gamma_1\f$ and \f$\gamma_2\f$.
+   * \f$\gamma_1\f$ and \f$\gamma_2\f$. The `filters` are the spectral
+   * filters of the elements, in slot order, as
+   * `evolution::dg::Initialization::SpectralFilters` chooses them; elements
+   * with the same filter are filtered together on the device (see
+   * `evolution::dg::dg_patch::DeviceFilter`).
    */
   Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
         const evolution::patches::PatchTable<3>& patch_table, size_t patch,
@@ -162,7 +171,10 @@ class Patch {
         double constraint_damping_parameter,
         const std::array<
             const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
-            damping_functions);
+            damping_functions,
+        const std::vector<std::unique_ptr<
+            Filters::Filter<3, typename System::variables_tag::tags_list>>>&
+            filters);
 
   /// The elements of the patch
   const evolution::dg::dg_patch::DgPatchElements& patch_elements() const {
@@ -387,6 +399,8 @@ class Patch {
   VariableFixing::LimitLorentzFactor limit_lorentz_factor_{};
   double constraint_damping_parameter_ = 0.0;
   double atmosphere_density_ = 0.0;
+  // The spectral filters of groups of elements
+  std::vector<evolution::dg::dg_patch::DeviceFilter> filters_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
       damping_functions_{};
@@ -395,6 +409,8 @@ class Patch {
 
   // Scratch data
   VolumeTermsOnDevice volume_terms_{};
+  // Whether the current substep completes a step, from `prepare_send()`
+  bool step_complete_ = false;
   // The volume terms of the substep, computed before sending
   PatchVariables<subcell::dt_tags_on_device> volume_dt_{};
   // For each face direction: the packaged data, the normals, the exterior

@@ -11,6 +11,8 @@ spectre_target_headers(
   HEADERS
   DgPatchElementsKokkos.hpp
   ElementBox.hpp
+  FilterKokkos.hpp
+  FilterKokkos.tpp
   GeometryKokkos.hpp
   HostFaces.hpp
   HostFaces.tpp
@@ -20,6 +22,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   DgPatchElementsKokkos.cpp
+  FilterKokkos.cpp
   GeometryKokkos.cpp
   )
 

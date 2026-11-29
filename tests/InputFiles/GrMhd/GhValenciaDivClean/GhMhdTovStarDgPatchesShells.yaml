@@ -5,7 +5,7 @@
 # center and the hard-coded moving mesh (rotation, expansion, translation): the
 # inner two shells are evolved in a DG patch on the device, the innermost and
 # outermost shells (with the external boundaries) in the DgElementArray. No
-# filter, since DG patches don't filter yet.
+# filter, since DG patches don't support the SphericalShell filter yet.
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:

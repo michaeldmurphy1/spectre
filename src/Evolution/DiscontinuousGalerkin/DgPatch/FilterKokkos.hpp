@@ -89,8 +89,9 @@ void check_stages(const std::vector<DeviceMatrixStages::Stage>& stages,
  * each component separately and are products of operators in each line
  * (Legendre, Chebyshev, Fourier) and in the disk (ZernikeB2) of the mesh, e.g.
  * `Filters::Hypercube`, `Filters::HollowCylinder` and
- * `Filters::FilledCylinder`. Filters that need Jacobians (e.g.
- * `Filters::SphericalShell`) are an error.
+ * `Filters::FilledCylinder`. Filters that need Jacobians are an error;
+ * `DeviceShellFilter` applies the TensorYlm filters of spherical shells (e.g.
+ * `Filters::SphericalShell`).
  */
 class DeviceFilter {
  public:

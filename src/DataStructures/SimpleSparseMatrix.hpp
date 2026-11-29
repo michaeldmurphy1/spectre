@@ -106,6 +106,10 @@ class SimpleSparseMatrix {
   /// Number of nonzero elements.
   size_t size() const { return matrix_elements_.size(); }
 
+  /// The nonzero elements, sorted by row as `fill` takes them (e.g. to copy
+  /// the matrix to another memory space)
+  std::vector<SparseMatrixElement> elements() const;
+
   /// Obtains element at (destindex,srcindex).
   /// Slow, should not use very often in critical situations.
   double operator()(size_t row_dest_index, size_t column_src_index) const;

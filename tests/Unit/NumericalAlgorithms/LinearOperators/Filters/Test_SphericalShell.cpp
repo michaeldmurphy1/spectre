@@ -202,6 +202,9 @@ void test_construction_and_accessors() {
       make_filter(2, 16, 8, true, blocks_opt, false, true, std::nullopt, 3);
 
   CHECK(filter.need_jacobians());
+  CHECK(filter.num_modes_to_kill() == 2);
+  CHECK(filter.angular_half_power() == std::optional<size_t>{16});
+  CHECK(filter.radial_half_power() == std::optional<size_t>{8});
   // Before set_blocks_to_filter the resolved IDs are not available.
   CHECK_FALSE(filter.blocks_to_filter().has_value());
 

@@ -225,6 +225,15 @@ class SphericalShell : public Filter<3, TagList> {
 
   std::string name() const override { return "SphericalShell"; }
 
+  /// @{
+  /// The options of the angular and radial filters
+  size_t num_modes_to_kill() const { return num_modes_to_kill_; }
+  std::optional<size_t> angular_half_power() const {
+    return angular_half_power_;
+  }
+  std::optional<size_t> radial_half_power() const { return radial_half_power_; }
+  /// @}
+
   const std::optional<std::vector<size_t>>& blocks_to_filter() const override;
 
   void set_blocks_to_filter(

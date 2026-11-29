@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
@@ -16,6 +17,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -90,6 +92,35 @@ void scatter_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
     const HostBatchView& source, const Kokkos::View<const size_t*>& slots);
+
+/// @{
+/// As `gather_elements` and `scatter_elements`, between batches in device
+/// memory
+void gather_device_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots);
+void scatter_device_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<const size_t*>& slots);
+/// @}
+
+/*!
+ * \brief The projections of data on faces with the `face_mesh` to a mortar
+ * with the `mortar_mesh` and `mortar_size` and back, as
+ * `::dg::project_to_mortar` and `::dg::project_from_mortar` do, as device
+ * operators on batches of faces.
+ *
+ * \details The operators act on the points of the faces and mortars as one
+ * dimension (extents \f$(1, n, 1)\f$), with dense matrices extracted from
+ * the host projections by projecting delta functions.
+ */
+std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size);
 
 /*!
  * \brief The elements of a DG patch: their maps (see

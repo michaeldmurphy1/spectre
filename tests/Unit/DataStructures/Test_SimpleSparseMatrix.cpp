@@ -38,6 +38,18 @@ void test_simple_sparse_matrix() {
     }
   }
 
+  // The elements are those that were filled
+  {
+    const auto stored = A.elements();
+    REQUIRE(stored.size() == elements.size());
+    for (size_t i = 0; i < elements.size(); ++i) {
+      CHECK(stored[i].row_dest == elements[i].row_dest);
+      CHECK(stored[i].column_src == elements[i].column_src);
+      CHECK(stored[i].value == elements[i].value);
+    }
+    CHECK(SimpleSparseMatrix{}.elements().empty());
+  }
+
   // Equality compares the stored elements.
   {
     SimpleSparseMatrix B;

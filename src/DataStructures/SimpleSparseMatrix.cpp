@@ -99,6 +99,20 @@ double SimpleSparseMatrix::operator()(const size_t row_dest_index,
                                               column_src_indices_.begin())];
 }
 
+std::vector<SparseMatrixElement> SimpleSparseMatrix::elements() const {
+  std::vector<SparseMatrixElement> result{};
+  result.reserve(matrix_elements_.size());
+  size_t element = 0;
+  for (size_t row = 0; row < row_dest_indices_.size(); ++row) {
+    for (size_t column = 0; column < num_columns_per_row_[row]; ++column) {
+      result.emplace_back(row_dest_indices_[row], column_src_indices_[element],
+                          matrix_elements_[element]);
+      ++element;
+    }
+  }
+  return result;
+}
+
 void SimpleSparseMatrix::fill(const std::vector<SparseMatrixElement>& data) {
   if (data.empty()) {
     // Nothing to do.

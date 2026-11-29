@@ -5,6 +5,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   PatchKokkos.cpp
+  ShellFilterKokkos.cpp
   )
 
 spectre_target_headers(
@@ -12,4 +13,5 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   PatchKokkos.hpp
+  ShellFilterKokkos.hpp
   )

@@ -20,6 +20,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
@@ -383,6 +384,9 @@ class Patch {
   size_t number_of_grid_points() const {
     return patch_elements_.dg_mesh().number_of_grid_points();
   }
+  // The Jacobians for the TensorYlm filters of a moving mesh (else none)
+  std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
+  shell_filter_geometry() const;
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   HostFaces host_faces_{};
@@ -399,8 +403,10 @@ class Patch {
   VariableFixing::LimitLorentzFactor limit_lorentz_factor_{};
   double constraint_damping_parameter_ = 0.0;
   double atmosphere_density_ = 0.0;
-  // The spectral filters of groups of elements
+  // The spectral filters of groups of elements: TensorYlm filters
+  // (SphericalShell) and the others
   std::vector<evolution::dg::dg_patch::DeviceFilter> filters_{};
+  std::vector<evolution::dg::dg_patch::DeviceShellFilter> shell_filters_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
       damping_functions_{};

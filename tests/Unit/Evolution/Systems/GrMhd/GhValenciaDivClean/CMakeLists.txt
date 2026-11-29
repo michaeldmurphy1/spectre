@@ -36,6 +36,7 @@ set(LIBRARY_SOURCES
 
 if (SPECTRE_KOKKOS)
   list(APPEND LIBRARY_SOURCES
+    DgPatch/Test_ShellFilterKokkos.cpp
     FdPatch/Test_ObservablesKokkos.cpp
     FiniteDifference/Test_SpacetimeOnFacesKokkos.cpp
     Subcell/Test_CouplingKokkos.cpp

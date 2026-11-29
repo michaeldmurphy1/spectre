@@ -29,6 +29,7 @@
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryCorrections/Factory.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/ShellFilterKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/FixingAndRecoveryKokkos.tpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/KastaunEtAl.hpp"
@@ -39,6 +40,7 @@
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/Filter.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/None.hpp"
+#include "NumericalAlgorithms/LinearOperators/Filters/SphericalShell.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorTolerances.hpp"
 #include "Time/TimeStepId.hpp"
@@ -158,9 +160,17 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
   for (auto& [filter, slots] : filter_groups) {
-    filters_.push_back(evolution::dg::dg_patch::make_device_filter(
-        *filter, mesh, patch_elements_.face_directions(), std::move(slots),
-        number_of_elements));
+    if (const auto* const shell =
+            dynamic_cast<const Filters::SphericalShell<FilterTags>*>(filter);
+        shell != nullptr) {
+      shell_filters_.push_back(make_device_shell_filter(
+          exec, *shell, mesh, patch_elements_.face_directions(),
+          std::move(slots), number_of_elements));
+    } else {
+      filters_.push_back(evolution::dg::dg_patch::make_device_filter(
+          *filter, mesh, patch_elements_.face_directions(), std::move(slots),
+          number_of_elements));
+    }
   }
 
   // The neighbors outside patches for the initial TCI, as
@@ -608,6 +618,12 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
         filter.apply_on_face(exec, face, corrections_[face].view());
       }
     }
+    for (auto& filter : shell_filters_) {
+      if (filter.filters_faces(step_complete_)) {
+        filter.apply_on_face(exec, face, corrections_[face].view(),
+                             shell_filter_geometry());
+      }
+    }
     ::dg::lift_flux_on_device(
         exec, dt_variables.view(), 0, mesh, face_directions[face],
         corrections_[face].view(),
@@ -638,6 +654,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
     if (filter.filters_volume(step_complete)) {
       region.emplace("GhValenciaDivClean::dg_patch::filter");
       filter.apply_in_volume(exec, evolved_variables->view());
+    }
+  }
+  for (auto& filter : shell_filters_) {
+    if (filter.filters_volume(step_complete)) {
+      region.emplace("GhValenciaDivClean::dg_patch::filter");
+      filter.apply_in_volume(exec, evolved_variables->view(),
+                             shell_filter_geometry());
     }
   }
   region.emplace("GhValenciaDivClean::dg_patch::fix_and_recover");
@@ -672,6 +695,30 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::
                                                  limit_lorentz_factor_);
   fixing_.compute_conservatives(exec, evolved_variables, *primitives,
                                 fixing_metric_);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
+Patch<OrderedListOfPrimitiveRecoverySchemes>::shell_filter_geometry() const {
+  if (not patch_elements_.mesh_is_moving()) {
+    return std::nullopt;
+  }
+  // The inverse Jacobians follow the coordinates in the geometry's batches
+  evolution::dg::dg_patch::DeviceShellFilter::Geometry result{};
+  const auto& geometry = patch_elements_.geometry();
+  result.logical_to_grid = geometry.logical_to_grid().view();
+  result.logical_to_inertial = geometry.inertial().view();
+  for (size_t i = 0; i < 3; ++i) {
+    for (size_t j = 0; j < 3; ++j) {
+      result.logical_to_grid_components[i * 3 + j] = static_cast<uint32_t>(
+          3 + InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                              Frame::Grid>::get_storage_index(i, j));
+      result.logical_to_inertial_components[i * 3 + j] = static_cast<uint32_t>(
+          3 + InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                              Frame::Inertial>::get_storage_index(i, j));
+    }
+  }
+  return result;
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

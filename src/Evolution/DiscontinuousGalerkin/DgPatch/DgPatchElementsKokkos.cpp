@@ -22,6 +22,7 @@
 #include "DataStructures/Tags/TempTensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/ElementMap.hpp"
 #include "Domain/Structure/Direction.hpp"
@@ -77,7 +78,8 @@ DgPatchElements::DgPatchElements(
     const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
     const evolution::patches::PatchTable<3>& patch_table, const size_t patch,
     const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
-    const double time, const ::domain::FunctionsOfTimeMap& functions_of_time)
+    const double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
+    const std::vector<bool>& local_patches)
     : evolution::patches::PatchElements(
           exec, domain, patch_table, patch, initial_refinement_levels,
           evolution::patches::Method::DiscontinuousGalerkin),
@@ -134,30 +136,78 @@ DgPatchElements::DgPatchElements(
       const auto& neighbors = element.neighbors().at(direction);
       const ElementId<3>& neighbor_id = *neighbors.begin();
       const auto location = patch_table.location(neighbor_id);
-      bool on_device = neighbors.size() == 1 and neighbors.are_conforming() and
-                       location.has_value() and location->patch == patch;
+      const bool single_conforming = neighbors.size() == 1 and
+                                     neighbors.are_conforming() and
+                                     location.has_value();
+      bool on_device = single_conforming and location->patch == patch;
+      bool exchanged = single_conforming and location->patch != patch and
+                       location->patch < local_patches.size() and
+                       local_patches[location->patch];
       const OrientationMap<3>& orientation = neighbors.orientation(neighbor_id);
-      if (on_device) {
-        // No projection onto the mortar, as `internal_mortar_data` decides
+      const Direction<3> neighbor_direction = orientation(direction).opposite();
+      if (on_device or exchanged) {
+        // No projection onto the mortar, as `internal_mortar_data` decides,
+        // and a face of the neighbor's mesh in the direction
+        const Mesh<3>& neighbor_mesh =
+            on_device ? mesh : patch_table.dg_mesh(location->patch);
         const auto mortar_size = ::dg::mortar_size(
             element.id(), neighbor_id, direction.dimension(), orientation);
-        const Direction<3> neighbor_direction =
-            orientation(direction).opposite();
         const Mesh<2> neighbor_face_mesh = orient_mesh_on_slice(
-            mesh.slice_away(neighbor_direction.dimension()),
+            neighbor_mesh.slice_away(neighbor_direction.dimension()),
             neighbor_direction.dimension(), orientation.inverse_map());
-        const Mesh<2> mortar_mesh =
-            ::dg::mortar_mesh(face_mesh, neighbor_face_mesh);
-        on_device = not Spectral::needs_projection(face_mesh, mortar_mesh,
-                                                   mortar_size) and
-                    face_index(neighbor_direction) < face_directions_.size();
+        // Patches of other kinds can have other bases on the face, e.g.
+        // cylinder centers and their wedges
+        const bool same_bases =
+            face_mesh.basis() == neighbor_face_mesh.basis() and
+            face_mesh.quadrature() == neighbor_face_mesh.quadrature();
+        const bool conforming_mortar =
+            same_bases and
+            not Spectral::needs_projection(
+                face_mesh, ::dg::mortar_mesh(face_mesh, neighbor_face_mesh),
+                mortar_size) and
+            face_mesh.number_of_grid_points() ==
+                neighbor_face_mesh.number_of_grid_points() and
+            alg::found(dg_patch::face_directions(neighbor_mesh),
+                       neighbor_direction);
+        on_device = on_device and conforming_mortar;
+        exchanged = exchanged and conforming_mortar;
+      }
+      if (exchanged) {
+        // The neighbor's face points in our order, as for faces in the patch
+        const Element<3> neighbor = ::domain::create_initial_element(
+            neighbor_id, domain.blocks(), initial_refinement_levels);
+        const OrientationMap<3>& neighbor_orientation =
+            neighbor.neighbors()
+                .at(neighbor_direction)
+                .orientation(element.id());
+        const Mesh<2> neighbor_face_mesh =
+            patch_table.dg_mesh(location->patch)
+                .slice_away(neighbor_direction.dimension());
+        DataVector neighbor_points{neighbor_face_mesh.number_of_grid_points()};
+        for (size_t i = 0; i < neighbor_points.size(); ++i) {
+          neighbor_points[i] = static_cast<double>(i);
+        }
+        const DataVector oriented_points = orient_variables_on_slice(
+            neighbor_points, neighbor_face_mesh.extents(),
+            neighbor_direction.dimension(), neighbor_orientation);
+        ExchangedFace exchanged_face{.slot = slot,
+                                     .face = face,
+                                     .neighbor_patch = location->patch,
+                                     .neighbor = neighbor_id,
+                                     .neighbor_direction = neighbor_direction,
+                                     .neighbor_points = {}};
+        for (const double point : oriented_points) {
+          exchanged_face.neighbor_points.push_back(
+              static_cast<size_t>(std::lround(point)));
+        }
+        exchanged_faces_.push_back(std::move(exchanged_face));
+        continue;
       }
       if (not on_device) {
         host_faces_.emplace_back(slot, face);
         continue;
       }
       const size_t neighbor_slot = location->slot;
-      const Direction<3> neighbor_direction = orientation(direction).opposite();
       // The neighbor's face points in our order, as the neighbor orients its
       // data before sending it
       const Element<3>& neighbor = elements()[neighbor_slot];

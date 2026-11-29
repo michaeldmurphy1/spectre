@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Utilities/TMPL.hpp"
@@ -150,6 +151,14 @@ class PatchVariant {
   }
   size_t number_of_dg_faces() const {
     return visit([](const auto& patch) { return patch.number_of_dg_faces(); });
+  }
+  const std::vector<size_t>& device_neighbor_patches() const {
+    return visit([](const auto& patch) -> const std::vector<size_t>& {
+      return patch.device_neighbor_patches();
+    });
+  }
+  size_t device_data_buffer() const {
+    return visit([](const auto& patch) { return patch.device_data_buffer(); });
   }
   template <typename... Args>
   decltype(auto) save_initial_values(Args&&... args) {

@@ -27,6 +27,7 @@
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
@@ -299,6 +300,139 @@ void test_host_faces() {
     for (const auto& face_corrections : corrections) {
       for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
         CHECK(min(component) == 7.0);
+      }
+    }
+  }
+}
+
+// The packaged data of the faces of the elements of a patch, scaled by
+// `scale`, indexed by face point, component and element
+std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>> packaged_faces(
+    const DgPatchElements& elements, const double scale) {
+  const Mesh<3>& mesh = elements.dg_mesh();
+  std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>> result{};
+  for (const Direction<3>& direction : elements.face_directions()) {
+    const size_t number_of_face_points =
+        mesh.slice_away(direction.dimension()).number_of_grid_points();
+    const Kokkos::View<double***, Kokkos::LayoutLeft> face_data{
+        "face data", number_of_face_points, 3, elements.number_of_elements()};
+    const auto host_face_data = Kokkos::create_mirror_view(face_data);
+    for (size_t slot = 0; slot < elements.number_of_elements(); ++slot) {
+      const auto on_face = face_values(
+          values(elements.element_maps()[slot], mesh), mesh, direction);
+      for (size_t f = 0; f < number_of_face_points; ++f) {
+        for (size_t c = 0; c < 3; ++c) {
+          host_face_data(f, c, slot) = scale * on_face.get(c)[f];
+        }
+      }
+    }
+    Kokkos::deep_copy(face_data, host_face_data);
+    result.push_back(face_data);
+  }
+  return result;
+}
+
+// With one element per patch and all patches in the process, all faces are
+// exchanged in device memory, and each face gathers the neighbor's data at
+// the same points from the outbox of the substep the notices name
+void test_exchanged_faces() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  const auto patch_table = table(domain, domain_creator, 1);
+  const size_t number_of_patches = patch_table.number_of_patches();
+  REQUIRE(number_of_patches == 8);
+  const Kokkos::DefaultExecutionSpace exec{};
+
+  // Only the patch itself in the process: all faces on the host
+  {
+    std::vector<bool> local_patches(number_of_patches, false);
+    local_patches[3] = true;
+    const DgPatchElements elements{exec,
+                                   domain,
+                                   patch_table,
+                                   3,
+                                   domain_creator.initial_refinement_levels(),
+                                   0.0,
+                                   {},
+                                   local_patches};
+    CHECK(elements.host_faces().size() == 6);
+    CHECK(elements.exchanged_faces().empty());
+    const evolution::dg::dg_patch::DeviceFaceExchange exchange{exec, 3,
+                                                               elements, 3};
+    CHECK(exchange.neighbor_patches().empty());
+  }
+
+  const std::vector<bool> local_patches(number_of_patches, true);
+  std::vector<DgPatchElements> elements{};
+  std::vector<evolution::dg::dg_patch::DeviceFaceExchange> exchanges{};
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    elements.emplace_back(exec, domain, patch_table, patch,
+                          domain_creator.initial_refinement_levels(), 0.0,
+                          ::domain::FunctionsOfTimeMap{}, local_patches);
+    CHECK(elements.back().host_faces().empty());
+    REQUIRE(elements.back().exchanged_faces().size() == 6);
+    exchanges.emplace_back(exec, patch, elements.back(), 3);
+  }
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    // The neighbors are the patches whose elements are the faces' neighbors
+    std::vector<size_t> expected_neighbors{};
+    for (const auto& face : elements[patch].exchanged_faces()) {
+      const size_t neighbor_patch = patch_table.location(face.neighbor)->patch;
+      CHECK(face.neighbor_patch == neighbor_patch);
+      if (not alg::found(expected_neighbors, neighbor_patch)) {
+        expected_neighbors.push_back(neighbor_patch);
+      }
+    }
+    alg::sort(expected_neighbors);
+    CHECK(exchanges[patch].neighbor_patches() == expected_neighbors);
+  }
+
+  // Two substeps with different data, written into the two outboxes
+  const std::array<double, 2> scales{{1.0, -2.0}};
+  std::array<std::vector<std::vector<std::pair<size_t, size_t>>>, 2> notices{};
+  std::array<
+      std::vector<std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>>>, 2>
+      packaged{};
+  for (size_t substep = 0; substep < 2; ++substep) {
+    gsl::at(notices, substep).resize(number_of_patches);
+    for (size_t patch = 0; patch < number_of_patches; ++patch) {
+      gsl::at(packaged, substep)
+          .push_back(packaged_faces(elements[patch], gsl::at(scales, substep)));
+      std::vector<evolution::dg::dg_patch::DeviceFaceExchange::ConstView>
+          sources{};
+      for (const auto& face_data : gsl::at(packaged, substep).back()) {
+        sources.emplace_back(face_data);
+      }
+      const size_t buffer = exchanges[patch].write(exec, sources);
+      CHECK(buffer == substep);
+      for (const size_t neighbor : exchanges[patch].neighbor_patches()) {
+        gsl::at(notices, substep)[neighbor].emplace_back(patch, buffer);
+      }
+    }
+    exec.fence();
+  }
+  // The data of both substeps is still in the outboxes
+  for (size_t substep = 0; substep < 2; ++substep) {
+    CAPTURE(substep);
+    for (size_t patch = 0; patch < number_of_patches; ++patch) {
+      CAPTURE(patch);
+      const auto& patch_packaged = gsl::at(packaged, substep)[patch];
+      for (size_t face = 0; face < 6; ++face) {
+        CAPTURE(elements[patch].face_directions()[face]);
+        const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
+            "exterior", patch_packaged[face].extent(0), 3, 1};
+        Kokkos::deep_copy(exterior, 7.0);
+        exchanges[patch].gather(exec, exterior, face,
+                                gsl::at(notices, substep)[patch]);
+        const auto host_exterior =
+            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
+        const auto host_interior = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, patch_packaged[face]);
+        for (size_t f = 0; f < host_exterior.extent(0); ++f) {
+          for (size_t c = 0; c < 3; ++c) {
+            CHECK(host_exterior(f, c, 0) == approx(host_interior(f, c, 0)));
+          }
+        }
       }
     }
   }
@@ -628,6 +762,7 @@ void test_mortar_projections() {
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
   test_device_faces();
   test_host_faces();
+  test_exchanged_faces();
   test_host_geometry();
   test_gather_and_scatter();
   test_device_filters();

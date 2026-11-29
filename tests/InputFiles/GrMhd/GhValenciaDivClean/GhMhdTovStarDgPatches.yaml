@@ -3,9 +3,10 @@
 
 # GhMhdTovStarFdPatchesWithDg.yaml with all blocks DG-only and DG patches: the
 # elements of the periodic domain have no external boundaries and only DG
-# neighbors, so all of them are evolved on the device in a DG patch. A
-# Hypercube filter acts in the volume and on the faces in some blocks, so the
-# patch filters some of its elements.
+# neighbors, so all of them are evolved on the device in DG patches. The
+# patches have at most four elements, so they exchange the data of the faces
+# between them in device memory. A Hypercube filter acts in the volume and on
+# the faces in some blocks, so the patches filter some of their elements.
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:
@@ -375,7 +376,7 @@ EventsAndDenseTriggers:
               Components: Individual
 
 Patches:
-  MaxElementsPerPatch: Auto
+  MaxElementsPerPatch: 4
   DedicatedProcs: false
   DgPatches: true
   ObserveOnDevice: false

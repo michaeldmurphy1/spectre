@@ -23,6 +23,7 @@
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -152,10 +153,16 @@ class PatchBase {
   }
 
   /// Whether `messages` hold all the boundary data that the patch receives in
-  /// a substep (see `FdPatchElements::received_all()`)
+  /// a substep (see `FdPatchElements::received_all()`). FD patches exchange
+  /// no data in device memory, so they get no `device_messages`.
   bool received_all(
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages) const {
+          messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages) const {
+    ASSERT(device_messages.empty(),
+           "FD patches don't exchange data in device memory");
+    (void)device_messages;
     return patch_elements_.received_all(messages);
   }
 
@@ -163,9 +170,21 @@ class PatchBase {
   void receive(
       const Kokkos::DefaultExecutionSpace& exec,
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages) {
+          messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+      /*device_messages*/) {
     patch_elements_.receive(exec, messages, number_of_rdmp_values_);
   }
+
+  /// @{
+  /// FD patches exchange no data in device memory with other patches (see
+  /// `evolution::patches::Tags::DeviceDataInbox`)
+  const std::vector<size_t>& device_neighbor_patches() const {
+    static const std::vector<size_t> no_patches{};
+    return no_patches;
+  }
+  static size_t device_data_buffer() { return 0; }
+  /// @}
 
   /// The number of evolved values of each element, i.e., the number of
   /// cells times the number of independent components of the evolved

@@ -66,6 +66,7 @@
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
+#include "Parallel/Info.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -108,6 +109,15 @@ namespace Tags {
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 struct Patch : db::SimpleTag {
   using type = patches::Patch<OrderedListOfPrimitiveRecoverySchemes>;
+};
+
+/// The processor (PE) of each patch, as `evolution::patches::PatchElementArray`
+/// placed them (see `evolution::patches::PatchTable::procs()`), which decides
+/// which neighbor patches exchange data in device memory. Kept in the DataBox
+/// for restarts from checkpoints, which don't restore the
+/// `Parallel::ResourceInfo` that placed the patches.
+struct PatchProcs : db::SimpleTag {
+  using type = std::vector<size_t>;
 };
 }  // namespace Tags
 
@@ -182,6 +192,19 @@ element_filters(const db::DataBox<DbTagsList>& box, const size_t patch) {
   return result;
 }
 
+// Which patches are in this process (node), given the processor of each patch
+template <typename Metavariables>
+std::vector<bool> local_patches(
+    const std::vector<size_t>& procs,
+    const Parallel::GlobalCache<Metavariables>& cache) {
+  const auto my_node = Parallel::my_node<size_t>(cache);
+  std::vector<bool> result(procs.size());
+  for (size_t patch = 0; patch < procs.size(); ++patch) {
+    result[patch] = Parallel::node_of<size_t>(procs[patch], cache) == my_node;
+  }
+  return result;
+}
+
 // The patch of the `evolution::patches::PatchElementArray` member
 // `array_index`, of the method of the patch in the patch table, with the
 // geometry at
@@ -195,6 +218,18 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
   const auto patch = static_cast<size_t>(array_index);
   const auto& patch_table =
       db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
+  const auto& procs = db::get<Tags::PatchProcs>(box);
+  if (procs.size() != patch_table.number_of_patches()) {
+    ERROR("There are processors of " << procs.size() << " patches instead of "
+                                     << patch_table.number_of_patches());
+  }
+  if (procs[patch] != Parallel::my_proc<size_t>(cache)) {
+    ERROR("Patch " << patch << " is on processor "
+                   << Parallel::my_proc<size_t>(cache) << " instead of "
+                   << procs[patch]
+                   << ". Restarts from checkpoints must use the same "
+                      "processors and nodes.");
+  }
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
@@ -219,7 +254,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
         db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
         db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-        damping_functions, element_filters(box, patch)}};
+        damping_functions, element_filters(box, patch),
+        local_patches(procs, cache)}};
   }
   return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
       OrderedListOfPrimitiveRecoverySchemes>{
@@ -517,8 +553,9 @@ struct InitializePatch {
   using patch_tag = Tags::Patch<OrderedListOfPrimitiveRecoverySchemes>;
   using history_tag =
       ::Tags::DeviceHistoryEvolvedVariables<typename System::variables_tag>;
-  using simple_tags =
-      evolution::patches::initial_patch_tags<patch_tag, history_tag>;
+  using simple_tags = tmpl::push_back<
+      evolution::patches::initial_patch_tags<patch_tag, history_tag>,
+      Tags::PatchProcs>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
@@ -553,6 +590,14 @@ struct InitializePatch {
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     const auto& exec = Parallel::device_execution_space();
+    auto procs =
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box)
+            .procs(cache, cache.get_resource_info().procs_to_ignore());
+    db::mutate<Tags::PatchProcs>(
+        [&procs](const gsl::not_null<std::vector<size_t>*> patch_procs) {
+          *patch_procs = std::move(procs);
+        },
+        make_not_null(&box));
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index);
     auto state = std::visit(

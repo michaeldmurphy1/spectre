@@ -13,6 +13,7 @@
 #include "DataStructures/Variables.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/ElementId.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
@@ -132,10 +133,14 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  * - a face with a single conforming neighbor in the patch, without projection
  *   onto the mortar: the exterior data is gathered from the neighbor's
  *   packaged data on the device (`device_faces()`, `gather_exterior()`);
- * - any other face (neighbors outside the patch, several or non-conforming
- *   neighbors, mortars that need projections, external boundaries): the
- *   `host_faces()`, whose data the patch exchanges and processes on the host,
- *   as an element does (see the system's patch).
+ * - a face with a single conforming neighbor in another patch of the same
+ *   process (`local_patches`), without projection onto the mortar: the
+ *   patches exchange the packaged data in device memory
+ *   (`exchanged_faces()`);
+ * - any other face (neighbors outside patches or on other processes, several
+ *   or non-conforming neighbors, mortars that need projections, external
+ *   boundaries): the `host_faces()`, whose data the patch exchanges and
+ *   processes on the host, as an element does (see the system's patch).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -147,12 +152,15 @@ class DgPatchElements : public evolution::patches::PatchElements {
   ~DgPatchElements() = default;
 
   /// Set up the elements of the patch `patch` of `patch_table`, their faces,
-  /// and their geometry at the `time`
+  /// and their geometry at the `time`. The `local_patches` (indexed by patch,
+  /// or empty for none) are the patches in the same process, with which the
+  /// patch exchanges data in device memory.
   DgPatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
       const evolution::patches::PatchTable<3>& patch_table, size_t patch,
       const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
-      double time, const ::domain::FunctionsOfTimeMap& functions_of_time);
+      double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
+      const std::vector<bool>& local_patches = {});
 
   /// The geometry of the elements at the last `update_geometry()`
   const Geometry& geometry() const { return geometry_; }
@@ -194,6 +202,26 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return host_faces_;
   }
 
+  /// A face whose packaged data the patch exchanges with another patch of the
+  /// same process in device memory: the element's slot and the index of the
+  /// face's direction in `face_directions()`, the neighbor (in the
+  /// `neighbor_patch`) and the direction of the face from the neighbor, and
+  /// for each point of the face the point of the neighbor's face
+  struct ExchangedFace {
+    size_t slot = 0;
+    size_t face = 0;
+    size_t neighbor_patch = 0;
+    ElementId<3> neighbor{};
+    Direction<3> neighbor_direction{};
+    std::vector<size_t> neighbor_points{};
+  };
+  /// The faces whose data the patch exchanges with other patches of its
+  /// process in device memory. The exchange is symmetric: the neighbors'
+  /// faces are their patches' `exchanged_faces()`.
+  const std::vector<ExchangedFace>& exchanged_faces() const {
+    return exchanged_faces_;
+  }
+
   /// The `host_faces()` in `face_directions()[face]`: their indices in
   /// `host_faces()`, and the slots of their elements on the device (for
   /// `gather_elements()` and `scatter_elements()`)
@@ -227,6 +255,7 @@ class DgPatchElements : public evolution::patches::PatchElements {
   std::vector<DeviceFaces> device_faces_{};
   std::vector<std::pair<size_t, size_t>> host_faces_{};
   std::vector<HostFacesInDirection> host_faces_in_direction_{};
+  std::vector<ExchangedFace> exchanged_faces_{};
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

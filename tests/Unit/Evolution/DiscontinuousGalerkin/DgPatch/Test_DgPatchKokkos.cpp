@@ -34,6 +34,7 @@
 #include "Evolution/Patches/PatchTable.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/MortarHelpers.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/FilledCylinder.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/FilledCylinder.tpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/HollowCylinder.hpp"
@@ -50,6 +51,7 @@
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/MakeArray.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace {
@@ -267,12 +269,36 @@ void test_host_faces() {
                       Catch::Matchers::ContainsSubstring("twice"));
     host_faces[patch].receive(std::move(received[patch]));
     std::vector<HostFaces::Corrections> corrections{};
-    host_faces[patch].boundary_corrections(
-        make_not_null(&corrections), packaged[patch], DifferenceCorrection{});
+    host_faces[patch].boundary_corrections(make_not_null(&corrections),
+                                           packaged[patch],
+                                           DifferenceCorrection{}, true);
     REQUIRE(corrections.size() == 6);
     for (const auto& face_corrections : corrections) {
       for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
         CHECK(max(abs(component)) < 1.0e-14);
+      }
+    }
+    // The conforming faces get the neighbors' data at their points, which is
+    // the data at the same points, and the corrections of the others only
+    for (size_t f = 0; f < 6; ++f) {
+      CHECK(host_faces[patch].corrections_from_exterior(f));
+    }
+    std::vector<HostFaces::PackagedData> exterior{};
+    host_faces[patch].exterior_data(make_not_null(&exterior));
+    REQUIRE(exterior.size() == 6);
+    for (size_t f = 0; f < 6; ++f) {
+      const auto& exterior_values = get<::Tags::TempI<0, 3>>(exterior[f]);
+      const auto& interior_values =
+          get<::Tags::TempI<0, 3>>(packaged[patch][f]);
+      CHECK_ITERABLE_APPROX(exterior_values, interior_values);
+      corrections[f].initialize(corrections[f].number_of_grid_points(), 7.0);
+    }
+    host_faces[patch].boundary_corrections(make_not_null(&corrections),
+                                           packaged[patch],
+                                           DifferenceCorrection{}, false);
+    for (const auto& face_corrections : corrections) {
+      for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
+        CHECK(min(component) == 7.0);
       }
     }
   }
@@ -536,6 +562,67 @@ void test_device_filters() {
   CHECK_FALSE(device_filter.filters_faces(true));
   CHECK(device_filter.slots() == std::vector<size_t>{1});
 }
+
+// The device projections to mortars and back are the host's
+void test_mortar_projections() {
+  using Spectral::Basis;
+  using Spectral::Quadrature;
+  using Values =
+      Variables<tmpl::list<::Tags::TempScalar<0>, ::Tags::TempI<1, 3>>>;
+  const auto check = [](const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh) {
+    CAPTURE(face_mesh);
+    CAPTURE(mortar_mesh);
+    const auto mortar_size = make_array<2>(Spectral::SegmentSize::Full);
+    auto [to_mortar, from_mortar] =
+        evolution::dg::dg_patch::device_mortar_projections(
+            face_mesh, mortar_mesh, mortar_size);
+    const size_t face_points = face_mesh.number_of_grid_points();
+    const size_t mortar_points = mortar_mesh.number_of_grid_points();
+    const Kokkos::DefaultExecutionSpace exec{};
+    for (const bool forward : {true, false}) {
+      CAPTURE(forward);
+      const size_t source_points = forward ? face_points : mortar_points;
+      const size_t target_points = forward ? mortar_points : face_points;
+      Values source{source_points};
+      const gsl::span<double> source_data{source.data(), source.size()};
+      for (size_t i = 0; i < source_data.size(); ++i) {
+        source_data[i] = std::sin(0.7 * static_cast<double>(i));
+      }
+      const Values expected =
+          forward ? ::dg::project_to_mortar(source, face_mesh, mortar_mesh,
+                                            mortar_size)
+                  : ::dg::project_from_mortar(source, face_mesh, mortar_mesh,
+                                              mortar_size);
+      const Kokkos::View<double***, Kokkos::LayoutLeft> device_source{
+          "source", source_points, 4, 1};
+      const Kokkos::View<double***, Kokkos::LayoutLeft> device_target{
+          "target", target_points, 4, 1};
+      const auto host_source = Kokkos::create_mirror_view(device_source);
+      for (size_t i = 0; i < source_data.size(); ++i) {
+        host_source(i % source_points, i / source_points, 0) = source_data[i];
+      }
+      Kokkos::deep_copy(device_source, host_source);
+      (forward ? to_mortar : from_mortar)
+          .apply(exec, device_target, device_source);
+      const auto host_target = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace{}, device_target);
+      const gsl::span<const double> expected_data{expected.data(),
+                                                  expected.size()};
+      for (size_t i = 0; i < expected_data.size(); ++i) {
+        CHECK(host_target(i % target_points, i / target_points, 0) ==
+              approx(expected_data[i]));
+      }
+    }
+  };
+  check(Mesh<2>{{{4, 5}}, Basis::Legendre, Quadrature::GaussLobatto},
+        Mesh<2>{{{6, 5}}, Basis::Legendre, Quadrature::GaussLobatto});
+  check(Mesh<2>{{{13, 7}},
+                {{Basis::Fourier, Basis::Legendre}},
+                {{Quadrature::Equiangular, Quadrature::GaussLobatto}}},
+        Mesh<2>{{{15, 7}},
+                {{Basis::Fourier, Basis::Legendre}},
+                {{Quadrature::Equiangular, Quadrature::GaussLobatto}}});
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
@@ -544,4 +631,5 @@ SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
   test_host_geometry();
   test_gather_and_scatter();
   test_device_filters();
+  test_mortar_projections();
 }

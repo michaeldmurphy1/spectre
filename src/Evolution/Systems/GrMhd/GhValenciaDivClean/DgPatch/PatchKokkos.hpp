@@ -435,11 +435,39 @@ class Patch {
       host_packaged_data_{};
   std::vector<PatchVariables<subcell::evolved_tags_on_device, PinnedSpace>>
       host_corrections_{};
+  // For each face direction, the neighbors' packaged data at the points of
+  // the faces processed on the host whose boundary corrections the device
+  // computes (see `HostFaces::corrections_from_exterior`), in pinned memory
+  std::vector<PatchVariables<packaged_data_tags, PinnedSpace>> host_exterior_{};
+  // For each face direction, the faces whose boundary terms the device
+  // computes: those with neighbors in the patch and the faces processed on
+  // the host whose corrections follow from the neighbors' data on the face
+  std::vector<Kokkos::View<bool*>> boundary_terms_on_device_{};
+  // Faces processed on the host in one direction with the same mortar onto
+  // which their data is projected (see `HostFaces::corrections_on_mortar`),
+  // whose boundary corrections the device computes on the mortar: the
+  // projections, the neighbors' data on the mortars (in pinned memory, and on
+  // the device), and the data and corrections on the faces and mortars
+  struct MortarFaces {
+    size_t face = 0;
+    std::vector<size_t> host_faces{};
+    Kokkos::View<size_t*> slots{};
+    DeviceMatrixStages to_mortar{};
+    DeviceMatrixStages from_mortar{};
+    PatchVariables<packaged_data_tags, PinnedSpace> host_exterior{};
+    PatchVariables<packaged_data_tags> exterior{};
+    PatchVariables<packaged_data_tags> packaged_on_face{};
+    PatchVariables<packaged_data_tags> packaged_on_mortar{};
+    PatchVariables<subcell::evolved_tags_on_device> corrections{};
+    PatchVariables<subcell::evolved_tags_on_device> corrections_on_face{};
+  };
+  std::vector<MortarFaces> mortar_faces_{};
   // The packaged data and corrections of each face processed on the host (in
   // the order of `DgPatchElements::host_faces()`), referring to the pinned
   // batches. The packaged data is that of the last `prepare_send()`.
   std::vector<typename HostFaces::PackagedData> host_face_packaged_data_{};
   std::vector<typename HostFaces::Corrections> host_face_corrections_{};
+  std::vector<typename HostFaces::PackagedData> host_face_exterior_{};
   PatchVariables<subcell::fixing_metric_tags> fixing_metric_{};
   // The time derivative in the latest record of the history, for the element
   // boxes

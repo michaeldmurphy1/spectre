@@ -18,6 +18,7 @@
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
@@ -155,7 +156,10 @@ class Patch {
    * filters of the elements, in slot order, as
    * `evolution::dg::Initialization::SpectralFilters` chooses them; elements
    * with the same filter are filtered together on the device (see
-   * `evolution::dg::dg_patch::DeviceFilter`).
+   * `evolution::dg::dg_patch::DeviceFilter`). With the `local_patches` (the
+   * patches in this process, indexed by patch) the patch exchanges the data of
+   * conforming faces in device memory (see
+   * `evolution::dg::dg_patch::DeviceFaceExchange`).
    */
   Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
         const evolution::patches::PatchTable<3>& patch_table, size_t patch,
@@ -176,7 +180,8 @@ class Patch {
             damping_functions,
         const std::vector<std::unique_ptr<
             Filters::Filter<3, typename System::variables_tag::tags_list>>>&
-            filters);
+            filters,
+        const std::vector<bool>& local_patches);
 
   /// The elements of the patch
   const evolution::dg::dg_patch::DgPatchElements& patch_elements() const {
@@ -221,11 +226,28 @@ class Patch {
   static constexpr int tci_status_sent = 0;
 
   /// @{
-  /// Whether `messages` hold all the boundary data of the substep, and store
-  /// it (see `evolution::dg::dg_patch::HostFaces`)
-  bool received_all(const BoundaryMessages& messages) const;
-  void receive(const Kokkos::DefaultExecutionSpace& exec,
-               BoundaryMessages messages);
+  /// Whether `messages` hold all the boundary data of the substep, and the
+  /// `device_messages` the notices of all patches that exchange data with the
+  /// patch in device memory, and store them (see
+  /// `evolution::dg::dg_patch::HostFaces` and
+  /// `evolution::dg::dg_patch::DeviceFaceExchange`)
+  bool received_all(
+      const BoundaryMessages& messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages) const;
+  void receive(
+      const Kokkos::DefaultExecutionSpace& exec, BoundaryMessages messages,
+      evolution::patches::Tags::DeviceDataInbox::messages_type device_messages);
+  /// @}
+
+  /// @{
+  /// The patches that read the data of faces with this patch's elements from
+  /// device memory, and the buffer that the last `prepare_send()` wrote (see
+  /// `evolution::dg::dg_patch::DeviceFaceExchange`)
+  const std::vector<size_t>& device_neighbor_patches() const {
+    return face_exchange_.neighbor_patches();
+  }
+  size_t device_data_buffer() const { return device_data_buffer_; }
   /// @}
 
   /// @{
@@ -370,18 +392,6 @@ class Patch {
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   HostFaces host_faces_{};
-  // The host faces whose neighbor's data the device interpolates to their
-  // points, and that interpolation
-  std::vector<size_t> interpolated_host_faces_{};
-  evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
-  // The faces of non-conforming interfaces whose data is exchanged with
-  // patches of the process in device memory
-  evolution::dg::dg_patch::DeviceNonconformingFaces nonconforming_faces_{};
-  // The faces on external boundaries, whose boundary conditions the host
-  // applies
-  BoundaryFaces boundary_faces_{};
-  // The faces with FD neighbors, whose data the host exchanges with them
-  FdNeighborFaces fd_neighbor_faces_{};
   // The exchange of faces with patches of the process in device memory, the
   // buffer of the last `prepare_send()` and the notices of the last
   // `receive()`

@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Utilities/TMPL.hpp"

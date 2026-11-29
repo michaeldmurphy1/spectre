@@ -4,9 +4,11 @@
 # The core of a TOV star in an AngularCylinder, periodic in z: the filled
 # cylinder (ZernikeB2) and the inner two hollow cylinders (Fourier) are evolved
 # in DG patches on the device, the outer hollow cylinder (with the external
-# boundary) in the DgElementArray. The FilledCylinder and HollowCylinder
-# filters act in the volume at the end of each step and on the faces in every
-# substep, as in a BNS.
+# boundary) in the DgElementArray. The two patches exchange the data of the
+# faces between them in device memory, projected onto the mortars from the
+# filled cylinder's 13 angular points to the hollow cylinders' 15. The
+# FilledCylinder and HollowCylinder filters act in the volume at the end of
+# each step and on the faces in every substep, as in a BNS.
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:

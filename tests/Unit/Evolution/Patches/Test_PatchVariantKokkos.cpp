@@ -112,6 +112,7 @@ struct MockPatch {
 
   std::vector<std::string>* calls = nullptr;
   evolution::patches::PatchElements elements{};
+  std::vector<size_t> neighbor_patches{static_cast<size_t>(Id)};
 };
 
 struct FdBox {

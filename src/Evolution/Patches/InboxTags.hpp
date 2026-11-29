@@ -72,4 +72,43 @@ template <size_t Dim>
 struct BoundaryDataInbox
     : ElementsInbox<Dim, TimeStepId, evolution::dg::BoundaryData<Dim>> {};
 
+/*!
+ * \brief The inbox of a patch for the notices of other patches in its process
+ * that they wrote the data of their faces with the patch's elements to device
+ * memory, keyed by `TimeStepId`.
+ *
+ * \details Each notice is the sending patch and the buffer it wrote (see
+ * `Patch::device_neighbor_patches()` and `Patch::device_data_buffer()`). One
+ * notice replaces the boundary data messages of all faces between the two
+ * patches.
+ */
+struct DeviceDataInbox {
+  using temporal_id = TimeStepId;
+  /// The sending patch and its buffer
+  using stored_type = std::pair<size_t, size_t>;
+  using messages_type = std::vector<stored_type>;
+  using type = std::map<temporal_id, messages_type>;
+
+  static bool insert_into_inbox(const gsl::not_null<type*> inbox,
+                                const temporal_id& temporal_id_of_data,
+                                stored_type&& data) {
+    (*inbox)[temporal_id_of_data].push_back(data);
+    return true;
+  }
+
+  static std::string output_inbox(const type& inbox,
+                                  const size_t padding_size) {
+    std::stringstream ss{};
+    const std::string pad(padding_size, ' ');
+    ss << pad << "DeviceDataInbox:\n";
+    for (const auto& [temporal_id_of_data, messages] : inbox) {
+      ss << pad << " Temporal id: " << temporal_id_of_data << "\n";
+      for (const auto& [patch, buffer] : messages) {
+        ss << pad << "  Patch: " << patch << ", buffer: " << buffer << "\n";
+      }
+    }
+    return ss.str();
+  }
+};
+
 }  // namespace evolution::patches::Tags

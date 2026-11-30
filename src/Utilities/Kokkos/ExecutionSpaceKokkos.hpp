@@ -26,9 +26,13 @@ struct Registry {
   bool finalize_hook_registered = false;
 };
 
+// Never destroyed: Kokkos is finalized (and the finalize hook runs) in an
+// `std::atexit` handler registered before the registry is constructed, i.e.
+// after static objects constructed later are destroyed
 inline Registry& registry() {
-  static Registry result{};
-  return result;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+  static auto* const result = new Registry{};
+  return *result;
 }
 
 struct ThreadInstance {

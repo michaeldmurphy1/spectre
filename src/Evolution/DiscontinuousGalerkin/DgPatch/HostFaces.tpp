@@ -37,6 +37,7 @@
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Projection.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
@@ -136,11 +137,17 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
       }
       face.neighbors_received.resize(face.neighbors.size(), false);
       number_of_messages_ += face.neighbors.size();
+      for (size_t n = 0; n < face.neighbors.size(); ++n) {
+        outgoing_.emplace_back(faces_.size(), n);
+      }
     } else {
       for (const auto& neighbor : neighbors) {
         add_mortar(neighbor, neighbor);
       }
       number_of_messages_ += face.mortars.size();
+      for (size_t m = 0; m < face.mortars.size(); ++m) {
+        outgoing_.emplace_back(faces_.size(), m);
+      }
     }
     for (const Mortar& mortar : face.mortars) {
       if (mortar.info.time_stepping_policy() != LtsMode::Off) {
@@ -163,97 +170,101 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
   ASSERT(packaged_data.size() == faces_.size(),
          "Got the packaged data of " << packaged_data.size()
                                      << " faces instead of " << faces_.size());
-  std::vector<evolution::patches::OutgoingBoundaryData<3>> result{};
+  const Kokkos::Profiling::ScopedRegion loop_region{
+      "dg_patch::HostFaces::messages"};
   // Elements of DG patches can't use FD: no ghost data, TCI status 0
   constexpr int tci_status = 0;
-  for (size_t f = 0; f < faces_.size(); ++f) {
+  // Each message is packed independently, on the PEs of the node that are
+  // idle, into its place in the order of `outgoing_`
+  std::vector<evolution::patches::OutgoingBoundaryData<3>> result(
+      outgoing_.size());
+  Parallel::parallel_for_on_node(outgoing_.size(), [&](const size_t m) {
+    const auto [f, index] = outgoing_[m];
     const Face& face = faces_[f];
     const Direction<3>& direction = face.direction;
-    const auto send = [&](const ElementId<3>& neighbor, const bool is_dg,
-                          const OrientationMap<3>& orientation,
-                          evolution::dg::BoundaryData<3> data) {
+    const auto message = [&](const ElementId<3>& neighbor, const bool is_dg,
+                             const OrientationMap<3>& orientation,
+                             evolution::dg::BoundaryData<3> data) {
       // As `send_data_for_fluxes`
-      result.push_back(
-          {neighbor, is_dg,
-           DirectionalId<3>{orientation(direction.opposite()), face.element_id},
-           std::move(data)});
+      return evolution::patches::OutgoingBoundaryData<3>{
+          neighbor, is_dg,
+          DirectionalId<3>{orientation(direction.opposite()), face.element_id},
+          std::move(data)};
     };
     if (face.multiple_nonconforming) {
       const Kokkos::Profiling::ScopedRegion region{
           "dg_patch::HostFaces::messages::multiple_nonconforming"};
       const Mortar& mortar = face.mortars.front();
-      for (size_t n = 0; n < face.neighbors.size(); ++n) {
-        send(face.neighbors[n], face.neighbors_are_dg[n],
-             face.neighbor_orientations[n],
-             evolution::dg::BoundaryData<3>{
-                 mesh_, mesh_, mortar.mortar_mesh, std::nullopt,
-                 HostFaces_detail::to_data_vector(packaged_data[f]),
-                 next_time_step_id, tci_status, integration_order,
-                 std::nullopt});
-      }
-      continue;
+      result[m] = message(
+          face.neighbors[index], face.neighbors_are_dg[index],
+          face.neighbor_orientations[index],
+          evolution::dg::BoundaryData<3>{
+              mesh_, mesh_, mortar.mortar_mesh, std::nullopt,
+              HostFaces_detail::to_data_vector(packaged_data[f]),
+              next_time_step_id, tci_status, integration_order, std::nullopt});
+      return;
     }
-    for (const Mortar& mortar : face.mortars) {
-      // The time of each kind of mortar, for profiling
-      const Kokkos::Profiling::ScopedRegion region{
-          mortar.info.interface_data_policy() ==
-                  InterfaceDataPolicy::NonconformingSelfInterpolates
-              ? "dg_patch::HostFaces::messages::self_interpolates"
-              : (mortar.needs_projection
-                     ? "dg_patch::HostFaces::messages::projected"
-                     : "dg_patch::HostFaces::messages::copied")};
-      Mesh<3> volume_mesh_for_neighbor = mesh_;
-      Mesh<2> mortar_mesh_for_neighbor = mortar.mortar_mesh;
-      DataVector data{};
-      std::optional<InterpolatedBoundaryData<3>> interpolated_boundary_data{};
-      // The packaged data on the mortar, as `internal_mortar_data`
-      std::optional<PackagedData> projected{};
-      if (mortar.needs_projection) {
-        projected = ::dg::project_to_mortar(packaged_data[f], face.face_mesh,
-                                            mortar.mortar_mesh,
-                                            mortar.info.mortar_size());
-      }
-      const PackagedData& mortar_data =
-          projected.has_value() ? *projected : packaged_data[f];
-      switch (mortar.info.interface_data_policy()) {
-        case InterfaceDataPolicy::CopyProject:
-          data = HostFaces_detail::to_data_vector(mortar_data);
-          break;
-        case InterfaceDataPolicy::OrientCopyProject:
-          volume_mesh_for_neighbor = mortar.orientation(mesh_);
-          mortar_mesh_for_neighbor = orient_mesh_on_slice(
-              mortar.mortar_mesh, direction.dimension(), mortar.orientation);
-          // Oriented into the message's data without another copy
-          data = DataVector{mortar_data.size()};
-          orient_variables_on_slice(
-              make_not_null(&data),
-              // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-              DataVector{const_cast<double*>(mortar_data.data()),
-                         mortar_data.size()},
-              mortar.mortar_mesh.extents(), direction.dimension(),
-              mortar.orientation);
-          break;
-        case InterfaceDataPolicy::NonconformingSelfInterpolates: {
-          data = HostFaces_detail::to_data_vector(packaged_data[f]);
-          const auto& interpolator = mortar.info.interpolator().value();
-          interpolated_boundary_data = InterpolatedBoundaryData<3>{
-              {.data = interpolator.interpolate_to_neighbor(data),
-               .target_mesh = interpolator.neighbor_mortar_mesh(),
-               .offsets = interpolator.interpolated_neighbor_data_offsets()}};
-          break;
-        }
-        default:
-          ERROR("Unexpected InterfaceDataPolicy "
-                << mortar.info.interface_data_policy() << " of the mortar "
-                << mortar.id);
-      }
-      send(mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
-           evolution::dg::BoundaryData<3>{
-               volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
-               std::nullopt, std::move(data), next_time_step_id, tci_status,
-               integration_order, std::move(interpolated_boundary_data)});
+    const Mortar& mortar = face.mortars[index];
+    // The time of each kind of mortar, for profiling
+    const Kokkos::Profiling::ScopedRegion region{
+        mortar.info.interface_data_policy() ==
+                InterfaceDataPolicy::NonconformingSelfInterpolates
+            ? "dg_patch::HostFaces::messages::self_interpolates"
+            : (mortar.needs_projection
+                   ? "dg_patch::HostFaces::messages::projected"
+                   : "dg_patch::HostFaces::messages::copied")};
+    Mesh<3> volume_mesh_for_neighbor = mesh_;
+    Mesh<2> mortar_mesh_for_neighbor = mortar.mortar_mesh;
+    DataVector data{};
+    std::optional<InterpolatedBoundaryData<3>> interpolated_boundary_data{};
+    // The packaged data on the mortar, as `internal_mortar_data`
+    std::optional<PackagedData> projected{};
+    if (mortar.needs_projection) {
+      projected = ::dg::project_to_mortar(packaged_data[f], face.face_mesh,
+                                          mortar.mortar_mesh,
+                                          mortar.info.mortar_size());
     }
-  }
+    const PackagedData& mortar_data =
+        projected.has_value() ? *projected : packaged_data[f];
+    switch (mortar.info.interface_data_policy()) {
+      case InterfaceDataPolicy::CopyProject:
+        data = HostFaces_detail::to_data_vector(mortar_data);
+        break;
+      case InterfaceDataPolicy::OrientCopyProject:
+        volume_mesh_for_neighbor = mortar.orientation(mesh_);
+        mortar_mesh_for_neighbor = orient_mesh_on_slice(
+            mortar.mortar_mesh, direction.dimension(), mortar.orientation);
+        // Oriented into the message's data without another copy
+        data = DataVector{mortar_data.size()};
+        orient_variables_on_slice(
+            make_not_null(&data),
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+            DataVector{const_cast<double*>(mortar_data.data()),
+                       mortar_data.size()},
+            mortar.mortar_mesh.extents(), direction.dimension(),
+            mortar.orientation);
+        break;
+      case InterfaceDataPolicy::NonconformingSelfInterpolates: {
+        data = HostFaces_detail::to_data_vector(packaged_data[f]);
+        const auto& interpolator = mortar.info.interpolator().value();
+        interpolated_boundary_data = InterpolatedBoundaryData<3>{
+            {.data = interpolator.interpolate_to_neighbor(data),
+             .target_mesh = interpolator.neighbor_mortar_mesh(),
+             .offsets = interpolator.interpolated_neighbor_data_offsets()}};
+        break;
+      }
+      default:
+        ERROR("Unexpected InterfaceDataPolicy "
+              << mortar.info.interface_data_policy() << " of the mortar "
+              << mortar.id);
+    }
+    result[m] = message(
+        mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
+        evolution::dg::BoundaryData<3>{
+            volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
+            std::nullopt, std::move(data), next_time_step_id, tci_status,
+            integration_order, std::move(interpolated_boundary_data)});
+  });
   return result;
 }
 
@@ -282,7 +293,11 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
       }
     }
   }
-  for (auto& [receiver, sender, data] : messages) {
+  // The messages for mortars of their own (by face and mortar), which are
+  // stored after all messages are checked
+  std::vector<std::tuple<size_t, size_t, size_t>> to_store{};
+  for (size_t k = 0; k < messages.size(); ++k) {
+    auto& [receiver, sender, data] = messages[k];
     const auto face_index =
         face_indices_.find(DirectionalId<3>{sender.direction(), receiver});
     if (face_index == face_indices_.end()) {
@@ -293,6 +308,7 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     Face& face = faces_[f];
     // As `receive_boundary_data`
     if (face.multiple_nonconforming) {
+      // Summed in the order of the messages, as an element sums them
       const Kokkos::Profiling::ScopedRegion region{
           "dg_patch::HostFaces::receive::multiple_nonconforming"};
       const auto neighbor_it = alg::find(face.neighbors, sender.id());
@@ -329,12 +345,6 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
                                       << ", which has no such mortar");
     }
     Mortar& mortar = *mortar_it;
-    // The time of each kind of mortar, for profiling
-    const Kokkos::Profiling::ScopedRegion region{
-        mortar.info.interface_data_policy() ==
-                InterfaceDataPolicy::NonconformingSelfInterpolates
-            ? "dg_patch::HostFaces::receive::self_interpolates"
-            : "dg_patch::HostFaces::receive::copied_or_projected"};
     if (mortar.received) {
       ERROR("Got boundary data from " << sender << " for " << receiver
                                       << " twice");
@@ -344,6 +354,23 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
       ERROR("Got no boundary correction data from " << sender << " for "
                                                     << receiver);
     }
+    to_store.emplace_back(
+        f, static_cast<size_t>(std::distance(face.mortars.begin(), mortar_it)),
+        k);
+  }
+  // Each mortar's data is stored independently, on the PEs of the node that
+  // are idle
+  Parallel::parallel_for_on_node(to_store.size(), [&](const size_t s) {
+    const auto [f, mortar_index, k] = to_store[s];
+    const Face& face = faces_[f];
+    Mortar& mortar = faces_[f].mortars[mortar_index];
+    auto& data = std::get<2>(messages[k]);
+    // The time of each kind of mortar, for profiling
+    const Kokkos::Profiling::ScopedRegion region{
+        mortar.info.interface_data_policy() ==
+                InterfaceDataPolicy::NonconformingSelfInterpolates
+            ? "dg_patch::HostFaces::receive::self_interpolates"
+            : "dg_patch::HostFaces::receive::copied_or_projected"};
     switch (mortar.info.interface_data_policy()) {
       case InterfaceDataPolicy::CopyProject:
         [[fallthrough]];
@@ -374,7 +401,7 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
               << mortar.info.interface_data_policy() << " of the mortar "
               << mortar.id);
     }
-  }
+  });
   for (size_t f = 0; f < faces_.size(); ++f) {
     Face& face = faces_[f];
     if (face.multiple_nonconforming) {

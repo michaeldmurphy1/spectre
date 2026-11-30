@@ -48,7 +48,8 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * that the patch can step them with batched kernels. The elements in patches
  * of the same kind are ordered by block and along the Z-curve of each block
  * (see `domain::z_curve_index()`). By default they form one patch. With
- * `max_elements_per_patch`, they are split into the fewest patches that hold
+ * `max_elements_per_patch` (or `max_elements_per_dg_patch` for DG patches, if
+ * given), they are split into the fewest patches that hold
  * at most that many elements, with sizes that differ by at most one, by
  * cutting this order into consecutive pieces, so that each patch is spatially
  * compact and has few faces with other patches. This is how the elements are
@@ -104,7 +105,8 @@ class PatchTable {
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
       const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
-      bool dedicated_procs = false);
+      bool dedicated_procs = false,
+      const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt);
 
   size_t number_of_patches() const { return element_ids_.size(); }
 

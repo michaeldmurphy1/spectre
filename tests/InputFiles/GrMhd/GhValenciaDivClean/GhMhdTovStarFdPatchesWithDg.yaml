@@ -371,6 +371,7 @@ EventsAndDenseTriggers:
 
 Patches:
   MaxElementsPerPatch: Auto
+  MaxElementsPerDgPatch: Auto
   DedicatedProcs: false
   DgPatches: false
   ObserveOnDevice: true

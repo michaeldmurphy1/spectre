@@ -59,9 +59,12 @@ PatchTable<Dim>::PatchTable(
     const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
     const PatchKind& patch_kind,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs)
+    const bool dedicated_procs,
+    const std::optional<size_t>& max_elements_per_dg_patch)
     : dedicated_procs_(dedicated_procs) {
-  if (max_elements_per_patch.has_value() and *max_elements_per_patch == 0) {
+  if ((max_elements_per_patch.has_value() and *max_elements_per_patch == 0) or
+      (max_elements_per_dg_patch.has_value() and
+       *max_elements_per_dg_patch == 0)) {
     ERROR("The maximum number of elements per patch must be positive.");
   }
   // The elements in patches of each kind (in order of first appearance), in
@@ -110,10 +113,14 @@ PatchTable<Dim>::PatchTable(
   for (size_t kind = 0; kind < kinds.size(); ++kind) {
     const auto& sequence = sequences[kind];
     const size_t number_of_patch_elements = sequence.size();
+    const std::optional<size_t>& max_elements =
+        kinds[kind].method == Method::DiscontinuousGalerkin and
+                max_elements_per_dg_patch.has_value()
+            ? max_elements_per_dg_patch
+            : max_elements_per_patch;
     const size_t number_of_pieces =
-        max_elements_per_patch.has_value()
-            ? (number_of_patch_elements + *max_elements_per_patch - 1) /
-                  *max_elements_per_patch
+        max_elements.has_value()
+            ? (number_of_patch_elements + *max_elements - 1) / *max_elements
             : 1;
     // Piece `p` of the `k` pieces of the `n` elements holds the ranks
     // [floor(p * n / k), floor((p + 1) * n / k)).

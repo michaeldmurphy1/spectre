@@ -405,45 +405,54 @@ void test_tag() {
   // Periodic: no external boundaries, so all 4 elements are FD.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(true), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt,
+            std::nullopt, false)
             .number_of_elements() == 4);
   // The 2 elements at the ends are on the external boundary.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt,
+            std::nullopt, false)
             .number_of_elements() == 2);
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, false, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt,
+            std::nullopt, false)
             .number_of_elements() == 4);
   // Split into patches of at most 3 elements
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, false, 3, false)
+            Spectral::Quadrature::GaussLobatto, false, 3, std::nullopt, false)
             .number_of_patches() == 2);
   // The other elements may avoid the processors of the patches
   CHECK_FALSE(tag::create_from_options<Metavariables<true>>(
                   make_interval(false), std::nullopt,
                   Spectral::Quadrature::GaussLobatto, false, std::nullopt,
-                  false)
+                  std::nullopt, false)
                   .dedicated_procs());
   const auto dedicated = tag::create_from_options<Metavariables<true>>(
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
-      false, std::nullopt, true);
+      false, std::nullopt, std::nullopt, true);
   CHECK(dedicated.dedicated_procs());
   test_serialization(dedicated);
   // DG patches of the DG-only interval without external boundaries
   const auto with_dg_patches = tag::create_from_options<Metavariables<true>>(
       make_interval(true), std::vector<std::string>{"Interval"},
-      Spectral::Quadrature::GaussLobatto, true, std::nullopt, false);
+      Spectral::Quadrature::GaussLobatto, true, std::nullopt, std::nullopt,
+      false);
   REQUIRE(with_dg_patches.number_of_patches() == 1);
   CHECK(with_dg_patches.method(0) ==
         evolution::patches::Method::DiscontinuousGalerkin);
   CHECK(with_dg_patches.number_of_elements() == 4);
+  // The DG patches split on their own
+  const auto split_dg_patches = tag::create_from_options<Metavariables<true>>(
+      make_interval(true), std::vector<std::string>{"Interval"},
+      Spectral::Quadrature::GaussLobatto, true, std::nullopt, 2, false);
+  CHECK(split_dg_patches.number_of_patches() == 2);
   CHECK(dedicated != tag::create_from_options<Metavariables<true>>(
                          make_interval(false), std::nullopt,
                          Spectral::Quadrature::GaussLobatto, false,
-                         std::nullopt, false));
+                         std::nullopt, std::nullopt, false));
 }
 }  // namespace
 

@@ -34,6 +34,17 @@ struct MaxElementsPerPatch {
 };
 
 /// \ingroup OptionTagsGroup
+/// The largest number of elements in a DG patch, if different from
+/// `MaxElementsPerPatch`
+struct MaxElementsPerDgPatch {
+  using type = Options::Auto<size_t>;
+  static constexpr Options::String help{
+      "The largest number of elements in a DG patch (see DgPatches), split "
+      "as for MaxElementsPerPatch. 'Auto' uses MaxElementsPerPatch."};
+  using group = PatchesGroup;
+};
+
+/// \ingroup OptionTagsGroup
 /// Whether the DG elements that can be evolved in DG patches are (see
 /// `evolution::dg::subcell::fd_patch::patch_table`)
 struct DgPatches {

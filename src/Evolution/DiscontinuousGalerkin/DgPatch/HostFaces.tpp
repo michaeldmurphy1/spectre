@@ -179,6 +179,8 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
            std::move(data)});
     };
     if (face.multiple_nonconforming) {
+      const Kokkos::Profiling::ScopedRegion region{
+          "dg_patch::HostFaces::messages::multiple_nonconforming"};
       const Mortar& mortar = face.mortars.front();
       for (size_t n = 0; n < face.neighbors.size(); ++n) {
         send(face.neighbors[n], face.neighbors_are_dg[n],
@@ -192,6 +194,14 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
       continue;
     }
     for (const Mortar& mortar : face.mortars) {
+      // The time of each kind of mortar, for profiling
+      const Kokkos::Profiling::ScopedRegion region{
+          mortar.info.interface_data_policy() ==
+                  InterfaceDataPolicy::NonconformingSelfInterpolates
+              ? "dg_patch::HostFaces::messages::self_interpolates"
+              : (mortar.needs_projection
+                     ? "dg_patch::HostFaces::messages::projected"
+                     : "dg_patch::HostFaces::messages::copied")};
       Mesh<3> volume_mesh_for_neighbor = mesh_;
       Mesh<2> mortar_mesh_for_neighbor = mortar.mortar_mesh;
       DataVector data{};
@@ -283,6 +293,8 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     Face& face = faces_[f];
     // As `receive_boundary_data`
     if (face.multiple_nonconforming) {
+      const Kokkos::Profiling::ScopedRegion region{
+          "dg_patch::HostFaces::receive::multiple_nonconforming"};
       const auto neighbor_it = alg::find(face.neighbors, sender.id());
       if (neighbor_it == face.neighbors.end()) {
         ERROR("Got boundary data from " << sender << " for " << receiver
@@ -317,6 +329,12 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
                                       << ", which has no such mortar");
     }
     Mortar& mortar = *mortar_it;
+    // The time of each kind of mortar, for profiling
+    const Kokkos::Profiling::ScopedRegion region{
+        mortar.info.interface_data_policy() ==
+                InterfaceDataPolicy::NonconformingSelfInterpolates
+            ? "dg_patch::HostFaces::receive::self_interpolates"
+            : "dg_patch::HostFaces::receive::copied_or_projected"};
     if (mortar.received) {
       ERROR("Got boundary data from " << sender << " for " << receiver
                                       << " twice");

@@ -22,6 +22,7 @@
 #include "DataStructures/Variables.hpp"
 #include "Domain/CreateInitialElement.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
+#include "Domain/Creators/Tags/ExternalBoundaryConditions.hpp"
 #include "Domain/Creators/Tags/InitialExtents.hpp"
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
 #include "Domain/Domain.hpp"
@@ -239,7 +240,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
     return Patch<OrderedListOfPrimitiveRecoverySchemes>{dg_patch::Patch<
         OrderedListOfPrimitiveRecoverySchemes>{
         Parallel::device_execution_space(),
-        db::get<domain::Tags::Domain<3>>(box), patch_table, patch,
+        db::get<domain::Tags::Domain<3>>(box),
+        patch_table,
+        patch,
         db::get<domain::Tags::InitialRefinementLevels<3>>(box),
         db::get<domain::Tags::InitialExtents<3>>(box),
         db::get<evolution::dg::Tags::Quadrature>(box),
@@ -252,8 +255,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
         db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
         db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-        damping_functions, element_filters(box, patch),
-        local_patches(procs, cache)}};
+        damping_functions,
+        element_filters(box, patch),
+        local_patches(procs, cache),
+        Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(cache)}};
   }
   return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
       OrderedListOfPrimitiveRecoverySchemes>{

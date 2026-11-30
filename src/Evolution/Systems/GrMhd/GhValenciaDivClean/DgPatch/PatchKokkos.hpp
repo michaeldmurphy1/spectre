@@ -14,7 +14,9 @@
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/BoundaryConditions/BoundaryCondition.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Domain/Structure/DirectionMap.hpp"
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
@@ -28,6 +30,7 @@
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Evolution/Patches/TagsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/ObservablesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
@@ -160,7 +163,10 @@ class Patch {
    * `evolution::dg::dg_patch::DeviceFilter`). With the `local_patches` (the
    * patches in this process, indexed by patch) the patch exchanges the data of
    * conforming faces in device memory (see
-   * `evolution::dg::dg_patch::DeviceFaceExchange`).
+   * `evolution::dg::dg_patch::DeviceFaceExchange`). The
+   * `external_boundary_conditions` (by block and direction) are those of the
+   * domain; the patch's elements on external boundaries have the conditions
+   * of `BoundaryFaces::boundary_conditions` there.
    */
   Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
         const evolution::patches::PatchTable<3>& patch_table, size_t patch,
@@ -182,7 +188,10 @@ class Patch {
         const std::vector<std::unique_ptr<
             Filters::Filter<3, typename System::variables_tag::tags_list>>>&
             filters,
-        const std::vector<bool>& local_patches);
+        const std::vector<bool>& local_patches,
+        const std::vector<DirectionMap<
+            3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
+            external_boundary_conditions);
 
   /// The elements of the patch
   const evolution::dg::dg_patch::DgPatchElements& patch_elements() const {
@@ -414,6 +423,9 @@ class Patch {
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   HostFaces host_faces_{};
+  // The faces on external boundaries, whose boundary conditions the host
+  // applies
+  BoundaryFaces boundary_faces_{};
   // The exchange of faces with patches of the process in device memory, the
   // buffer of the last `prepare_send()` and the notices of the last
   // `receive()`

@@ -1,0 +1,468 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
+
+#ifdef SPECTRE_KOKKOS
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/Tensor/Tensor.hpp"
+#include "DataStructures/Variables.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/Side.hpp"
+#include "Evolution/DiscontinuousGalerkin/Actions/BoundaryConditionsImpl.hpp"
+#include "Evolution/DiscontinuousGalerkin/Actions/NormalCovectorAndMagnitude.hpp"
+#include "Evolution/DiscontinuousGalerkin/Actions/PackageDataImpl.hpp"
+#include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Constraints.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "PointwiseFunctions/GeneralRelativity/InverseSpacetimeMetric.hpp"
+#include "PointwiseFunctions/GeneralRelativity/SpacetimeNormalVector.hpp"
+#include "PointwiseFunctions/Hydro/EquationsOfState/EquationOfState.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
+
+namespace grmhd::GhValenciaDivClean::dg_patch {
+namespace {
+// The index of the first component of `Tag` in the `Tags`
+template <typename Tag, typename... Tags>
+constexpr size_t first_component(tmpl::list<Tags...> /*meta*/) {
+  static_assert((std::is_same_v<Tag, Tags> or ...), "The tag isn't listed");
+  size_t result = 0;
+  bool found = false;
+  ((found = found or std::is_same_v<Tag, Tags>,
+    result += found ? 0 : Tags::type::size()),
+   ...);
+  return result;
+}
+
+// Whether the `Copied` tags are contiguous in the `AllTags`, in order
+template <typename... Copied, typename AllTags>
+constexpr bool contiguous(tmpl::list<Copied...> /*meta*/, AllTags all_tags) {
+  size_t expected =
+      first_component<tmpl::front<tmpl::list<Copied...>>>(all_tags);
+  bool result = true;
+  ((result = result and first_component<Copied>(all_tags) == expected,
+    expected += Copied::type::size()),
+   ...);
+  return result;
+}
+
+template <typename... Copied>
+constexpr size_t number_of_components(tmpl::list<Copied...> /*meta*/) {
+  return (Copied::type::size() + ...);
+}
+
+// Enqueue copying the components of the `CopiedTags` (contiguous in the
+// `VolumeTags` and the `FaceTags`) of the elements in the `slots` at the
+// points of their faces in `dimension` (on the `upper` side) from the
+// `volume` batch to the `faces` batch
+template <typename CopiedTags, typename VolumeTags, typename FaceTags,
+          typename FaceView, typename VolumeView>
+void gather_tags(const Kokkos::DefaultExecutionSpace& exec,
+                 const FaceView& faces, const VolumeView& volume,
+                 const Index<3>& volume_extents, const size_t dimension,
+                 const bool upper, const Kokkos::View<size_t*>& slots) {
+  static_assert(contiguous(CopiedTags{}, VolumeTags{}) and
+                    contiguous(CopiedTags{}, FaceTags{}),
+                "The copied tags must be contiguous in both batches");
+  constexpr size_t volume_first =
+      first_component<tmpl::front<CopiedTags>>(VolumeTags{});
+  constexpr size_t face_first =
+      first_component<tmpl::front<CopiedTags>>(FaceTags{});
+  Kokkos::parallel_for(
+      "grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::gather",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {faces.extent(0), number_of_components(CopiedTags{}),
+           slots.extent(0)}),
+      KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t k) {
+        faces(f, face_first + c, k) = volume(
+            ::dg::volume_point_on_face(volume_extents, dimension, upper, f),
+            volume_first + c, slots(k));
+      });
+}
+}  // namespace
+
+BoundaryFaces::BoundaryFaces(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const evolution::dg::dg_patch::DgPatchElements& elements,
+    std::vector<std::unique_ptr<BoundaryCondition>> conditions)
+    : volume_extents_(elements.dg_mesh().extents()),
+      face_directions_(elements.face_directions()),
+      conditions_(std::move(conditions)) {
+  if (conditions_.size() != elements.boundary_faces().size()) {
+    ERROR("Got " << conditions_.size() << " boundary conditions for "
+                 << elements.boundary_faces().size() << " boundary faces");
+  }
+  const size_t number_of_faces = face_directions_.size();
+  slots_.resize(number_of_faces);
+  masks_.resize(number_of_faces);
+  conditions_in_direction_.resize(number_of_faces);
+  element_ids_.resize(number_of_faces);
+  inputs_.resize(number_of_faces);
+  exterior_.resize(number_of_faces);
+  dt_corrections_.resize(number_of_faces);
+  for (size_t face = 0; face < number_of_faces; ++face) {
+    const auto& in_direction = elements.boundary_faces_in_direction(face);
+    if (in_direction.host_faces.empty()) {
+      continue;
+    }
+    slots_[face] = in_direction.slots;
+    masks_[face] =
+        Kokkos::View<bool*>{Kokkos::view_alloc(exec, "BoundaryFaces mask"),
+                            elements.number_of_elements()};
+    const auto host_mask = Kokkos::create_mirror_view(masks_[face]);
+    for (size_t slot = 0; slot < host_mask.extent(0); ++slot) {
+      host_mask(slot) = false;
+    }
+    for (const size_t b : in_direction.host_faces) {
+      if (conditions_[b] == nullptr) {
+        ERROR("No boundary condition for the boundary face " << b);
+      }
+      conditions_in_direction_[face].push_back(conditions_[b].get());
+      const size_t slot = elements.boundary_faces()[b].first;
+      element_ids_[face].push_back(elements.elements()[slot].id());
+      host_mask(slot) = true;
+    }
+    Kokkos::deep_copy(exec, masks_[face], host_mask);
+    exec.fence("BoundaryFaces");
+    const size_t number_of_face_points =
+        elements.dg_mesh()
+            .slice_away(face_directions_[face].dimension())
+            .number_of_grid_points();
+    const size_t faces_in_direction = in_direction.host_faces.size();
+    inputs_[face] = BatchedVariables<input_tags, PinnedSpace>{
+        exec, number_of_face_points, faces_in_direction};
+    exterior_[face] = BatchedVariables<packaged_data_tags, PinnedSpace>{
+        exec, number_of_face_points, faces_in_direction};
+    dt_corrections_[face] =
+        BatchedVariables<subcell::dt_tags_on_device, PinnedSpace>{
+            exec, number_of_face_points, faces_in_direction};
+  }
+}
+
+void BoundaryFaces::gather(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const BatchedVariables<subcell::evolved_tags_on_device>& evolved_variables,
+    const BatchedVariables<hydro::grmhd_tags<DataVector>>& primitives,
+    const VolumeTermsOnDevice& volume_terms,
+    const BatchedVariables<subcell::dt_tags_on_device>& volume_dt,
+    const BatchedVariables<domain::inertial_geometry_tags<3, true>>& geometry) {
+  using geometry_tags = domain::inertial_geometry_tags<3, true>;
+  for (size_t face = 0; face < face_directions_.size(); ++face) {
+    if (conditions_in_direction_[face].empty()) {
+      continue;
+    }
+    const auto& faces = inputs_[face].view();
+    const size_t dimension = face_directions_[face].dimension();
+    const bool upper = face_directions_[face].side() == Side::Upper;
+    const auto& slots = slots_[face];
+    gather_tags<subcell::gh_tags_on_device, subcell::evolved_tags_on_device,
+                input_tags>(exec, faces, evolved_variables.view(),
+                            volume_extents_, dimension, upper, slots);
+    gather_tags<hydro::grmhd_tags<DataVector>, hydro::grmhd_tags<DataVector>,
+                input_tags>(exec, faces, primitives.view(), volume_extents_,
+                            dimension, upper, slots);
+    gather_tags<
+        tmpl::list<gh::Tags::ConstraintGamma1, gh::Tags::ConstraintGamma2>,
+        VolumeTermsOnDevice::gamma_tags, input_tags>(
+        exec, faces, volume_terms.gammas().view(), volume_extents_, dimension,
+        upper, slots);
+    gather_tags<
+        tmpl::list<gr::Tags::Lapse<DataVector>, gr::Tags::Shift<DataVector, 3>,
+                   gr::Tags::InverseSpatialMetric<DataVector, 3>>,
+        gh::TimeDerivativeOnDevice::cache_tags, input_tags>(
+        exec, faces, volume_terms.gh_cache().view(), volume_extents_, dimension,
+        upper, slots);
+    gather_tags<VolumeTermsOnDevice::deriv_tags,
+                VolumeTermsOnDevice::deriv_tags, input_tags>(
+        exec, faces, volume_terms.derivatives().view(), volume_extents_,
+        dimension, upper, slots);
+    gather_tags<db::wrap_tags_in<::Tags::dt, subcell::gh_tags_on_device>,
+                subcell::dt_tags_on_device, input_tags>(
+        exec, faces, volume_dt.view(), volume_extents_, dimension, upper,
+        slots);
+    gather_tags<tmpl::list<domain::Tags::Coordinates<3, Frame::Inertial>,
+                           domain::Tags::InverseJacobian<
+                               3, Frame::ElementLogical, Frame::Inertial>>,
+                geometry_tags, input_tags>(
+        exec, faces, geometry.view(), volume_extents_, dimension, upper, slots);
+    gather_tags<tmpl::list<domain::Tags::MeshVelocityTensor<3>>, geometry_tags,
+                input_tags>(exec, faces, geometry.view(), volume_extents_,
+                            dimension, upper, slots);
+  }
+}
+
+void BoundaryFaces::add_dt_corrections(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& dt_vars) const {
+  for (size_t face = 0; face < face_directions_.size(); ++face) {
+    if (conditions_in_direction_[face].empty()) {
+      continue;
+    }
+    const auto corrections = dt_corrections_[face].view();
+    const auto slots = slots_[face];
+    const Index<3> volume_extents = volume_extents_;
+    const size_t dimension = face_directions_[face].dimension();
+    const bool upper = face_directions_[face].side() == Side::Upper;
+    ASSERT(dt_vars.extent(1) == corrections.extent(1),
+           "The time derivatives have " << dt_vars.extent(1)
+                                        << " components instead of "
+                                        << corrections.extent(1));
+    Kokkos::parallel_for(
+        "grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::add_dt_"
+        "corrections",
+        Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+            exec, {0, 0, 0},
+            {corrections.extent(0), corrections.extent(1), slots.extent(0)}),
+        KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t k) {
+          dt_vars(
+              ::dg::volume_point_on_face(volume_extents, dimension, upper, f),
+              c, slots(k)) += corrections(f, c, k);
+        });
+  }
+}
+
+void BoundaryFaces::zero_corrections(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
+    const size_t face) const {
+  if (conditions_in_direction_[face].empty()) {
+    return;
+  }
+  const auto slots = slots_[face];
+  Kokkos::parallel_for(
+      "grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::zero_corrections",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {corrections.extent(0), corrections.extent(1), slots.extent(0)}),
+      KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t k) {
+        corrections(f, c, slots(k)) = 0.0;
+      });
+}
+
+void BoundaryFaces::apply(const BoundaryCorrectionOnDevice& boundary_correction,
+                          const EquationOfState& equation_of_state,
+                          const bool mesh_is_moving) {
+  namespace detail = evolution::dg::Actions::detail;
+  using System = fd_patch::System;
+  using variables_tags = typename System::variables_tag::tags_list;
+  using flux_variables = typename System::flux_variables;
+  using fluxes_tags = db::wrap_tags_in<::Tags::Flux, flux_variables,
+                                       tmpl::size_t<3>, Frame::Inertial>;
+  using inverse_spatial_metric_tag =
+      typename System::inverse_spatial_metric_tag;
+  static_assert(detail::has_inverse_spatial_metric_tag_v<System>);
+  static_assert(std::is_same_v<subcell::evolved_tags_on_device, variables_tags>,
+                "The time derivative corrections are written to a batch of "
+                "the time derivatives of the system's variables");
+  // As `apply_boundary_condition_on_face`
+  using bcondition_interior_tags = tmpl::append<
+      tmpl::list<detail::NormalVector<3>>,
+      typename BoundaryCondition::dg_interior_evolved_variables_tags,
+      detail::boundary_condition_primitive_tags<true, BoundaryCondition>,
+      typename BoundaryCondition::dg_interior_temporary_tags,
+      detail::get_dt_vars_from_boundary_condition<BoundaryCondition>,
+      detail::get_deriv_vars_from_boundary_condition<BoundaryCondition>>;
+  using interior_tags = tmpl::remove_duplicates<
+      tmpl::append<bcondition_interior_tags,
+                   tmpl::list<inverse_spatial_metric_tag,
+                              detail::OneOverNormalVectorMagnitude>>>;
+  using correction_temp_tags =
+      typename BoundaryCorrectionOnDevice::dg_package_data_temporary_tags;
+  using correction_prim_tags =
+      detail::boundary_correction_primitive_tags<true,
+                                                 BoundaryCorrectionOnDevice>;
+  using exterior_tags = tmpl::remove_duplicates<tmpl::append<
+      variables_tags, fluxes_tags, correction_temp_tags, correction_prim_tags,
+      tmpl::list<inverse_spatial_metric_tag,
+                 detail::OneOverNormalVectorMagnitude, detail::NormalVector<3>,
+                 evolution::dg::Tags::NormalCovector<3>>>>;
+  // As `ComputeTimeDerivative` passes them to
+  // `apply_boundary_condition_on_face`
+  using package_input_tags = tmpl::remove_duplicates<
+      tmpl::append<variables_tags, fluxes_tags, correction_temp_tags,
+                   typename detail::get_primitive_vars<true>::template f<
+                       BoundaryCorrectionOnDevice>>>;
+  using dg_package_data_projected_tags =
+      tmpl::append<variables_tags, fluxes_tags, correction_temp_tags,
+                   correction_prim_tags>;
+
+  for (size_t face = 0; face < face_directions_.size(); ++face) {
+    const auto& conditions = conditions_in_direction_[face];
+    if (conditions.empty()) {
+      continue;
+    }
+    const Direction<3>& direction = face_directions_[face];
+    const size_t number_of_points = inputs_[face].number_of_grid_points();
+    Variables<input_tags> inputs{};
+    Variables<interior_tags> interior{number_of_points};
+    Variables<exterior_tags> exterior{number_of_points};
+    Variables<subcell::dt_tags_on_device> dt_correction{};
+    Variables<packaged_data_tags> exterior_packaged_data{};
+    Scalar<DataVector> magnitude_of_normal{number_of_points};
+    tnsr::i<DataVector, 3> unnormalized_normal_covector{number_of_points};
+    tnsr::i<DataVector, 3> normal_covector{number_of_points};
+    for (size_t k = 0; k < conditions.size(); ++k) {
+      const BoundaryCondition& condition = *conditions[k];
+      set_data_ref_to_element(make_not_null(&inputs), inputs_[face], k);
+      set_data_ref_to_element(make_not_null(&dt_correction),
+                              dt_corrections_[face], k);
+      set_data_ref_to_element(make_not_null(&exterior_packaged_data),
+                              exterior_[face], k);
+
+      // The interior data on the face, and the temporaries that the device
+      // doesn't keep, as the host computes them in the volume
+      tmpl::for_each<interior_tags>(
+          [&inputs, &interior]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+            if constexpr (tmpl::list_contains_v<input_tags, Tag>) {
+              get<Tag>(interior) = get<Tag>(inputs);
+            }
+          });
+      const auto& lapse = get<gr::Tags::Lapse<DataVector>>(inputs);
+      const auto& shift = get<gr::Tags::Shift<DataVector, 3>>(inputs);
+      gr::inverse_spacetime_metric(
+          make_not_null(
+              &get<gr::Tags::InverseSpacetimeMetric<DataVector, 3>>(interior)),
+          lapse, shift,
+          get<gr::Tags::InverseSpatialMetric<DataVector, 3>>(inputs));
+      gr::spacetime_normal_vector(
+          make_not_null(
+              &get<gr::Tags::SpacetimeNormalVector<DataVector, 3>>(interior)),
+          lapse, shift);
+      gh::three_index_constraint(
+          make_not_null(
+              &get<gh::Tags::ThreeIndexConstraint<DataVector, 3>>(interior)),
+          get<::Tags::deriv<gr::Tags::SpacetimeMetric<DataVector, 3>,
+                            tmpl::size_t<3>, Frame::Inertial>>(inputs),
+          get<gh::Tags::Phi<DataVector, 3>>(inputs));
+      // The harmonic gauge
+      for (auto& component : get<gh::Tags::GaugeH<DataVector, 3>>(interior)) {
+        component = 0.0;
+      }
+      for (auto& component :
+           get<gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>(interior)) {
+        component = 0.0;
+      }
+
+      // The unit normal covector and normal vector, as the host normalizes
+      // them
+      const auto& inverse_jacobian =
+          get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                            Frame::Inertial>>(inputs);
+      for (size_t i = 0; i < 3; ++i) {
+        unnormalized_normal_covector.get(i) =
+            inverse_jacobian.get(direction.dimension(), i);
+        if (const double sign = direction.sign(); sign != 1.0) {
+          unnormalized_normal_covector.get(i) *= sign;
+        }
+      }
+      detail::unit_normal_vector_and_covector_and_magnitude_impl<System>(
+          make_not_null(&magnitude_of_normal), make_not_null(&normal_covector),
+          make_not_null(&interior), unnormalized_normal_covector);
+      std::optional<tnsr::I<DataVector, 3>> face_mesh_velocity{};
+      if (mesh_is_moving) {
+        face_mesh_velocity = get<domain::Tags::MeshVelocityTensor<3>>(inputs);
+      }
+
+      // The corrections of the time derivatives
+      const auto report = [this, &direction, face,
+                           k](const std::optional<std::string>& message) {
+        if (message.has_value()) {
+          ERROR(*message << "\n\nIn element:" << element_ids_[face][k]
+                         << "\nIn direction: " << direction);
+        }
+      };
+      tmpl::as_pack<variables_tags>(
+          [&]<typename... EvolvedTags>(tmpl::type_<EvolvedTags>... /*meta*/) {
+            const auto apply_bc =
+                [&](const auto&... interior_face_and_volume_args) {
+                  return condition.dg_time_derivative(
+                      make_not_null(
+                          &get<::Tags::dt<EvolvedTags>>(dt_correction))...,
+                      face_mesh_velocity, normal_covector,
+                      interior_face_and_volume_args...);
+                };
+            report(detail::apply_boundary_condition_impl(
+                apply_bc, interior, bcondition_interior_tags{}));
+          });
+
+      // The ghost state
+      tmpl::as_pack<package_input_tags>(
+          [&]<typename... InputTags>(tmpl::type_<InputTags>... /*meta*/) {
+            const auto apply_bc =
+                [&](const auto&... interior_face_and_volume_args) {
+                  return condition.dg_ghost(
+                      make_not_null(&get<InputTags>(exterior))...,
+                      make_not_null(&get<inverse_spatial_metric_tag>(exterior)),
+                      face_mesh_velocity, normal_covector,
+                      interior_face_and_volume_args...);
+                };
+            report(detail::apply_boundary_condition_impl(
+                apply_bc, interior, bcondition_interior_tags{}));
+          });
+      // The mesh velocity is subtracted from the exterior fluxes
+      if (face_mesh_velocity.has_value()) {
+        tmpl::for_each<flux_variables>([&face_mesh_velocity,
+                                        &exterior]<typename VarTag>(
+                                           tmpl::type_<VarTag> /*meta*/) {
+          using flux_tag = db::add_tag_prefix<::Tags::Flux, VarTag,
+                                              tmpl::size_t<3>, Frame::Inertial>;
+          auto& flux = get<flux_tag>(exterior);
+          const auto& var = get<VarTag>(exterior);
+          for (size_t storage_index = 0; storage_index < flux.size();
+               ++storage_index) {
+            const auto flux_index = flux.get_tensor_index(storage_index);
+            flux[storage_index] -=
+                var.get(all_but_specified_element_of(flux_index, 0)) *
+                face_mesh_velocity->get(gsl::at(flux_index, 0));
+          }
+        });
+      }
+      // The reversed normal, normalized with the exterior inverse spatial
+      // metric
+      auto& exterior_normal_covector =
+          get<evolution::dg::Tags::NormalCovector<3>>(exterior);
+      auto& exterior_normal_vector = get<detail::NormalVector<3>>(exterior);
+      const auto& exterior_inverse_spatial_metric =
+          get<inverse_spatial_metric_tag>(exterior);
+      for (size_t i = 0; i < 3; ++i) {
+        exterior_normal_covector.get(i) = -normal_covector.get(i);
+      }
+      for (size_t i = 0; i < 3; ++i) {
+        exterior_normal_vector.get(i) =
+            get<0>(exterior_normal_covector) *
+            exterior_inverse_spatial_metric.get(i, 0);
+        for (size_t j = 1; j < 3; ++j) {
+          exterior_normal_vector.get(i) +=
+              exterior_normal_covector.get(j) *
+              exterior_inverse_spatial_metric.get(i, j);
+        }
+      }
+      Scalar<DataVector>& magnitude =
+          get<detail::OneOverNormalVectorMagnitude>(exterior);
+      dot_product(make_not_null(&magnitude), exterior_normal_covector,
+                  exterior_normal_vector);
+      get(magnitude) = sqrt(get(magnitude));
+      for (size_t i = 0; i < 3; ++i) {
+        exterior_normal_covector.get(i) /= get(magnitude);
+        exterior_normal_vector.get(i) /= get(magnitude);
+      }
+      detail::dg_package_data<System>(
+          make_not_null(&exterior_packaged_data), boundary_correction, exterior,
+          exterior_normal_covector, face_mesh_velocity,
+          dg_package_data_projected_tags{}, equation_of_state);
+    }
+  }
+}
+}  // namespace grmhd::GhValenciaDivClean::dg_patch
+#endif  // SPECTRE_KOKKOS

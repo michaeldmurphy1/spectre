@@ -6,12 +6,14 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "Domain/Block.hpp"
 #include "Domain/CreateInitialElement.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
+#include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -31,7 +33,9 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     const bool subcell_enabled_at_external_boundary,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs, const bool dg_patches) {
+    const bool dedicated_procs, const bool dg_patches,
+    const std::vector<std::unordered_set<Direction<Dim>>>&
+        dg_patch_external_boundaries) {
   return evolution::patches::PatchTable<Dim>{
       blocks, initial_refinement_levels,
       [&](const Element<Dim>& element)
@@ -49,7 +53,12 @@ evolution::patches::PatchTable<Dim> patch_table(
         };
         Mesh<Dim> dg_mesh = dg_mesh_of(element);
         if (dg_patches and never_fd(element)) {
-          if (not element.external_boundaries().empty() or
+          const auto supported = [&](const Direction<Dim>& direction) {
+            const size_t block = element.id().block_id();
+            return block < dg_patch_external_boundaries.size() and
+                   dg_patch_external_boundaries[block].contains(direction);
+          };
+          if (not alg::all_of(element.external_boundaries(), supported) or
               not alg::all_of(element.neighbors(), [&](const auto& neighbors) {
                 return alg::all_of(neighbors.second, [&](const auto& id) {
                   return never_fd(domain::create_initial_element(
@@ -84,7 +93,9 @@ evolution::patches::PatchTable<Dim> patch_table(
       const std::vector<size_t>& only_dg_block_ids,                      \
       bool subcell_enabled_at_external_boundary,                         \
       const std::optional<size_t>& max_elements_per_patch,               \
-      bool dedicated_procs, bool dg_patches);
+      bool dedicated_procs, bool dg_patches,                             \
+      const std::vector<std::unordered_set<Direction<DIM(data)>>>&       \
+          dg_patch_external_boundaries);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

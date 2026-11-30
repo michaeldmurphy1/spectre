@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -67,7 +68,10 @@ namespace evolution::dg::dg_patch {
  *    (`corrections_on_mortar()`, e.g. neighbors with more points).
  *
  * Each face's data is copied once per substep, into the messages; the
- * packaged data and the neighbors' data are used in place otherwise.
+ * packaged data and the neighbors' data are used in place otherwise. The
+ * messages are packed, and the received data of each mortar stored, on the
+ * PEs of the node that are idle (`Parallel::parallel_for_on_node`), since a
+ * patch holds the faces of many elements.
  *
  * The elements of DG patches can't use FD: they send no ghost data, and their
  * TCI status is 0, as elements in DG-only blocks. External boundaries aren't
@@ -216,5 +220,8 @@ class HostFaces {
   std::unordered_map<DirectionalId<3>, size_t> face_indices_{};
   // The number of messages of a substep: one from each neighbor of each face
   size_t number_of_messages_ = 0;
+  // The messages that `messages()` sends, in order: the face and its mortar,
+  // or its neighbor with `multiple_nonconforming`
+  std::vector<std::pair<size_t, size_t>> outgoing_{};
 };
 }  // namespace evolution::dg::dg_patch

@@ -43,6 +43,7 @@ target_link_libraries(
   FdPatch
   FunctionsOfTime
   LinearOperators
+  Parallel
   Patches
   Spectral
   Utilities

@@ -40,7 +40,7 @@ struct MaxElementsPerPatch {
 struct MaxElementsPerDgPatch {
   using type = Options::Auto<size_t>;
   static constexpr Options::String help{
-      "The largest number of elements in a DG patch (see DgPatches), split "
+      "The largest number of elements in a DG patch, split "
       "as for MaxElementsPerPatch. 'Auto' uses MaxElementsPerPatch."};
   using group = PatchesGroup;
 };

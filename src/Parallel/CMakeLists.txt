@@ -18,6 +18,7 @@ spectre_target_sources(
   InitializationFunctions.cpp
   Main.cpp
   NodeLock.cpp
+  NodeLoopKokkos.cpp
   Phase.cpp
   Reduction.cpp
   )
@@ -53,6 +54,7 @@ spectre_target_headers(
   MaxInlineMethodsReached.hpp
   MultiReaderSpinlock.hpp
   NodeLock.hpp
+  NodeLoopKokkos.hpp
   OutputInbox.hpp
   ParallelComponentHelpers.hpp
   Phase.hpp

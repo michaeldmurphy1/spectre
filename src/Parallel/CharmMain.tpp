@@ -17,6 +17,7 @@
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/InitializationFunctions.hpp"
 #include "Parallel/Main.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "Parallel/Printf/Printf.hpp"
 #include "Utilities/Blas.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
@@ -172,6 +173,9 @@ inline void register_init_node_and_proc(
        {&enable_floating_point_exceptions, &enable_segfault_handler}) {
     _registerInitCall(*init_proc_func, 0);
   }
+#ifdef SPECTRE_KOKKOS
+  _registerInitCall(Parallel::NodeLoop_detail::register_notice_handler, 0);
+#endif  // SPECTRE_KOKKOS
 
   for (const auto& init_proc_func : charm_init_proc_funcs) {
     _registerInitCall(*init_proc_func, 0);

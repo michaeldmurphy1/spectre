@@ -124,7 +124,7 @@ DgPatchElements::DgPatchElements(
       host_face(slot) = 0;
       host_on_device(slot) = false;
       if (element.external_boundaries().contains(direction)) {
-        host_faces_.emplace_back(slot, face);
+        boundary_faces_.emplace_back(slot, face);
         continue;
       }
       if (not element.neighbors().contains(direction)) {
@@ -273,26 +273,34 @@ DgPatchElements::DgPatchElements(
     device_faces_.push_back(std::move(device_faces));
   }
 
-  // The host faces by direction
-  host_faces_in_direction_.resize(face_directions_.size());
-  for (size_t f = 0; f < host_faces_.size(); ++f) {
-    host_faces_in_direction_[host_faces_[f].second].host_faces.push_back(f);
-  }
-  for (auto& in_direction : host_faces_in_direction_) {
-    if (in_direction.host_faces.empty()) {
-      continue;
-    }
-    in_direction.slots = Kokkos::View<size_t*>{
-        Kokkos::view_alloc(exec, "DgPatchElements host face slots"),
-        in_direction.host_faces.size()};
-    const auto host_slots = Kokkos::create_mirror_view(in_direction.slots);
-    for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
-      host_slots(k) = host_faces_[in_direction.host_faces[k]].first;
-    }
-    Kokkos::deep_copy(exec, in_direction.slots, host_slots);
-    // The host mirror is freed at the end of the iteration
-    exec.fence("evolution::dg::dg_patch::DgPatchElements");
-  }
+  // The host faces and boundary faces by direction
+  const auto by_direction =
+      [this, &exec](
+          const gsl::not_null<std::vector<HostFacesInDirection>*> in_directions,
+          const std::vector<std::pair<size_t, size_t>>& faces) {
+        in_directions->resize(face_directions_.size());
+        for (size_t f = 0; f < faces.size(); ++f) {
+          (*in_directions)[faces[f].second].host_faces.push_back(f);
+        }
+        for (auto& in_direction : *in_directions) {
+          if (in_direction.host_faces.empty()) {
+            continue;
+          }
+          in_direction.slots = Kokkos::View<size_t*>{
+              Kokkos::view_alloc(exec, "DgPatchElements face slots"),
+              in_direction.host_faces.size()};
+          const auto host_slots =
+              Kokkos::create_mirror_view(in_direction.slots);
+          for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
+            host_slots(k) = faces[in_direction.host_faces[k]].first;
+          }
+          Kokkos::deep_copy(exec, in_direction.slots, host_slots);
+          // The host mirror is freed at the end of the iteration
+          exec.fence("evolution::dg::dg_patch::DgPatchElements");
+        }
+      };
+  by_direction(make_not_null(&host_faces_in_direction_), host_faces_);
+  by_direction(make_not_null(&boundary_faces_in_direction_), boundary_faces_);
   update_geometry(exec, time, functions_of_time);
 }
 

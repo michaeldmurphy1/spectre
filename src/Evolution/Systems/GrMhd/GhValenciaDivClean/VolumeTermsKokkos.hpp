@@ -161,7 +161,8 @@ class VolumeTermsOnDevice {
   /// Results of the last `apply()` that the boundary terms use: the GRMHD
   /// fluxes (with the mesh velocity term), the lapse, shift and inverse
   /// spatial metric (see `gh::TimeDerivativeOnDevice::cache()`), the
-  /// constraint damping parameters, the computed spacetime variables (see
+  /// constraint damping parameters, the derivatives of the GH variables, the
+  /// computed spacetime variables (see
   /// `subcell::grmhd_spacetime_on_device`), and whether each element is in
   /// the atmosphere, i.e. doesn't evolve the fluid
   const PatchVariables<flux_tags_on_device>& fluxes() const { return fluxes_; }
@@ -170,6 +171,7 @@ class VolumeTermsOnDevice {
     return gh_.cache();
   }
   const PatchVariables<gamma_tags>& gammas() const { return gammas_; }
+  const PatchVariables<deriv_tags>& derivatives() const { return derivatives_; }
   const PatchVariables<subcell::computed_cell_spacetime_tags>& spacetime()
       const {
     return computed_spacetime_;

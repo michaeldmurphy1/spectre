@@ -9,12 +9,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/DataBox/Tag.hpp"
 #include "Domain/Creators/DomainCreator.hpp"
 #include "Domain/Creators/OptionTags.hpp"
 #include "Domain/Domain.hpp"
+#include "Domain/Structure/Direction.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/OnlyDgBlockIds.hpp"
 #include "Evolution/DiscontinuousGalerkin/OptionTags.hpp"
@@ -48,9 +50,12 @@ namespace evolution::dg::subcell::fd_patch {
  * `evolution::dg::subcell::subcell_allowed_in_element()`: those in or
  * bordering one of the `only_dg_block_ids`, or whose meshes don't support it)
  * that have no external boundaries and whose neighbors never use subcell
- * either. So they never border FD elements, whose boundary data DG patches
- * don't support, nor elements that may switch to FD. (The other elements
- * that never use subcell stay in the `DgElementArray`.)
+ * either, and whose external boundaries (if any) are among the
+ * `dg_patch_external_boundaries` of their blocks (by direction in the block),
+ * i.e. have boundary conditions that DG patches support. So they never border
+ * FD elements, whose boundary data DG patches don't support, nor elements
+ * that may switch to FD. (The other elements that never use subcell stay in
+ * the `DgElementArray`.)
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -61,13 +66,18 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     bool subcell_enabled_at_external_boundary,
     const std::optional<size_t>& max_elements_per_patch = std::nullopt,
-    bool dedicated_procs = false, bool dg_patches = false);
+    bool dedicated_procs = false, bool dg_patches = false,
+    const std::vector<std::unordered_set<Direction<Dim>>>&
+        dg_patch_external_boundaries = {});
 
 namespace Tags {
 /// \ingroup DataBoxTagsGroup
 /// \brief Which FD elements belong to which patch. See `patch_table()`.
 ///
-/// Uses `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`.
+/// Uses `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`,
+/// and the boundary conditions that DG patches support
+/// (`Metavariables::dg_patch_boundary_conditions`, a list of their types, if
+/// it exists; otherwise DG patches have no external boundaries).
 template <size_t Dim>
 struct PatchTable : db::SimpleTag {
   using type = evolution::patches::PatchTable<Dim>;
@@ -90,6 +100,29 @@ struct PatchTable : db::SimpleTag {
       const std::optional<size_t>& max_elements_per_patch,
       const bool dedicated_procs) {
     const auto domain = domain_creator->create_domain();
+    // The external boundaries with boundary conditions that DG patches support
+    std::vector<std::unordered_set<Direction<Dim>>>
+        dg_patch_external_boundaries(domain.blocks().size());
+    if constexpr (requires {
+                    typename Metavariables::dg_patch_boundary_conditions;
+                  }) {
+      const auto boundary_conditions =
+          domain_creator->external_boundary_conditions();
+      for (size_t block = 0; block < boundary_conditions.size(); ++block) {
+        for (const auto& [direction, condition] : boundary_conditions[block]) {
+          bool supported = false;
+          tmpl::for_each<typename Metavariables::dg_patch_boundary_conditions>(
+              [&supported, &condition]<typename Condition>(
+                  tmpl::type_<Condition> /*meta*/) {
+                supported = supported or dynamic_cast<const Condition*>(
+                                             condition.get()) != nullptr;
+              });
+          if (supported) {
+            dg_patch_external_boundaries[block].insert(direction);
+          }
+        }
+      }
+    }
     return patch_table(
         domain.blocks(), domain_creator->initial_refinement_levels(),
         domain_creator->initial_extents(), i1_quadrature,
@@ -97,7 +130,8 @@ struct PatchTable : db::SimpleTag {
             only_dg_block_and_group_names, domain_creator->block_names(),
             domain_creator->block_groups(), domain.blocks()),
         Metavariables::SubcellOptions::subcell_enabled_at_external_boundary,
-        max_elements_per_patch, dedicated_procs, dg_patches);
+        max_elements_per_patch, dedicated_procs, dg_patches,
+        dg_patch_external_boundaries);
   }
 };
 }  // namespace Tags

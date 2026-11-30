@@ -44,6 +44,8 @@ struct EvolutionMetavars
 };
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
+
 /// The metavariables of `EvolutionMetavars` with the FD elements evolved on the
 /// device in FD patches (`evolution::patches::PatchElementArray`, see
 /// `grmhd::GhValenciaDivClean::fd_patch::Patch` for what is supported). The DG
@@ -81,6 +83,9 @@ struct EvolutionMetavarsWithFdPatches
   static constexpr bool use_patches = true;
   using patch_component = typename base::fd_patch_component;
   using patch_table_tag = evolution::dg::subcell::fd_patch::Tags::PatchTable<3>;
+  // The boundary conditions on external boundaries that DG patches apply
+  using dg_patch_boundary_conditions =
+      grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::boundary_conditions;
   // The DG elements and the patches agree on the slab size
   using slab_size_reduction = evolution::patches::SlabSizeReduction<
       patch_component, typename base::dg_element_array_component>;

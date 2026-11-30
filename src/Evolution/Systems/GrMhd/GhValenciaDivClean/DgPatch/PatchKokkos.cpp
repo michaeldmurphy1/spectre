@@ -95,7 +95,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const std::vector<std::unique_ptr<
         Filters::Filter<3, typename System::variables_tag::tags_list>>>&
         filters,
-    const std::vector<bool>& local_patches)
+    const std::vector<bool>& local_patches,
+    const std::vector<DirectionMap<
+        3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
+        external_boundary_conditions)
     : patch_elements_(exec, domain, patch_table, patch,
                       initial_refinement_levels, time, functions_of_time,
                       local_patches),
@@ -201,6 +204,28 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   host_faces_ = HostFaces{domain,    patch_table, patch_elements_.elements(),
                           mesh,      host_faces,  initial_extents,
                           quadrature};
+  // The faces on external boundaries and their boundary conditions
+  {
+    std::vector<std::unique_ptr<BoundaryFaces::BoundaryCondition>>
+        boundary_conditions{};
+    for (const auto& [slot, face] : patch_elements_.boundary_faces()) {
+      const ElementId<3>& id = patch_elements_.elements()[slot].id();
+      const Direction<3>& direction = patch_elements_.face_directions()[face];
+      const auto& condition =
+          external_boundary_conditions.at(id.block_id()).at(direction);
+      if (dynamic_cast<const BoundaryFaces::BoundaryCondition*>(
+              condition.get()) == nullptr) {
+        ERROR("DG patches don't support the boundary condition "
+              << pretty_type::get_runtime_type_name(*condition)
+              << " of the element " << id << " in the direction " << direction);
+      }
+      boundary_conditions.emplace_back(
+          dynamic_cast<BoundaryFaces::BoundaryCondition*>(
+              condition->get_clone().release()));
+    }
+    boundary_faces_ =
+        BoundaryFaces{exec, patch_elements_, std::move(boundary_conditions)};
+  }
   host_face_packaged_data_.resize(host_faces.size());
   host_face_corrections_.resize(host_faces.size());
   host_face_exterior_.resize(host_faces.size());
@@ -660,6 +685,12 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
           in_direction.slots);
     }
   }
+  // The data of the faces on external boundaries for their boundary
+  // conditions, which the host applies after the wait below
+  if (not boundary_faces_.empty()) {
+    boundary_faces_.gather(exec, evolved_variables, primitives, volume_terms_,
+                           volume_dt_, geometry.inertial());
+  }
   // The packaged data on the mortars onto which it's projected, which the
   // neighbors of exchanged faces read too
   for (MortarFaces& faces : mortar_faces_) {
@@ -676,6 +707,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
+  if (not boundary_faces_.empty()) {
+    // The host reads the data of the faces on external boundaries
+    exec.fence("GhValenciaDivClean::dg_patch::boundary_faces");
+  }
   if (not face_exchange_.neighbor_patches().empty()) {
     // The neighbors read the outbox once notified, and they notify this patch
     // of the next substep only after their reads of the last outbox completed
@@ -760,6 +795,15 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   // corrections of the other faces overwrite the rest of the batches. For the
   // other faces processed on the host, the neighbors' data on the faces.
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
+  // The boundary conditions on external boundaries, from the data of the last
+  // `prepare_send()`, into pinned memory that the device reads below. The
+  // device's reads of the last substep are done, since `prepare_send()`
+  // waited for the device.
+  if (not boundary_faces_.empty()) {
+    stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
+    boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
+                          patch_elements_.mesh_is_moving());
+  }
   if (host_faces_.size() > 0) {
     stage.emplace("GhValenciaDivClean::dg_patch::host_corrections");
     // Into the pinned memory, which the device reads directly. The previous
@@ -827,6 +871,11 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           exec, corrections_[face].view(), faces.corrections_on_face.view(),
           faces.slots);
     }
+    // The faces on external boundaries get their corrections after the
+    // filters (below), which act on all faces of their elements
+    if (not boundary_faces_.empty()) {
+      boundary_faces_.zero_corrections(exec, corrections_[face].view(), face);
+    }
     // As `ApplyBoundaryCorrections` filters the corrections before lifting
     for (auto& filter : filters_) {
       if (filter.filters_faces(step_complete_)) {
@@ -839,11 +888,28 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                              shell_filter_geometry());
       }
     }
+    // The faces on external boundaries, whose corrections aren't filtered, as
+    // on the host
+    if (const auto& boundary_in_direction =
+            patch_elements_.boundary_faces_in_direction(face);
+        not boundary_in_direction.host_faces.empty()) {
+      evolution::dg::dg_patch::scatter_elements(
+          exec, exterior_data_[face].view(),
+          boundary_faces_.exterior(face).view(), boundary_in_direction.slots);
+      boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
+                               packaged_data_[face], exterior_data_[face],
+                               boundary_faces_.mask(face));
+    }
     ::dg::lift_flux_on_device(
         exec, dt_variables.view(), 0, mesh, face_directions[face],
         corrections_[face].view(),
         get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
             normals_[face])));
+  }
+  // The corrections of the boundary conditions at the points of the faces on
+  // external boundaries
+  if (not boundary_faces_.empty()) {
+    boundary_faces_.add_dt_corrections(exec, dt_variables.view());
   }
   TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
 }

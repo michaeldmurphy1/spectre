@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/Index.hpp"
@@ -19,6 +20,7 @@
 #include "Domain/Domain.hpp"
 #include "Domain/DomainHelpers.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
+#include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/InitialElementIds.hpp"
@@ -349,6 +351,38 @@ void test_dg_patches() {
       patches.location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
           .has_value());
   test_serialization(patches);
+
+  // With boundary conditions that DG patches support on all external
+  // boundaries, the 44 elements on them go into the DG patch too
+  const std::unordered_set<Direction<2>> all_directions{
+      Direction<2>::lower_xi(), Direction<2>::upper_xi(),
+      Direction<2>::lower_eta(), Direction<2>::upper_eta()};
+  const auto all_supported = patch_table<2>(
+      domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
+      only_dg_block_ids, true, std::nullopt, false, true,
+      std::vector<std::unordered_set<Direction<2>>>(9, all_directions));
+  REQUIRE(all_supported.number_of_patches() == 2);
+  CHECK(all_supported.element_ids(0).size() == 128 + 4);
+  CHECK(all_supported.number_of_elements_outside_patches() == 144 - 132 - 4);
+  CHECK(all_supported
+            .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
+            .has_value());
+  // Only on the lower xi boundary of block 0: the elements there without
+  // other external boundaries
+  std::vector<std::unordered_set<Direction<2>>> lower_xi_of_block_0(9);
+  lower_xi_of_block_0[0].insert(Direction<2>::lower_xi());
+  const auto some_supported = patch_table<2>(
+      domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
+      only_dg_block_ids, true, std::nullopt, false, true, lower_xi_of_block_0);
+  CHECK(some_supported.element_ids(0).size() == 88 + 3);
+  CHECK(some_supported
+            .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
+            .has_value());
+  // Also on the lower eta boundary
+  CHECK_FALSE(
+      some_supported
+          .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 0}}}})
+          .has_value());
 }
 
 template <bool EnabledAtExternalBoundary>

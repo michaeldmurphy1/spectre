@@ -137,10 +137,12 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  *   process (`local_patches`) with the same bases on the face: the patches
  *   exchange the packaged data in device memory, projected onto the mortar
  *   where it has more points than the face (`exchanged_faces()`);
+ * - a face on an external boundary (`boundary_faces()`), whose boundary
+ *   condition the system's patch applies;
  * - any other face (neighbors outside patches or on other processes, several
- *   or non-conforming neighbors, mortars that need projections, external
- *   boundaries): the `host_faces()`, whose data the patch exchanges and
- *   processes on the host, as an element does (see the system's patch).
+ *   or non-conforming neighbors, mortars that need projections): the
+ *   `host_faces()`, whose data the patch exchanges and processes on the host,
+ *   as an element does (see the system's patch).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -241,6 +243,19 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return host_faces_in_direction_[face];
   }
 
+  /// The faces on external boundaries, as the slot of the element and the
+  /// index of the face's direction in `face_directions()`
+  const std::vector<std::pair<size_t, size_t>>& boundary_faces() const {
+    return boundary_faces_;
+  }
+  /// The `boundary_faces()` in `face_directions()[face]`: their indices in
+  /// `boundary_faces()` (in `host_faces`), and the slots of their elements on
+  /// the device
+  const HostFacesInDirection& boundary_faces_in_direction(
+      const size_t face) const {
+    return boundary_faces_in_direction_[face];
+  }
+
   /*!
    * \brief Gather the exterior data of the `device_faces()` in
    * `face_directions()[face]` from the `packaged_data` of the faces in all
@@ -263,6 +278,8 @@ class DgPatchElements : public evolution::patches::PatchElements {
   std::vector<DeviceFaces> device_faces_{};
   std::vector<std::pair<size_t, size_t>> host_faces_{};
   std::vector<HostFacesInDirection> host_faces_in_direction_{};
+  std::vector<std::pair<size_t, size_t>> boundary_faces_{};
+  std::vector<HostFacesInDirection> boundary_faces_in_direction_{};
   std::vector<ExchangedFace> exchanged_faces_{};
 };
 }  // namespace evolution::dg::dg_patch

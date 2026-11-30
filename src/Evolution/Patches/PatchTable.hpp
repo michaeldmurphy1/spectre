@@ -51,10 +51,10 @@ std::ostream& operator<<(std::ostream& os, Method method);
  *
  * The elements of each kind are ordered by block and along the Z-curve of
  * each block (see `domain::z_curve_index()`). By default they form one patch.
- * With `max_elements_per_patch`, this order is cut into the fewest
- * consecutive pieces of at most that many elements, whose sizes differ by at
- * most one. So each patch is spatially compact and has few faces with other
- * patches.
+ * With `max_elements_per_patch` (or `max_elements_per_dg_patch` for DG
+ * patches, if given), this order is cut into the fewest consecutive pieces of
+ * at most that many elements, whose sizes differ by at most one. So each patch
+ * is spatially compact and has few faces with other patches.
  *
  * Patches are numbered by kind (in order of the first element of each kind,
  * ordered by block and `initial_element_ids()`) and then in the Z-curve
@@ -100,13 +100,15 @@ class PatchTable {
 
   /// The patches of the initial elements of the `blocks` for which the
   /// `patch_kind` gives a kind, with at most `max_elements_per_patch`
-  /// elements each if given
+  /// elements each if given (`max_elements_per_dg_patch` for DG patches, if
+  /// given)
   PatchTable(
       const std::vector<Block<Dim>>& blocks,
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
       const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
-      bool dedicated_procs = false);
+      bool dedicated_procs = false,
+      const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt);
 
   /// The number of patches
   size_t number_of_patches() const { return element_ids_.size(); }

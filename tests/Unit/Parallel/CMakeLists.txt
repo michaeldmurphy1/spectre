@@ -157,6 +157,24 @@ add_algorithm_test(
 
 add_algorithm_test_with_restart_from_checkpoint("CheckpointRestart")
 
+if (SPECTRE_KOKKOS)
+  # Runs on several PEs, so that they share the loops
+  add_standalone_test_executable("Test_NodeLoopKokkos")
+  target_link_libraries(
+    "Test_NodeLoopKokkos"
+    PRIVATE
+    "${ALGORITHM_TEST_LINK_LIBRARIES}")
+  add_test(
+    NAME "Unit.Parallel.NodeLoopKokkos"
+    COMMAND
+    ${SHELL_EXECUTABLE}
+    -c
+    "${CMAKE_BINARY_DIR}/bin/charmrun ${CMAKE_BINARY_DIR}/bin/Test_NodeLoopKokkos \
+        +p3 2>&1"
+    )
+  set_standalone_test_properties("Unit.Parallel.NodeLoopKokkos")
+endif()
+
 # Tests that do not require their own Chare setup and can work with the
 # unit tests
 set(LIBRARY "Test_Parallel")

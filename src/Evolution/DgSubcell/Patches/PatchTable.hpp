@@ -62,7 +62,8 @@ evolution::patches::PatchTable<Dim> patch_table(
     bool subcell_enabled_at_external_boundary, bool dg_patches,
     const std::optional<size_t>& max_elements_per_patch = std::nullopt,
     const std::vector<std::unordered_set<Direction<Dim>>>&
-        dg_patch_external_boundaries = {});
+        dg_patch_external_boundaries = {},
+    const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt);
 
 namespace Tags {
 /// \ingroup DataBoxTagsGroup
@@ -81,6 +82,7 @@ struct PatchTable : db::SimpleTag {
                  evolution::dg::OptionTags::OnlyDgBlocksAndGroups,
                  evolution::dg::OptionTags::Quadrature,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
+                 evolution::patches::OptionTags::MaxElementsPerDgPatch,
                  evolution::patches::OptionTags::DedicatedProcs>;
 
   static constexpr bool pass_metavariables = true;
@@ -91,6 +93,7 @@ struct PatchTable : db::SimpleTag {
           only_dg_block_and_group_names,
       const Spectral::Quadrature i1_quadrature,
       const std::optional<size_t>& max_elements_per_patch,
+      const std::optional<size_t>& max_elements_per_dg_patch,
       const bool dedicated_procs) {
     const auto domain = domain_creator->create_domain();
     // The external boundaries with boundary conditions that DG patches support
@@ -122,7 +125,7 @@ struct PatchTable : db::SimpleTag {
             domain_creator->block_groups(), domain.blocks()),
         Metavariables::SubcellOptions::subcell_enabled_at_external_boundary,
         max_elements_per_patch, dedicated_procs, dg_patches,
-        dg_patch_external_boundaries);
+        dg_patch_external_boundaries, max_elements_per_dg_patch);
   }
 };
 }  // namespace Tags

@@ -291,6 +291,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::fd_patch::Patch::prepare_send"};
+  std::optional<Kokkos::Profiling::ScopedRegion> stage{
+      "GhValenciaDivClean::fd_patch::enqueue_send"};
   subcell::primitive_ghost_variables_on_device(
       exec, make_not_null(&ghost_variables_), primitives);
   if (patch_elements().has_external_faces()) {
@@ -301,12 +303,15 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   }
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
+  stage.emplace("GhValenciaDivClean::fd_patch::wait_for_device");
   check_last_step(exec);
   // The ghost zones between the elements of the patch are filled after the
   // wait, so that the data for the neighbors outside the patch is sent without
   // waiting for them
+  stage.emplace("GhValenciaDivClean::fd_patch::fill_ghost_zones");
   patch_elements().fill_ghost_zones(
       exec, {flat(ghost_variables_), flat(evolved_variables)});
+  stage.reset();
   if (not patch_elements().has_external_faces()) {
     return {};
   }

@@ -18,8 +18,15 @@
  * check of a static bool per action.
  *
  * The file is tab-separated, with lines
- * - `proc <proc> <start of the first timed action> <end of the last>`, and
+ * - `proc <proc> <start of the first timed action> <end of the last>
+ *   <thread>` (the `pthread_t` of the processor's thread), and
  * - `action <object> <proc> <action> <calls> <total seconds>`.
+ *
+ * With the environment variable `SPECTRE_ACTION_TRACE_WINDOW` set to
+ * `<skip>,<duration>` (in seconds), the actions that start in that window of
+ * wall time after the start of the first timed action are also written, each
+ * on a line `event <object> <proc> <action> <start> <end>`, e.g. to see what a
+ * step waits for.
  */
 namespace Parallel::action_timing {
 /// Whether the timing is enabled, i.e. `SPECTRE_ACTION_TIMING_FILE` is set

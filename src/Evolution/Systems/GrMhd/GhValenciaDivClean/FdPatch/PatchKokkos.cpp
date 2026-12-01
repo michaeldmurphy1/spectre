@@ -402,18 +402,26 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
         MakeString{} << "the dense output at time " << time << " of ");
   }
   const Mesh<3>& mesh = patch_elements().subcell_mesh();
-  // The same weight at all cell centers of the FD mesh
-  double point_weight = 1.0;
-  for (size_t d = 0; d < 3; ++d) {
-    const DataVector& weights =
-        Spectral::quadrature_weights(mesh.slice_through(d));
-    if (not alg::all_of(
-            weights, [&weights](const double w) { return w == weights[0]; })) {
-      ERROR("The quadrature weights of the FD mesh "
-            << mesh << " must all be the same in dimension " << d
-            << ", but are " << weights);
+  if (observation_weights_.extent(0) != mesh.number_of_grid_points()) {
+    // The same weight at all cell centers of the FD mesh
+    double point_weight = 1.0;
+    for (size_t d = 0; d < 3; ++d) {
+      const DataVector& weights =
+          Spectral::quadrature_weights(mesh.slice_through(d));
+      if (not alg::all_of(weights, [&weights](const double w) {
+            return w == weights[0];
+          })) {
+        ERROR("The quadrature weights of the FD mesh "
+              << mesh << " must all be the same in dimension " << d
+              << ", but are " << weights);
+      }
+      point_weight *= weights[0];
     }
-    point_weight *= weights[0];
+    observation_weights_ = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "GhValenciaDivClean FD patch observation weights"),
+        mesh.number_of_grid_points()};
+    Kokkos::deep_copy(exec, observation_weights_, point_weight);
   }
   // The damping functions at the time of the observation
   std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
@@ -428,14 +436,14 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
           dense_output ? &dense_evolved_variables_ : &evolved_variables,
       .primitives = dense_output ? &dense_primitives_ : &primitives,
       .fixing_metric = dense_output ? &dense_fixing_metric_ : &fixing_metric_,
-      .cell_geometry = &patch_elements().observation_cell_geometry(
+      .geometry = &patch_elements().observation_cell_geometry(
           exec, time, functions_of_time),
       .grid_coordinates = ObservablesKokkos_detail::components<
           ::domain::Tags::Coordinates<3, Frame::Grid>>(
           grid_geometry, {0, grid_geometry.number_of_elements()}),
       .damping_functions = observation_gaussian_sums_.device_array(),
       .mesh = mesh,
-      .weight = point_weight,
+      .weights = observation_weights_,
       .buffers = &device_observables_scratch_};
 }
 

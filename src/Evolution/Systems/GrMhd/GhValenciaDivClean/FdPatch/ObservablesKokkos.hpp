@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
+#include "Domain/InertialGeometryKokkos.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/Patches/DeviceComputeTagsKokkos.hpp"
@@ -93,17 +95,17 @@ void constraint_gammas(
 }  // namespace ObservablesKokkos_detail
 
 /*!
- * \brief What GhValenciaDivClean FD patches provide to evaluate observable
- * tensors on the device (see `evolution::patches::device_compute`)
+ * \brief What GhValenciaDivClean FD and DG patches provide to evaluate
+ * observable tensors on the device (see `evolution::patches::device_compute`)
  *
- * \details The batches of the patch:
+ * \details At the points that the elements observe (the cell centers of FD
+ * patches, the grid points of DG patches), the batches of the patch:
  * - the evolved and primitive variables,
  * - the spatial metric, its inverse and the square root of its determinant
  *   that the patch computes for the fixing (which the host computes with the
  *   compute tags of the element),
- * - the geometry at the cell centers at the time of the observation and the
- *   grid coordinates of the cell centers (as the observer coordinates of the
- *   FD elements),
+ * - the geometry at the time of the observation and the grid coordinates (as
+ *   the observer coordinates of the elements),
  *
  * and tensors it computes when they are needed:
  * - the determinant of the spatial metric,
@@ -113,7 +115,9 @@ void constraint_gammas(
  *   time of the observation.
  *
  * The other tensors are evaluated from the compute tags of the elements
- * (`compute_tags`) and of the events.
+ * (`compute_tags`) and of the events. Derivatives need a mesh whose
+ * derivatives act in each dimension separately (an error otherwise, e.g. for
+ * DG patches of spherical shells).
  */
 template <typename PrimitiveTagsList>
 struct DeviceObservableSources {
@@ -138,16 +142,25 @@ struct DeviceObservableSources {
   const BatchedVariables<evolved_tags>* evolved_variables;
   const BatchedVariables<primitive_tags>* primitives;
   const BatchedVariables<fixing_metric_tags>* fixing_metric;
-  const BatchedVariables<geometry_tags>* cell_geometry;
-  /// The grid coordinates of the cell centers, indexed by grid point,
-  /// component and element
+  /// The geometry at the points of the observation: at the cell centers of
+  /// FD patches, or at the grid points of DG patches (with their mesh velocity
+  /// if it's that of the last substep)
+  using Geometry = std::variant<
+      const BatchedVariables<geometry_tags>*,
+      const BatchedVariables<::domain::inertial_geometry_tags<3, true>>*>;
+  Geometry geometry;
+  /// The grid coordinates of the points, indexed by grid point, component and
+  /// element
   View grid_coordinates;
   /// The damping functions of the constraint damping parameters at the time
   /// of the observation
   Kokkos::View<const ConstraintDamping::GaussianSum<3>*> damping_functions;
+  /// The mesh of the points (the FD mesh or the DG mesh)
   Mesh<3> mesh;
-  /// The quadrature weight of all cell centers
-  double weight;
+  /// The quadrature weight of each point of the mesh, so that the volume of
+  /// an element is the sum of the weights divided by the determinant of the
+  /// inverse Jacobian
+  Kokkos::View<const double*> weights;
   evolution::patches::device_compute::Scratch* buffers;
 
   size_t number_of_grid_points() const {
@@ -156,8 +169,8 @@ struct DeviceObservableSources {
   size_t number_of_elements() const {
     return evolved_variables->number_of_elements();
   }
-  const Mesh<3>& subcell_mesh() const { return mesh; }
-  double point_weight() const { return weight; }
+  const Mesh<3>& observation_mesh() const { return mesh; }
+  const Kokkos::View<const double*>& point_weights() const { return weights; }
   evolution::patches::device_compute::Scratch& scratch() const {
     return *buffers;
   }
@@ -174,7 +187,11 @@ struct DeviceObservableSources {
     } else if constexpr (tmpl::list_contains_v<fixing_metric_tags, Tag>) {
       return detail::components<Tag>(*fixing_metric, range);
     } else if constexpr (tmpl::list_contains_v<geometry_tags, Tag>) {
-      return detail::components<Tag>(*cell_geometry, range);
+      return std::visit(
+          [&range](const auto* const batch) {
+            return detail::components<Tag>(*batch, range);
+          },
+          geometry);
     } else if constexpr (std::is_same_v<Tag, detail::GridCoordinates>) {
       (void)evaluator;
       return Kokkos::subview(grid_coordinates, Kokkos::ALL(), Kokkos::ALL(),

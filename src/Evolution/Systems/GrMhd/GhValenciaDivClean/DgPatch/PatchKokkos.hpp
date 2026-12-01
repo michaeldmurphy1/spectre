@@ -355,9 +355,21 @@ class Patch {
     function(element_box);
   }
 
-  /// DG patches don't evaluate observables on the device yet: an error (set
-  /// `ObserveOnDevice` to false)
-  [[noreturn]] device_observable_sources observable_sources(
+  /*!
+   * \brief What the patch provides to evaluate observable tensors of all its
+   * elements on the device at `time` (see
+   * `evolution::patches::device_compute`), at the DG grid points
+   *
+   * \details From the state (`evolved_variables` and `primitives`) or, with
+   * `dense_output`, from the last `dense_output()`, whose failures are reported
+   * as `dense_element_variables()` does. The quadrature weights of the points
+   * are those of `definite_integral` on the DG mesh, so the volumes are those
+   * that the elements observe. Derivatives can't be evaluated on meshes whose
+   * derivatives don't act in each dimension separately (an error). The sources
+   * refer to memory of the patch, and the next call overwrites the geometry of
+   * a moving mesh.
+   */
+  device_observable_sources observable_sources(
       const Kokkos::DefaultExecutionSpace& exec,
       const EvolvedVariables& evolved_variables,
       const PrimitiveVariables& primitives, bool dense_output, double time,
@@ -536,6 +548,16 @@ class Patch {
   BatchedVariables<subcell::fixing_metric_tags> dense_fixing_metric_{};
   typename ValenciaDivClean::fd_patch::FixingAndRecovery<
       OrderedListOfPrimitiveRecoverySchemes>::Statuses dense_statuses_{};
+  // The observations on the device: the quadrature weight of each grid
+  // point, the geometry at the time of an observation of a moving mesh, the
+  // damping functions at that time, and the buffers of the observables
+  Kokkos::View<double*> observation_weights_{};
+  BatchedVariables<::domain::inertial_geometry_tags<3, false>>
+      observation_geometry_{};
+  DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
+      observation_gaussian_sums_{
+          "GhValenciaDivClean DG patch damping functions of observations"};
+  evolution::patches::device_compute::Scratch device_observables_scratch_{};
   // The variables of the elements copied to the host for the element boxes
   evolution::patches::HostCopy<typename System::variables_tag::tags_list>
       host_evolved_variables_{};

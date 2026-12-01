@@ -18,6 +18,7 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Domain.hpp"
+#include "Domain/InertialGeometryKokkos.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/DgSubcell/ActiveGrid.hpp"
@@ -39,6 +40,7 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/SetInitialRdmpData.hpp"
 #include "Evolution/VariableFixing/LimitLorentzFactorOnDeviceKokkos.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/DefiniteIntegral.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/Filter.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/None.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/SphericalShell.hpp"
@@ -552,15 +554,75 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_element_variables(
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
-    const Kokkos::DefaultExecutionSpace& /*exec*/,
-    const EvolvedVariables& /*evolved_variables*/,
-    const PrimitiveVariables& /*primitives*/, const bool /*dense_output*/,
-    const double /*time*/,
-    const domain::FunctionsOfTimeMap& /*functions_of_time*/)
+    const Kokkos::DefaultExecutionSpace& exec,
+    const EvolvedVariables& evolved_variables,
+    const PrimitiveVariables& primitives, const bool dense_output,
+    const double time, const domain::FunctionsOfTimeMap& functions_of_time)
     -> device_observable_sources {
-  ERROR(
-      "DG patches don't evaluate observables on the device yet. Set "
-      "ObserveOnDevice to false.");
+  if (dense_output) {
+    dense_statuses_.check(
+        exec, patch_elements_, number_of_grid_points(), 0,
+        MakeString{} << "the dense output at time " << time << " of ");
+  }
+  const Mesh<3>& mesh = patch_elements_.dg_mesh();
+  const size_t number_of_points = mesh.number_of_grid_points();
+  if (observation_weights_.extent(0) != number_of_points) {
+    // The weights of `definite_integral`, with which the elements compute
+    // their volume
+    const Kokkos::View<double*, Kokkos::HostSpace> host_weights{
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                           "GhValenciaDivClean DG patch observation weights"),
+        number_of_points};
+    DataVector unit(number_of_points, 0.0);
+    for (size_t i = 0; i < number_of_points; ++i) {
+      unit[i] = 1.0;
+      host_weights(i) = definite_integral(unit, mesh);
+      unit[i] = 0.0;
+    }
+    observation_weights_ = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "GhValenciaDivClean DG patch observation weights"),
+        number_of_points};
+    Kokkos::deep_copy(exec, observation_weights_, host_weights);
+  }
+  // The geometry at the time of the observation: that of the last substep
+  // unless the mesh moves
+  const auto& geometry = patch_elements_.geometry();
+  typename device_observable_sources::Geometry observation_geometry{
+      &geometry.inertial()};
+  if (patch_elements_.mesh_is_moving()) {
+    if (observation_geometry_.number_of_elements() !=
+        patch_elements_.number_of_elements()) {
+      observation_geometry_ =
+          PatchVariables<::domain::inertial_geometry_tags<3, false>>{
+              exec, number_of_points, patch_elements_.number_of_elements()};
+    }
+    ::domain::inertial_geometry_on_device<false>(
+        exec, make_not_null(&observation_geometry_), geometry.logical_to_grid(),
+        patch_elements_.device_maps_at(exec, time, functions_of_time));
+    observation_geometry = &observation_geometry_;
+  }
+  // The damping functions at the time of the observation
+  std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(gaussian_sums, i) = gsl::at(damping_functions_, i)
+                                    ->as_gaussian_sum(time, functions_of_time);
+  }
+  observation_gaussian_sums_.set(exec, gaussian_sums);
+  const auto& logical_to_grid = geometry.logical_to_grid();
+  return device_observable_sources{
+      .evolved_variables =
+          dense_output ? &dense_evolved_variables_ : &evolved_variables,
+      .primitives = dense_output ? &dense_primitives_ : &primitives,
+      .fixing_metric = dense_output ? &dense_fixing_metric_ : &fixing_metric_,
+      .geometry = observation_geometry,
+      .grid_coordinates = fd_patch::ObservablesKokkos_detail::components<
+          ::domain::Tags::Coordinates<3, Frame::Grid>>(
+          logical_to_grid, {0, logical_to_grid.number_of_elements()}),
+      .damping_functions = observation_gaussian_sums_.device_array(),
+      .mesh = mesh,
+      .weights = observation_weights_,
+      .buffers = &device_observables_scratch_};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

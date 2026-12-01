@@ -133,7 +133,7 @@ void norm_statistics_of_columns(
     const Kokkos::View<Events::NormStatistics**, Kokkos::LayoutRight>&
         statistics,
     const std::vector<Column>& columns, const View& det_inverse_jacobian,
-    double point_weight, const ElementRange& range,
+    const Kokkos::View<const double*>& point_weights, const ElementRange& range,
     size_t number_of_grid_points);
 
 // Evaluates the tensors of the elements of a range (see `device_compute`),
@@ -186,7 +186,7 @@ class Evaluator {
     const View logical_derivatives =
         scratch(name + " logical", 3 * number_of_components);
     auto& operators = sources_.scratch().logical_derivative_operators(
-        name, sources_.subcell_mesh());
+        name, sources_.observation_mesh());
     for (size_t d = 0; d < 3; ++d) {
       gsl::at(operators, d)
           .apply(exec_,
@@ -339,7 +339,7 @@ DeviceNormStatistics device_norm_statistics(
         ::domain::Tags::DetInvJacobian<Frame::ElementLogical, Frame::Inertial>;
     detail::norm_statistics_of_columns(
         exec, statistics, columns, evaluator.template get<DetInvJacobian>(),
-        sources.point_weight(), range, number_of_grid_points);
+        sources.point_weights(), range, number_of_grid_points);
   }
   result.statistics =
       Kokkos::create_mirror_view(Kokkos::HostSpace{}, statistics);

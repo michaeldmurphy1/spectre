@@ -550,7 +550,13 @@ Contributing for each element instead cost about 20 µs per element and event
 on the host, almost 90% of an observation (44 of 50 ms for the norms of the
 BNS input on 512 elements, Nov 2026). Other events run on the DataBoxes of
 the elements as above; at registration patch 0 prints which `ObserveNorms` run
-on the device and which tensors keep the others on the host.
+on the device and which tensors keep the others on the host. FD patches observe
+at the cell centers and DG patches at their grid points, each with the
+quadrature weights of their mesh (for DG patches those of `definite_integral`,
+so that the volumes are those of the elements). Spatial derivatives are applied
+one dimension at a time, so they need a mesh whose derivatives act in each
+dimension separately: observing a derivative (e.g. the three-index constraint)
+in DG patches of spherical shells or cylinders on the device is an error.
 
 The tensors are evaluated generically from the compute tags that define them on
 the host, those of the DataBoxes of the elements and of the events (see

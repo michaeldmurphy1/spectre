@@ -152,14 +152,8 @@ void check_options(const db::DataBox<DbTagsList>& box,
 }
 
 // ERRORs if the options ask for something that DG patches don't support
-template <typename DbTagsList, typename Metavariables>
-void check_dg_options(const db::DataBox<DbTagsList>& box,
-                      const Parallel::GlobalCache<Metavariables>& cache) {
-  if (Parallel::get<evolution::patches::Tags::ObserveOnDevice>(cache)) {
-    ERROR(
-        "DG patches don't observe on the device yet. Set "
-        "Patches.ObserveOnDevice to false.");
-  }
+template <typename DbTagsList>
+void check_dg_options(const db::DataBox<DbTagsList>& box) {
   if (db::get<::dg::Tags::Formulation>(box) !=
       ::dg::Formulation::StrongInertial) {
     ERROR("DG patches only support the StrongInertial formulation, but got "
@@ -238,7 +232,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
           &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)};
   if (patch_table.method(patch) ==
       evolution::patches::Method::DiscontinuousGalerkin) {
-    check_dg_options(box, cache);
+    check_dg_options(box);
     return Patch<OrderedListOfPrimitiveRecoverySchemes>{dg_patch::Patch<
         OrderedListOfPrimitiveRecoverySchemes>{
         Parallel::device_execution_space(),

@@ -441,6 +441,8 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
   // The observables computed on the device and their buffers, kept so they
   // aren't allocated every observation
   evolution::patches::device_compute::Scratch device_observables_scratch_{};
+  // The quadrature weight of each cell center, for observations
+  Kokkos::View<double*> observation_weights_{};
   // The damping functions at the time of the last observation
   DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
       observation_gaussian_sums_{

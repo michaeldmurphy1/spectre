@@ -13,9 +13,11 @@
 #include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "Evolution/Patches/DeviceComputeTagsKokkos.tpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/DifferentiationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "ParallelAlgorithms/Events/NormStatistics.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 
 namespace evolution::patches::device_compute {
@@ -43,6 +45,18 @@ std::array<DeviceApplyMatrices, 3>& Scratch::logical_derivative_operators(
   }
   auto [it, inserted] = derivative_operators_.try_emplace(name);
   if (inserted) {
+    // The logical derivatives are applied one dimension at a time
+    for (size_t d = 0; d < 3; ++d) {
+      if (mesh.basis(d) != Spectral::Basis::Legendre and
+          mesh.basis(d) != Spectral::Basis::Chebyshev and
+          mesh.basis(d) != Spectral::Basis::FiniteDifference) {
+        derivative_operators_.erase(it);
+        ERROR(
+            "Derivatives of observables on the device need a basis whose "
+            "derivatives act in each dimension separately, but the mesh is "
+            << mesh << ". Observe the event on the host.");
+      }
+    }
     for (size_t d = 0; d < 3; ++d) {
       std::array<Matrix, 3> matrices{};
       gsl::at(matrices, d) =
@@ -72,7 +86,7 @@ void norm_statistics_of_columns(
     const Kokkos::View<Events::NormStatistics**, Kokkos::LayoutRight>&
         statistics,
     const std::vector<Column>& columns, const View& det_inverse_jacobian,
-    const double point_weight, const ElementRange& range,
+    const Kokkos::View<const double*>& point_weights, const ElementRange& range,
     const size_t number_of_grid_points) {
   const Kokkos::Profiling::ScopedRegion region{
       "device_compute::norm_statistics"};
@@ -106,7 +120,7 @@ void norm_statistics_of_columns(
                       : column.data[i * column.point_stride +  // NOLINT
                                     e * column.element_stride];
               const double weight =
-                  point_weight / det_inverse_jacobian(i, 0, e);
+                  point_weights(i) / det_inverse_jacobian(i, 0, e);
               const double abs_value = Kokkos::abs(value);
               update.max = Kokkos::max(update.max, value);
               update.min = Kokkos::min(update.min, value);

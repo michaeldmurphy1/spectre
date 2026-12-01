@@ -173,10 +173,26 @@ class ObserveTimeStep<System, tmpl::list<VariablesTags...>> : public Event {
                   const typename VariablesTags::type&... variables,
                   Parallel::GlobalCache<Metavariables>& cache,
                   const ArrayIndex& array_index,
+                  const ParallelComponent* const component,
+                  const ObservationValue& observation_value) const {
+    contribute((0 + ... + variables.size()), time_step, cache, array_index,
+               component, observation_value);
+  }
+
+  /// Contributes the time step of `number_of_degrees_of_freedom` degrees of
+  /// freedom, as `operator()` does for the variables of an element, e.g. for
+  /// all elements of a group that steps with the same `time_step`, which
+  /// contributes once from `array_index`
+  template <typename ArrayIndex, typename ParallelComponent,
+            typename Metavariables>
+  void contribute(const size_t number_of_degrees_of_freedom,
+                  const TimeDelta& time_step,
+                  Parallel::GlobalCache<Metavariables>& cache,
+                  const ArrayIndex& array_index,
                   const ParallelComponent* const /*meta*/,
                   const ObservationValue& observation_value) const {
-    auto [observation_id, legend, reduction_data, formatter] =
-        assemble_data(time_step, variables..., observation_value);
+    auto [observation_id, legend, reduction_data, formatter] = assemble_data(
+        time_step, number_of_degrees_of_freedom, observation_value);
 
     auto& local_observer = *Parallel::local_branch(
         Parallel::get_parallel_component<
@@ -227,7 +243,7 @@ class ObserveTimeStep<System, tmpl::list<VariablesTags...>> : public Event {
 
  private:
   auto assemble_data(const TimeDelta& time_step,
-                     const typename VariablesTags::type&... variables,
+                     size_t number_of_degrees_of_freedom,
                      const ObservationValue& observation_value) const
       -> std::tuple<observers::ObservationId, std::vector<std::string>,
                     ReductionData,

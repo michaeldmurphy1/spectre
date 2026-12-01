@@ -196,8 +196,6 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
           std::move(data)};
     };
     if (face.multiple_nonconforming) {
-      const Kokkos::Profiling::ScopedRegion region{
-          "dg_patch::HostFaces::messages::multiple_nonconforming"};
       const Mortar& mortar = face.mortars.front();
       result[m] = message(
           face.neighbors[index], face.neighbors_are_dg[index],
@@ -209,14 +207,6 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
       return;
     }
     const Mortar& mortar = face.mortars[index];
-    // The time of each kind of mortar, for profiling
-    const Kokkos::Profiling::ScopedRegion region{
-        mortar.info.interface_data_policy() ==
-                InterfaceDataPolicy::NonconformingSelfInterpolates
-            ? "dg_patch::HostFaces::messages::self_interpolates"
-            : (mortar.needs_projection
-                   ? "dg_patch::HostFaces::messages::projected"
-                   : "dg_patch::HostFaces::messages::copied")};
     Mesh<3> volume_mesh_for_neighbor = mesh_;
     Mesh<2> mortar_mesh_for_neighbor = mortar.mortar_mesh;
     DataVector data{};
@@ -274,6 +264,8 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
 
 template <typename BoundaryCorrection, typename EvolvedTags>
 void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
+  const Kokkos::Profiling::ScopedRegion loop_region{
+      "dg_patch::HostFaces::receive"};
   constexpr size_t number_of_components =
       PackagedData::number_of_independent_components;
   if (messages.size() != number_of_messages_) {
@@ -313,8 +305,6 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     // As `receive_boundary_data`
     if (face.multiple_nonconforming) {
       // Summed in the order of the messages, as an element sums them
-      const Kokkos::Profiling::ScopedRegion region{
-          "dg_patch::HostFaces::receive::multiple_nonconforming"};
       const auto neighbor_it = alg::find(face.neighbors, sender.id());
       if (neighbor_it == face.neighbors.end()) {
         ERROR("Got boundary data from " << sender << " for " << receiver
@@ -369,12 +359,6 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     const Face& face = faces_[f];
     Mortar& mortar = faces_[f].mortars[mortar_index];
     auto& data = std::get<2>(messages[k]);
-    // The time of each kind of mortar, for profiling
-    const Kokkos::Profiling::ScopedRegion region{
-        mortar.info.interface_data_policy() ==
-                InterfaceDataPolicy::NonconformingSelfInterpolates
-            ? "dg_patch::HostFaces::receive::self_interpolates"
-            : "dg_patch::HostFaces::receive::copied_or_projected"};
     switch (mortar.info.interface_data_policy()) {
       case InterfaceDataPolicy::CopyProject:
         [[fallthrough]];

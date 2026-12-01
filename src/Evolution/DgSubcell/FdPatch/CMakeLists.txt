@@ -55,4 +55,5 @@ target_link_libraries(
 
   PRIVATE
   ErrorHandling
+  Parallel
   )

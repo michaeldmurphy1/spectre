@@ -4,9 +4,11 @@
 #pragma once
 
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
@@ -14,11 +16,14 @@
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/InboxTags.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
+#include "Parallel/Local.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
@@ -53,6 +58,12 @@ namespace evolution::patches::Actions {
  * neighbors in the `DgElementArray` receive it as from an element there. The
  * patch gets the current and next `TimeStepId` and the functions of time,
  * since DG patches compute the volume terms of the substep before sending.
+ *
+ * The messages are serialized on the idle PEs of the node
+ * (`Parallel::parallel_for_on_node`), since a patch sends the data of many
+ * elements. Messages to receivers on the PE that serializes them are sent
+ * after the others, from the patch's PE, so that no receiver runs its actions
+ * inside the loop.
  */
 template <typename PatchTag, typename DgElementArray>
 struct SendBoundaryData {
@@ -87,7 +98,13 @@ struct SendBoundaryData {
     auto& dg_proxy = Parallel::get_parallel_component<DgElementArray>(cache);
     const Kokkos::Profiling::ScopedRegion region{
         "patches::SendBoundaryData::send"};
-    for (auto& message : outgoing) {
+    const auto patch_index = [&](const OutgoingBoundaryData<dim>& message) {
+      const auto location = patch_table.location(message.receiver);
+      ASSERT(location.has_value(),
+             "The neighbor " << message.receiver << " isn't in a patch");
+      return location->patch;
+    };
+    const auto send = [&](OutgoingBoundaryData<dim>& message) {
       if (message.receiver_is_dg) {
         Parallel::receive_data<
             evolution::dg::Tags::BoundaryCorrectionAndGhostCellsInbox<dim,
@@ -95,14 +112,35 @@ struct SendBoundaryData {
             dg_proxy[message.receiver], time_step_id,
             std::pair{message.sender, std::move(message.data)});
       } else {
-        const auto location = patch_table.location(message.receiver);
-        ASSERT(location.has_value(),
-               "The neighbor " << message.receiver << " isn't in a patch");
         Parallel::receive_data<Tags::BoundaryDataInbox<dim>>(
-            patch_proxy[static_cast<int>(location->patch)], time_step_id,
+            patch_proxy[static_cast<int>(patch_index(message))], time_step_id,
             std::tuple{message.receiver, message.sender,
                        std::move(message.data)});
       }
+    };
+    // The messages are serialized for their receivers on the idle PEs of the
+    // node. A receiver on the PE that sends would receive the message inline
+    // (`receive_data` is an [inline] entry method) and run its actions there,
+    // inside the loop, so those messages are sent after the loop.
+    std::mutex mutex{};
+    std::vector<size_t> to_local_receivers{};
+    Parallel::parallel_for_on_node(outgoing.size(), [&](const size_t m) {
+      OutgoingBoundaryData<dim>& message = outgoing[m];
+      const bool receiver_is_local =
+          message.receiver_is_dg
+              ? Parallel::local(dg_proxy[message.receiver]) != nullptr
+              : Parallel::local(
+                    patch_proxy[static_cast<int>(patch_index(message))]) !=
+                    nullptr;
+      if (receiver_is_local) {
+        const std::scoped_lock lock{mutex};
+        to_local_receivers.push_back(m);
+      } else {
+        send(message);
+      }
+    });
+    for (const size_t m : to_local_receivers) {
+      send(outgoing[m]);
     }
     // The patches that read the data of their faces with this patch's
     // elements from device memory

@@ -65,13 +65,11 @@ void ObserveTimeStep<System, tmpl::list<VariablesTags...>>::pup(PUP::er& p) {
 
 template <typename System, typename... VariablesTags>
 auto ObserveTimeStep<System, tmpl::list<VariablesTags...>>::assemble_data(
-    const TimeDelta& time_step,
-    const typename VariablesTags::type&... variables,
+    const TimeDelta& time_step, size_t number_of_degrees_of_freedom,
     const ObservationValue& observation_value) const
     -> std::tuple<observers::ObservationId, std::vector<std::string>,
                   ReductionData,
                   std::optional<Events::detail::FormatTimeOutput>> {
-  size_t number_of_degrees_of_freedom = (... + variables.size());
   // For empty vars, we use 1 grid point to avoid divisions by zero
   // after reduction.
   if (number_of_degrees_of_freedom == 0) {

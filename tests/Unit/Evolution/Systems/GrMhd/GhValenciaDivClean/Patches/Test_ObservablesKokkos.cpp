@@ -264,6 +264,9 @@ struct Device {
     grid_coordinates = to_device(coordinates);
     damping_functions.set(exec,
                           std::array{setup.gamma2, setup.gamma2, setup.gamma2});
+    // The quadrature weight of all cell centers, (2 / 5)^3
+    weights = Kokkos::View<double*>{"weights", mesh.number_of_grid_points()};
+    Kokkos::deep_copy(exec, weights, cube(2.0 / 5.0));
     exec.fence();
   }
 
@@ -271,12 +274,11 @@ struct Device {
     return Sources{.evolved_variables = &evolved,
                    .primitives = &primitives,
                    .fixing_metric = &fixing_metric,
-                   .cell_geometry = &geometry,
+                   .geometry = &geometry,
                    .grid_coordinates = grid_coordinates.view(),
                    .damping_functions = damping_functions.device_array(),
                    .mesh = mesh,
-                   // The quadrature weight of all cell centers, (2 / 5)^3
-                   .weight = cube(2.0 / 5.0),
+                   .weights = weights,
                    .buffers = &scratch};
   }
 
@@ -287,6 +289,7 @@ struct Device {
   PatchVariables<tmpl::list<GridCoordinates>> grid_coordinates{};
   DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
       damping_functions{"damping functions"};
+  Kokkos::View<double*> weights{};
   device_compute::Scratch scratch{};
 };
 

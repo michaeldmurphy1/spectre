@@ -14,7 +14,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
+
+#include "Parallel/ActionTiming.hpp"
 
 namespace Parallel {
 namespace {
@@ -43,8 +46,10 @@ struct Notice {
   std::shared_ptr<Loop> loop;
 };
 
-// Call the body for the indices that are left, one at a time
-void work_on(Loop& loop) {
+// Call the body for the indices that are left, one at a time, and return
+// how many this PE took
+size_t work_on(Loop& loop) {
+  size_t taken = 0;
   for (size_t i = loop.next.fetch_add(1); i < loop.size;
        i = loop.next.fetch_add(1)) {
     try {
@@ -56,7 +61,9 @@ void work_on(Loop& loop) {
       }
     }
     loop.done.fetch_add(1, std::memory_order_release);
+    ++taken;
   }
+  return taken;
 }
 
 void handle_notice(void* const message) {
@@ -64,7 +71,23 @@ void handle_notice(void* const message) {
   const std::shared_ptr<Loop> loop = std::move(notice->loop);
   std::destroy_at(notice);
   CmiFree(message);
-  work_on(*loop);
+  if (not action_timing::enabled()) {
+    work_on(*loop);
+    return;
+  }
+  // The time spent helping counts as busy time of this PE, as an action of a
+  // `NodeLoop` object
+  static const char helper{};
+  // Never freed, because the timing is written at exit
+  static const std::string* const help = new std::string("Help");
+  const double start = action_timing::now();
+  if (work_on(*loop) > 0) {
+    if (not action_timing::has_name(&helper)) {
+      action_timing::set_name(&helper, "NodeLoop");
+    }
+    action_timing::record(&helper, *help, CmiMyPe(), start,
+                          action_timing::now());
+  }
 }
 }  // namespace
 

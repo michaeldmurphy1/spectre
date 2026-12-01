@@ -14,6 +14,7 @@
 
 #include "DataStructures/BatchedVariablesKokkos.hpp"
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/Tags/TempTensor.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
@@ -35,6 +36,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
@@ -906,6 +908,74 @@ void test_mortar_projections() {
                 {{Basis::Fourier, Basis::Legendre}},
                 {{Quadrature::Equiangular, Quadrature::GaussLobatto}}});
 }
+// The device interpolation of the neighbors' data of faces gives the matrix
+// times each component, into the faces' slots of their direction
+void test_interpolated_faces() {
+  const Kokkos::DefaultExecutionSpace exec{};
+  constexpr size_t number_of_components = 3;
+  constexpr size_t number_of_directions = 2;
+  constexpr size_t number_of_slots = 3;
+  constexpr size_t number_of_face_points = 4;
+  // Two faces in direction 1 (in slots 2 and 0) and one in direction 0, from
+  // neighbors with 5, 3 and 6 points
+  std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face> faces{};
+  for (const auto& [direction, slot, columns] : std::array{
+           std::array<size_t, 3>{1, 2, 5}, std::array<size_t, 3>{0, 1, 3},
+           std::array<size_t, 3>{1, 0, 6}}) {
+    Matrix matrix(number_of_face_points, columns);
+    for (size_t i = 0; i < number_of_face_points; ++i) {
+      for (size_t j = 0; j < columns; ++j) {
+        matrix(i, j) = 0.1 * static_cast<double>(i + 1) -
+                       0.03 * static_cast<double>(j * j) +
+                       0.01 * static_cast<double>(slot);
+      }
+    }
+    faces.push_back({.direction = direction, .slot = slot, .matrix = matrix});
+  }
+  const evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated{
+      exec, faces, number_of_directions, number_of_components};
+  CHECK(interpolated.size() == 3);
+  for (size_t f = 0; f < faces.size(); ++f) {
+    const auto data = interpolated.neighbor_data(f);
+    REQUIRE(data.size() == faces[f].matrix.columns() * number_of_components);
+    for (size_t k = 0; k < data.size(); ++k) {
+      data[k] = std::sin(static_cast<double>(k + 7 * f));
+    }
+  }
+  interpolated.copy_to_device(exec);
+  for (size_t direction = 0; direction < number_of_directions; ++direction) {
+    CAPTURE(direction);
+    const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
+        "exterior", number_of_face_points, number_of_components,
+        number_of_slots};
+    Kokkos::deep_copy(exec, exterior, -1.0);
+    interpolated.apply(exec, direction, exterior);
+    const auto host_exterior =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
+    for (size_t slot = 0; slot < number_of_slots; ++slot) {
+      const auto face = alg::find_if(faces, [&](const auto& candidate) {
+        return candidate.direction == direction and candidate.slot == slot;
+      });
+      for (size_t c = 0; c < number_of_components; ++c) {
+        for (size_t i = 0; i < number_of_face_points; ++i) {
+          if (face == faces.end()) {
+            CHECK(host_exterior(i, c, slot) == -1.0);
+            continue;
+          }
+          const size_t f = static_cast<size_t>(face - faces.begin());
+          const auto data = interpolated.neighbor_data(f);
+          const size_t columns = face->matrix.columns();
+          double expected = 0.0;
+          for (size_t j = 0; j < columns; ++j) {
+            expected += face->matrix(i, j) * data[j + c * columns];
+          }
+          CHECK(host_exterior(i, c, slot) == approx(expected));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
@@ -917,4 +987,5 @@ SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
   test_gather_and_scatter();
   test_device_filters();
   test_mortar_projections();
+  test_interpolated_faces();
 }

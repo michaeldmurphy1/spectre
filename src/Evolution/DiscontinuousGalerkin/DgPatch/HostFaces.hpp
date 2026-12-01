@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/DirectionalId.hpp"
@@ -19,6 +20,7 @@
 #include "Evolution/DiscontinuousGalerkin/MortarInfo.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/MortarInterpolator.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/Gsl.hpp"
@@ -67,6 +69,13 @@ namespace evolution::dg::dg_patch {
  *    points of a mortar onto which the face's data is projected
  *    (`corrections_on_mortar()`, e.g. neighbors with more points).
  *
+ * With `interpolate_on_device`, the faces whose neighbor's data is
+ * interpolated to the face's points by the face (the mortars whose
+ * `InterfaceDataPolicy` is `NonconformingSelfInterpolates`, see
+ * `interpolated_on_device()`) keep the neighbor's data as it arrived, and the
+ * caller interpolates it (`neighbor_data()` and `interpolation_matrix()`),
+ * e.g. on the device, instead of `exterior_data()`.
+ *
  * Each face's data is copied once per substep, into the messages; the
  * packaged data and the neighbors' data are used in place otherwise. The
  * messages are packed, and the received data of each mortar stored, on the
@@ -101,7 +110,8 @@ class HostFaces {
             const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
             const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
             const std::vector<std::array<size_t, 3>>& initial_extents,
-            Spectral::Quadrature quadrature);
+            Spectral::Quadrature quadrature,
+            bool interpolate_on_device = false);
 
   /// The number of faces
   size_t size() const { return faces_.size(); }
@@ -142,6 +152,32 @@ class HostFaces {
            faces_[f].mortars.front().needs_projection;
   }
 
+  /// Whether the neighbor's data of the face `f` is interpolated to the
+  /// face's points by the caller (see the `interpolate_on_device` argument
+  /// of the constructor). Such faces have `corrections_from_exterior()`, but
+  /// `exterior_data()` leaves them alone.
+  bool interpolated_on_device(const size_t f) const {
+    return faces_[f].mortars.size() == 1 and
+           faces_[f].mortars.front().interpolated_on_device;
+  }
+
+  /// @{
+  /// For a face `f` with `interpolated_on_device()`: the neighbor's data of
+  /// the last `receive()` as it arrived (on the neighbor's mortar, indexed by
+  /// point and then component), and the matrix that interpolates each of its
+  /// components to the face's points (see
+  /// `dg::MortarInterpolator::neighbor_to_host_matrix`)
+  const DataVector& neighbor_data(const size_t f) const {
+    return faces_[f].mortars.front().neighbor_data;
+  }
+  const Matrix& interpolation_matrix(const size_t f) const {
+    return faces_[f]
+        .mortars.front()
+        .info.interpolator()
+        ->neighbor_to_host_matrix();
+  }
+  /// @}
+
   /// @{
   /// The mesh and size of the mortar of the face `f` with
   /// `corrections_from_exterior()` or `corrections_on_mortar()`, and the mesh
@@ -158,9 +194,9 @@ class HostFaces {
 
   /// Copy the neighbors' data of the last `receive()` on the mortars of the
   /// faces with `corrections_from_exterior()` or `corrections_on_mortar()`
-  /// into their `exterior` (in the order of the faces; the others are left
-  /// alone). The `exterior` may refer to memory owned elsewhere if it has the
-  /// sizes of the mortars.
+  /// into their `exterior` (in the order of the faces; the others and those
+  /// with `interpolated_on_device()` are left alone). The `exterior` may refer
+  /// to memory owned elsewhere if it has the sizes of the mortars.
   void exterior_data(gsl::not_null<std::vector<PackagedData>*> exterior) const;
 
   /// The boundary corrections of the `boundary_correction` on each face (in
@@ -189,6 +225,9 @@ class HostFaces {
     bool needs_projection = false;
     // Whether the neighbor is an element of the `DgElementArray`
     bool neighbor_is_dg = true;
+    // Whether the neighbor's data is kept as it arrived, for the caller to
+    // interpolate it (see `interpolated_on_device()`)
+    bool interpolated_on_device = false;
     // The neighbor's data on the mortar from the last `receive()`, and the
     // same data as `Variables` that refer to it (set by `receive()`)
     DataVector neighbor_data{};

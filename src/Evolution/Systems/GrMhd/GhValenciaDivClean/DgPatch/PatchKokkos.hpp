@@ -23,6 +23,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
@@ -439,6 +440,10 @@ class Patch {
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   HostFaces host_faces_{};
+  // The host faces whose neighbor's data the device interpolates to their
+  // points, and that interpolation
+  std::vector<size_t> interpolated_host_faces_{};
+  evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};

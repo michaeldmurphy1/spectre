@@ -21,6 +21,7 @@
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/GenerateInstantiations.hpp"
@@ -101,7 +102,11 @@ void unpack_boundary_data(
                               << packaged_data_from_dg.received_data_size());
   }
   const auto index = index_messages<Dim>(messages);
-  for (const auto& face : ghost_zones.external_faces()) {
+  // Each face's data is copied independently, on the PEs of the node that are
+  // idle
+  const auto& external_faces = ghost_zones.external_faces();
+  Parallel::parallel_for_on_node(external_faces.size(), [&](const size_t f) {
+    const auto& face = external_faces[f];
     const ElementId<Dim>& receiver = element_ids[face.slot];
     const DirectionalId<Dim> sender{face.direction, face.neighbor};
     const auto& data = received(index, receiver, sender);
@@ -132,8 +137,10 @@ void unpack_boundary_data(
     }
     std::copy_n(data.ghost_cell_data->begin(), face.data_size,
                 ghost_data.subspan(face.data_offset, face.data_size).begin());
-  }
-  for (const auto& face : packaged_data_from_dg.faces()) {
+  });
+  const auto& dg_faces = packaged_data_from_dg.faces();
+  Parallel::parallel_for_on_node(dg_faces.size(), [&](const size_t f) {
+    const auto& face = dg_faces[f];
     const ElementId<Dim>& receiver = element_ids[face.slot];
     const DirectionalId<Dim> sender{face.direction, face.neighbor};
     const auto& data = received(index, receiver, sender);
@@ -159,7 +166,7 @@ void unpack_boundary_data(
     }
     std::copy_n(data.boundary_correction_data->begin(), face.data_size,
                 mortar_data.subspan(face.data_offset, face.data_size).begin());
-  }
+  });
 }
 
 template <size_t Dim>
@@ -175,17 +182,10 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
   const Mesh<Dim> subcell_mesh = fd::mesh(
       dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
   // Each message is packed independently, on the PEs of the node that are
-  // idle, into its place in the order of the faces that send messages
+  // idle, into its place in the order of the faces
   const auto& faces = ghost_zones.external_faces();
-  std::vector<size_t> sending{};
-  for (size_t f = 0; f < faces.size(); ++f) {
-    if (device_faces.empty() or not device_faces[f]) {
-      sending.push_back(f);
-    }
-  }
-  std::vector<OutgoingBoundaryData<Dim>> result(sending.size());
-  Parallel::parallel_for_on_node(sending.size(), [&](const size_t m) {
-    const size_t f = sending[m];
+  std::vector<OutgoingBoundaryData<Dim>> result(faces.size());
+  Parallel::parallel_for_on_node(faces.size(), [&](const size_t f) {
     const auto& face = faces[f];
     DataVector ghost_cell_data{face.send_size};
     const auto sent = send_data.subspan(face.send_offset, face.send_size);
@@ -204,8 +204,8 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
             .validity_range = next_time_step_id,
             .tci_status = tci_status,
             .integration_order = integration_order,
-            .interpolated_boundary_data = std::nullopt}});
-  }
+            .interpolated_boundary_data = std::nullopt}};
+  });
   return result;
 }
 

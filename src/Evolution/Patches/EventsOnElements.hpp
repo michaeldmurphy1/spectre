@@ -91,6 +91,23 @@ using observe_norms_events = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     IsObserveNorms<tmpl::_1>>;
 
+/// Whether `T` is an `Events::ObserveTimeStep`
+template <typename T>
+struct IsObserveTimeStep : std::false_type {};
+/// \cond
+template <typename System, typename VariablesTags>
+struct IsObserveTimeStep<::Events::ObserveTimeStep<System, VariablesTags>>
+    : std::true_type {};
+/// \endcond
+
+/// The `ObserveTimeStep` events of the executable, which a patch contributes
+/// to once for all its elements, since they step together (see
+/// `Actions::RunEventsAndTriggers`)
+template <typename Metavariables>
+using observe_time_step_events = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    IsObserveTimeStep<tmpl::_1>>;
+
 /// Whether `EventType` integrates tensors over the volume of the elements
 /// (e.g. `control_system::measurements::VolumeIntegralsEvent`), which it
 /// defines by the compute tags `volume_integrand_tags`
@@ -164,6 +181,14 @@ template <typename Metavariables, typename ElementBox>
 using element_observation_compute_tags = tmpl::remove_if<
     observation_compute_tags<Metavariables>,
     EventsOnElements_detail::in_element_box<tmpl::_1, tmpl::pin<ElementBox>>>;
+
+/// Whether the `event` is an `ObserveTimeStep` (see
+/// `observe_time_step_events`)
+template <typename Metavariables>
+bool is_observe_time_step(const Event& event) {
+  return EventsOnElements_detail::is_one_of<
+      observe_time_step_events<Metavariables>>(event);
+}
 
 /// Whether the elements of a patch run the `event` (see `RunsOnElements`)
 template <typename Metavariables>

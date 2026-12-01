@@ -302,6 +302,10 @@ class Patch {
                         const TimeDelta& time_step);
   /// @}
 
+  /// The number of grid points of the variables of each element for events
+  /// (those of `element_variables_without_values()`): the DG grid points
+  size_t element_variables_points() const { return number_of_grid_points(); }
+
   /// @{
   /// The variables of each element for events: without values (with the right
   /// sizes), or copied from the device on `exec`, which is fenced (see

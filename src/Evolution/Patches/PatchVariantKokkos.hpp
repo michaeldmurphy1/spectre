@@ -175,6 +175,10 @@ class PatchVariant {
   void discard_initial_values() {
     visit([](auto& patch) { patch.discard_initial_values(); });
   }
+  size_t element_variables_points() const {
+    return visit(
+        [](const auto& patch) { return patch.element_variables_points(); });
+  }
   template <typename... Args>
   decltype(auto) element_variables_without_values(Args&&... args) const {
     return visit([&](const auto& patch) -> decltype(auto) {

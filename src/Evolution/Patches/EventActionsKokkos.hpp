@@ -62,12 +62,41 @@
 
 namespace evolution::patches::Actions {
 namespace EventActions_detail {
+// Contributes the time step of all elements of the patch to the
+// `ObserveTimeStep` `event` once, from its first element (the only one
+// registered for it, see `RegisterWithObservers`): it only counts the
+// degrees of freedom of the elements, which all have the patch's step
+template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
+                       Parallel::GlobalCache<Metavariables>& cache,
+                       const Event::ObservationValue& observation_value) {
+  const auto& patch = db::get<PatchTag>(box);
+  const auto& element_ids = patch.patch_elements().element_ids();
+  call_with_dynamic_type<void, observe_time_step_events<Metavariables>>(
+      &event, [&]<typename EventType>(const EventType* const derived_event) {
+        // The variables of the elements that the event counts (its argument
+        // tags after the time step)
+        size_t components = 0;
+        tmpl::for_each<tmpl::pop_front<typename EventType::argument_tags>>(
+            [&components]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+              components += Tag::type::number_of_independent_components;
+            });
+        derived_event->contribute(
+            element_ids.size() * patch.element_variables_points() * components,
+            db::get<::Tags::TimeStep>(box), cache, element_ids.front(),
+            static_cast<const ParallelComponent*>(nullptr), observation_value);
+      });
+}
+
 // Runs the `events` on each element of the patch, as
 // `EventsAndTriggers::run_events` does for an element. With `dense_output`,
 // the variables of the elements are the last dense output of the patch.
 //
-// With `Tags::ObserveOnDevice`, the events that the patch can observe on the
-// device run there instead (see `observe_norms_on_device`).
+// The patch contributes to `ObserveTimeStep` events once for all its elements
+// (see `observe_time_step`). With `Tags::ObserveOnDevice`, the events that the
+// patch can observe on the device run there instead (see
+// `observe_norms_on_device`).
 template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
           typename Metavariables>
 void run_events_on_elements(const std::vector<const Event*>& events,
@@ -77,9 +106,18 @@ void run_events_on_elements(const std::vector<const Event*>& events,
                             const bool dense_output = false) {
   using Patch = typename PatchTag::type;
   std::vector<const Event*> host_events{};
+  std::vector<const Event*> element_events{};
+  for (const Event* const event : events) {
+    if (is_observe_time_step<Metavariables>(*event)) {
+      observe_time_step<PatchTag, ParallelComponent>(*event, *box, cache,
+                                                     observation_value);
+    } else {
+      element_events.push_back(event);
+    }
+  }
   if constexpr (ComputesDeviceObservables<Patch>) {
     std::vector<const Event*> device_events{};
-    for (const Event* const event : events) {
+    for (const Event* const event : element_events) {
       if (Parallel::get<Tags::ObserveOnDevice>(cache) and
           observes_on_device<Patch, Metavariables>(*event)) {
         device_events.push_back(event);
@@ -92,7 +130,7 @@ void run_events_on_elements(const std::vector<const Event*>& events,
           device_events, box, cache, observation_value, dense_output);
     }
   } else {
-    host_events = events;
+    host_events = std::move(element_events);
   }
   if (host_events.empty()) {
     return;
@@ -253,10 +291,10 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
  * \details Each element of the patch is a contributor with its `ElementId`,
  * and its registration is that of the events on its DataBox (see
  * `Patch::make_element_box`), so its data is written and reduced like that of
- * an element of the `DgElementArray`. The exception are the events that the
- * patch observes on the device (see `Tags::ObserveOnDevice`): the patch
- * contributes their norms once per subfile, for all its elements that
- * contribute to it, so only the first of these registers.
+ * an element of the `DgElementArray`. The exceptions are the events that the
+ * patch observes on the device (see `Tags::ObserveOnDevice`) and
+ * `ObserveTimeStep`: the patch contributes to them once per subfile, for all
+ * its elements that contribute to it, so only the first of these registers.
  */
 template <typename PatchTag>
 struct RegisterWithObservers {
@@ -275,21 +313,25 @@ struct RegisterWithObservers {
         Parallel::get_parallel_component<observers::Observer<Metavariables>>(
             cache));
     using Patch = typename PatchTag::type;
-    const auto observes_on_device = [&cache](const Event& event) {
+    // The events that the patch contributes to once for all its elements:
+    // those it observes on the device and `ObserveTimeStep`
+    const auto contributes_once = [&cache](const Event& event) {
+      if (is_observe_time_step<Metavariables>(event)) {
+        return true;
+      }
       if constexpr (ComputesDeviceObservables<Patch>) {
         return Parallel::get<Tags::ObserveOnDevice>(cache) and
                evolution::patches::observes_on_device<Patch, Metavariables>(
                    event);
       } else {
         (void)cache;
-        (void)event;
         return false;
       }
     };
-    // The events observed on the device and the subfiles that an element has
-    // registered for
+    // The events that the patch contributes to once and the subfiles that an
+    // element has registered for
     std::vector<std::pair<const Event*, observers::ObservationKey>>
-        registered_on_device{};
+        registered_once{};
     // Registration doesn't use the variables
     for_each_element_box<PatchTag>(
         make_not_null(&box), cache, ElementVariables::WithoutValues,
@@ -302,12 +344,12 @@ struct RegisterWithObservers {
                     observers::get_registration_observation_type_and_key(
                         event, element_box);
                 type_and_key.has_value()) {
-              if (observes_on_device(event)) {
+              if (contributes_once(event)) {
                 std::pair event_and_key{&event, type_and_key->second};
-                if (alg::found(registered_on_device, event_and_key)) {
+                if (alg::found(registered_once, event_and_key)) {
                   return;
                 }
-                registered_on_device.push_back(std::move(event_and_key));
+                registered_once.push_back(std::move(event_and_key));
               }
               Parallel::simple_action<
                   observers::Actions::RegisterContributorWithObserver>(
@@ -340,7 +382,9 @@ struct RegisterWithObservers {
  * - Events that each element contributes data to (see
  *   `RunsOnElements`) run on the DataBox of each element of the patch
  *   (see `Patch::make_element_box`), as on the elements of the
- *   `DgElementArray`.
+ *   `DgElementArray`, except those the patch observes on the device (see
+ *   `Tags::ObserveOnDevice`) and `Events::ObserveTimeStep`, to which the
+ *   patch contributes once for all its elements, since they share its step.
  * - `Events::ChangeSlabSize` evaluates its step choosers on the DataBox of
  *   each element, and the requests are combined with those of the DG elements
  *   (see `SlabSizeReduction`). `::Actions::ChangeSlabSize` changes the slab

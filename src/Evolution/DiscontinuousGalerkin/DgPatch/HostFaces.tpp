@@ -64,7 +64,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
     const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
     const std::vector<std::array<size_t, 3>>& initial_extents,
-    const Spectral::Quadrature quadrature)
+    const Spectral::Quadrature quadrature, const bool interpolate_on_device)
     : mesh_(mesh) {
   const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
   for (const auto& [slot, direction] : host_faces) {
@@ -125,6 +125,10 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
                                      mortar.info.mortar_size());
       const auto location = patch_table.location(neighbor);
       mortar.neighbor_is_dg = not location.has_value();
+      mortar.interpolated_on_device =
+          interpolate_on_device and not face.multiple_nonconforming and
+          mortar.info.interface_data_policy() ==
+              InterfaceDataPolicy::NonconformingSelfInterpolates;
       face.mortars.push_back(std::move(mortar));
     };
     if (face.multiple_nonconforming) {
@@ -393,8 +397,20 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
         break;
       }
       case InterfaceDataPolicy::NonconformingSelfInterpolates:
-        mortar.neighbor_data = mortar.info.interpolator()->interpolate_to_host(
-            data.boundary_correction_data.value());
+        if (mortar.interpolated_on_device) {
+          // As it arrived, for the caller to interpolate
+          mortar.neighbor_data = std::move(*data.boundary_correction_data);
+          ASSERT(mortar.neighbor_data.size() % mortar.info.interpolator()
+                                                   ->neighbor_to_host_matrix()
+                                                   .columns() ==
+                     0,
+                 "The data from the neighbor of " << mortar.id
+                                                  << " has the wrong size");
+        } else {
+          mortar.neighbor_data =
+              mortar.info.interpolator()->interpolate_to_host(
+                  data.boundary_correction_data.value());
+        }
         break;
       default:
         ERROR("Unexpected InterfaceDataPolicy "
@@ -418,10 +434,13 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
         }
       }
     }
-    // The data as `Variables`, without copying it
+    // The data as `Variables`, without copying it (the data that the caller
+    // interpolates isn't at the face's points)
     for (Mortar& mortar : face.mortars) {
-      mortar.neighbor_variables.set_data_ref(mortar.neighbor_data.data(),
-                                             mortar.neighbor_data.size());
+      if (not mortar.interpolated_on_device) {
+        mortar.neighbor_variables.set_data_ref(mortar.neighbor_data.data(),
+                                               mortar.neighbor_data.size());
+      }
     }
   }
 }
@@ -431,7 +450,8 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::exterior_data(
     const gsl::not_null<std::vector<PackagedData>*> exterior) const {
   exterior->resize(faces_.size());
   for (size_t f = 0; f < faces_.size(); ++f) {
-    if (not(corrections_from_exterior(f) or corrections_on_mortar(f))) {
+    if (not(corrections_from_exterior(f) or corrections_on_mortar(f)) or
+        interpolated_on_device(f)) {
       continue;
     }
     PackagedData& face_exterior = (*exterior)[f];
@@ -469,6 +489,11 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
     if (not all_faces and
         (corrections_from_exterior(f) or corrections_on_mortar(f))) {
       continue;
+    }
+    if (interpolated_on_device(f)) {
+      ERROR("The neighbor's data of face "
+            << f << " is interpolated by the caller, so its corrections "
+            << "aren't computed here");
     }
     const Face& face = faces_[f];
     Corrections& face_corrections = (*corrections)[f];

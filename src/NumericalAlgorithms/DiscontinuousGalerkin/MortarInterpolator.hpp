@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "DataStructures/Matrix.hpp"
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "NumericalAlgorithms/Interpolation/IrregularInterpolant.hpp"
@@ -91,6 +92,17 @@ class MortarInterpolator {
   /// the full DataVector on the neighbor_mortar_mesh
   const std::vector<size_t>& interpolated_neighbor_data_offsets() const {
     return interpolated_neighbor_data_offsets_;
+  }
+
+  /// \brief The matrix of `interpolate_to_host`: the data of each component
+  /// on the host mortar is this matrix times the data of the component on the
+  /// neighbor mortar
+  ///
+  /// \details It has a row for each grid point of the host mortar mesh and a
+  /// column for each grid point of the neighbor mortar mesh, e.g. to apply it
+  /// elsewhere (such as on a GPU).
+  const Matrix& neighbor_to_host_matrix() const {
+    return neighbor_to_host_interpolant_.matrix();
   }
 
   /// \brief The neighbor mortar mesh that is used to compute the target points

@@ -27,6 +27,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryCorrections/Factory.hpp"
@@ -44,6 +45,7 @@
 #include "NumericalAlgorithms/LinearOperators/Filters/Filter.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/None.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/SphericalShell.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorTolerances.hpp"
 #include "Time/TimeStepId.hpp"
@@ -203,9 +205,29 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   for (const auto& [slot, face] : patch_elements_.host_faces()) {
     host_faces.emplace_back(slot, patch_elements_.face_directions()[face]);
   }
-  host_faces_ = HostFaces{domain,    patch_table, patch_elements_.elements(),
-                          mesh,      host_faces,  initial_extents,
-                          quadrature};
+  // The neighbors' data of the faces with non-conforming neighbors that the
+  // faces interpolate to their points is interpolated on the device
+  host_faces_ = HostFaces{domain,     patch_table, patch_elements_.elements(),
+                          mesh,       host_faces,  initial_extents,
+                          quadrature, true};
+  {
+    std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face>
+        interpolated{};
+    for (size_t f = 0; f < host_faces_.size(); ++f) {
+      if (host_faces_.interpolated_on_device(f)) {
+        interpolated_host_faces_.push_back(f);
+        interpolated.push_back(
+            {.direction = patch_elements_.host_faces()[f].second,
+             .slot = patch_elements_.host_faces()[f].first,
+             .matrix = host_faces_.interpolation_matrix(f)});
+      }
+    }
+    if (not interpolated.empty()) {
+      interpolated_faces_ = evolution::dg::dg_patch::DeviceInterpolatedFaces{
+          exec, interpolated, patch_elements_.face_directions().size(),
+          HostFaces::PackagedData::number_of_independent_components};
+    }
+  }
   // The faces on external boundaries and their boundary conditions
   {
     std::vector<std::unique_ptr<BoundaryFaces::BoundaryCondition>>
@@ -871,6 +893,22 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     // Into the pinned memory, which the device reads directly. The previous
     // substep's reads are done, since `prepare_send()` waited for the device.
     host_faces_.exterior_data(make_not_null(&host_face_exterior_));
+    // The neighbors' data that the device interpolates, through pinned memory
+    Parallel::parallel_for_on_node(
+        interpolated_host_faces_.size(), [this](const size_t i) {
+          const DataVector& data =
+              host_faces_.neighbor_data(interpolated_host_faces_[i]);
+          const gsl::span<double> destination =
+              interpolated_faces_.neighbor_data(i);
+          ASSERT(data.size() == destination.size(),
+                 "The neighbor's data of interpolated face "
+                     << interpolated_host_faces_[i] << " has " << data.size()
+                     << " values instead of " << destination.size());
+          for (size_t k = 0; k < data.size(); ++k) {
+            destination[k] = data[k];
+          }
+        });
+    interpolated_faces_.copy_to_device(exec);
     host_faces_.boundary_corrections(make_not_null(&host_face_corrections_),
                                      host_face_packaged_data_,
                                      *boundary_correction_, false);
@@ -903,6 +941,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       evolution::dg::dg_patch::scatter_elements(
           exec, exterior_data_[face].view(), host_exterior_[face].view(),
           in_direction.slots);
+      // Those whose neighbor's data is interpolated on the device
+      interpolated_faces_.apply(exec, face, exterior_data_[face].view());
     }
     // The neighbors' data of the faces exchanged in device memory
     face_exchange_.gather(exec, exterior_data_[face].view(), face,

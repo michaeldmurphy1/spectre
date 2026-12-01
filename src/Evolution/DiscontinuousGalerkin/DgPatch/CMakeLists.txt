@@ -17,6 +17,7 @@ spectre_target_headers(
   GeometryKokkos.hpp
   HostFaces.hpp
   HostFaces.tpp
+  InterpolatedFacesKokkos.hpp
   TensorYlmFilterKokkos.hpp
   )
 
@@ -27,6 +28,7 @@ spectre_target_sources(
   FaceExchangeKokkos.cpp
   FilterKokkos.cpp
   GeometryKokkos.cpp
+  InterpolatedFacesKokkos.cpp
   TensorYlmFilterKokkos.cpp
   )
 

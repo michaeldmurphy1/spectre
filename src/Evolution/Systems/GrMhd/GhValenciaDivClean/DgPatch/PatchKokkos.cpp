@@ -226,7 +226,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
     fd_neighbor_faces_ = FdNeighborFaces{
         exec,
-        patch_elements_,
+        patch_elements_.dg_mesh(),
+        patch_elements_.elements(),
+        patch_elements_.face_directions(),
         fd_neighbor_faces,
         fd_patch::Patch<
             OrderedListOfPrimitiveRecoverySchemes>::number_of_rdmp_values,
@@ -795,8 +797,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   }
   // The data of the elements with FD neighbors, from which the host computes
   // their ghost data after the wait below
-  fd_neighbor_faces_.gather(exec, evolved_variables, primitives, volume_terms_,
-                            geometry.inertial(),
+  fd_neighbor_faces_.gather(exec, evolved_variables, primitives,
+                            volume_terms_.gammas(), geometry.inertial(),
                             patch_elements_.mesh_is_moving(), normals_);
   // The data of the faces on external boundaries for their boundary
   // conditions, which the host applies after the wait below
@@ -925,10 +927,17 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     // substep's reads are done, since `prepare_send()` waited for the device.
     host_faces_.exterior_data(make_not_null(&host_face_exterior_));
     // The neighbors' data of faces with FD neighbors, reconstructed from their
-    // ghost cells
-    fd_neighbor_faces_.exterior_data(make_not_null(&host_face_exterior_),
-                                     host_faces_, *boundary_correction_,
-                                     fixing_.equation_of_state());
+    // ghost cells on the device
+    fd_neighbor_faces_.reconstruct(
+        exec,
+        [this](const size_t f) -> const DataVector& {
+          if (not host_faces_.neighbor_is_fd(f)) {
+            ERROR("The host face " << f << " has no FD neighbor");
+          }
+          return host_faces_.neighbor_data(f);
+        },
+        boundary_correction_->valencia_correction(),
+        fixing_.equation_of_state());
     // The neighbors' data that the device interpolates, through pinned memory
     Parallel::parallel_for_on_node(
         interpolated_host_faces_.size(), [this](const size_t i) {
@@ -979,6 +988,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           in_direction.slots);
       // Those whose neighbor's data is interpolated on the device
       interpolated_faces_.apply(exec, face, exterior_data_[face].view());
+      // Those whose FD neighbor's data is reconstructed on the device
+      fd_neighbor_faces_.scatter_exterior(exec, face,
+                                          exterior_data_[face].view());
     }
     // The neighbors' data of the faces exchanged in device memory
     face_exchange_.gather(exec, exterior_data_[face].view(), face,
@@ -1154,6 +1166,8 @@ template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_last_step(
     const Kokkos::DefaultExecutionSpace& exec) const {
   fixing_.check(exec, patch_elements_, number_of_grid_points(), 0);
+  // After the wait in `fixing_.check`
+  fd_neighbor_faces_.check_last_step();
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

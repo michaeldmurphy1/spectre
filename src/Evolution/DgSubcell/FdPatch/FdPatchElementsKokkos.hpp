@@ -25,6 +25,7 @@
 #include "Evolution/DgSubcell/FdPatch/GhostZonesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
 #include "Evolution/DgSubcell/RdmpTciData.hpp"
+#include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
@@ -99,6 +100,14 @@ class FdPatchElements : public evolution::patches::PatchElements {
    * `TimeDependentGeometry`), as systems that evolve the spacetime need, and
    * supports grid to inertial maps that aren't affine. Without it the maps
    * must be affine.
+   *
+   * The faces with neighbors in DG patches of the same process (the
+   * `local_patches`, indexed by patch, or empty for none) exchange their data
+   * with them in device memory (see `device_neighbor_patches()`): the patch
+   * publishes its ghost data for them in the outbox `fd_ghost_cells` (see
+   * `evolution::patches::DeviceOutbox`), and reads their ghost variables and
+   * packaged data from their outboxes `dg_ghost_variables` and
+   * `dg_packaged`.
    */
   FdPatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
@@ -108,7 +117,8 @@ class FdPatchElements : public evolution::patches::PatchElements {
       size_t ghost_width, std::vector<GhostVariablesPart> ghost_variables_parts,
       size_t number_of_packaged_variables,
       size_t number_of_dg_packaged_variables,
-      size_t dg_packaged_variables_offset, bool compute_cell_geometry = false);
+      size_t dg_packaged_variables_offset, bool compute_cell_geometry = false,
+      const std::vector<bool>& local_patches = {});
 
   /// The subcell mesh of the elements
   const Mesh<3>& subcell_mesh() const { return subcell_mesh_; }
@@ -238,8 +248,9 @@ class FdPatchElements : public evolution::patches::PatchElements {
 
   /// Enqueue computing the boundary data for the neighbors outside the patch
   /// from the unpadded `ghost_variables` (one batch for each part, see
-  /// `GhostZones`) and copying it to the host. Read it with
-  /// `boundary_data_to_send()` after fencing `exec`.
+  /// `GhostZones`) into the next buffer of the outbox (`device_data_buffer()`)
+  /// and copying it to the host. Read it with `boundary_data_to_send()` after
+  /// fencing `exec`.
   void enqueue_boundary_data(
       const Kokkos::DefaultExecutionSpace& exec,
       const std::vector<Kokkos::View<const double*>>& ghost_variables);
@@ -261,13 +272,17 @@ class FdPatchElements : public evolution::patches::PatchElements {
   /// The number of faces of the elements with a DG neighbor
   size_t number_of_dg_faces() const;
 
-  /// Whether `messages` hold all the data the patch receives in a substep
+  /// Whether `messages` and `device_messages` hold all the data the patch
+  /// receives in a substep
   bool received_all(
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages) const;
+          messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages) const;
 
   /// Fill the ghost zones from the received boundary data, whose ghost data
-  /// ends with `number_of_rdmp_values` RDMP values, and keep the data from DG
+  /// ends with `number_of_rdmp_values` RDMP values, and from the outboxes of
+  /// the DG patches that the `device_messages` name, and keep the data from DG
   /// neighbors in `received_mortar_data()`. Must be called after
   /// `fill_ghost_zones()` in each substep. The copies to the device are only
   /// enqueued; their host buffers are reused in the next `receive()`, so the
@@ -277,7 +292,20 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const Kokkos::DefaultExecutionSpace& exec,
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
           messages,
+      const evolution::patches::Tags::DeviceDataInbox::messages_type&
+          device_messages,
       size_t number_of_rdmp_values);
+
+  /// @{
+  /// The DG patches of the process with which the patch exchanges the data of
+  /// faces in device memory, in increasing order, and the buffer of the outbox
+  /// that the last `enqueue_boundary_data()` wrote (see
+  /// `evolution::patches::Tags::DeviceDataInbox`)
+  const std::vector<size_t>& device_neighbor_patches() const {
+    return device_neighbor_patches_;
+  }
+  size_t device_data_buffer() const { return device_data_buffer_; }
+  /// @}
 
   /// The ghost variables of the elements padded with their ghost zones
   const ::fd::device::VolumeView& padded_ghost_variables() const {
@@ -328,7 +356,26 @@ class FdPatchElements : public evolution::patches::PatchElements {
   ::fd::device::VolumeView padded_ghost_variables_{};
   Kokkos::View<double*> received_ghost_data_{};
   Kokkos::View<double*> received_mortar_data_{};
-  Kokkos::View<double*> send_data_{};
+  // The two buffers of the data to send, alternated between substeps, so that
+  // patches reading it in device memory can read that of a substep while the
+  // patch writes the next one (see `evolution::patches::DeviceOutbox`)
+  std::array<Kokkos::View<double*>, 2> send_data_{};
+  size_t device_data_buffer_ = 1;
+  // The external faces whose data is exchanged in device memory, their
+  // neighbor patches, and the copies of their data from the outboxes of each
+  // neighbor patch, built at the first `receive()` (once all patches of the
+  // process have published their outboxes)
+  std::vector<bool> device_faces_{};
+  std::vector<size_t> device_face_patches_{};
+  std::vector<size_t> device_neighbor_patches_{};
+  struct DeviceReads {
+    std::array<Kokkos::View<double*>, 2> ghost_variables{};
+    std::array<Kokkos::View<double*>, 2> packaged_data{};
+    evolution::patches::DeviceBlockCopies ghost_copies{};
+    evolution::patches::DeviceBlockCopies packaged_copies{};
+  };
+  std::vector<DeviceReads> device_reads_{};
+  void build_device_reads(const Kokkos::DefaultExecutionSpace& exec);
   // Host copies of the buffers, kept so they aren't allocated every substep,
   // and pinned so that copies don't wait for the device
   using HostBuffer = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>;

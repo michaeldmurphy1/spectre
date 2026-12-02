@@ -420,8 +420,19 @@ elements of the patch is one allocation, laid out element by element (see
 `BatchedVariables`). Every operation on the elements is one kernel over the
 whole batch, e.g. `apply_pointwise_on_device`, instead of one kernel per
 element. Ghost zones between the elements of a patch are filled on the device
-without leaving it; only the data on faces to elements outside the patch is
-copied to the host and sent as Charm++ messages.
+without leaving it. Patches in the same process exchange the data of the
+faces between their elements in device memory too: each patch writes it into
+*outboxes* (`evolution::patches::DeviceOutbox`), two buffers that it alternates
+between substeps and publishes in the process, and after waiting for the device
+sends its neighbor patches only a notice with the buffer to read
+(`evolution::patches::Tags::DeviceDataInbox`). DG patches exchange their faces
+with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
+with FD patches (the ghost cells of the FD elements, and the ghost variables
+and packaged data of the DG elements, see
+`grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`). Only the data on faces
+with the elements of the `DgElementArray` and of patches in other processes
+(and, for now, with non-conforming neighbors) is copied to the host and sent as
+Charm++ messages.
 
 To the rest of the executable, the elements of a patch look like elements of
 the `DgElementArray`: their neighbors there send them their boundary data (see

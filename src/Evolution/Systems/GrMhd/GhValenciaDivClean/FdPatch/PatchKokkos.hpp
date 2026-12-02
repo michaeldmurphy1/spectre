@@ -185,7 +185,10 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
    * This sets up the `patch_elements()` (with the geometry at the `time`) and
    * the time derivative. The `damping_functions` are those of \f$\gamma_0\f$,
    * \f$\gamma_1\f$ and \f$\gamma_2\f$. The `spacetime_dissipation` is that of
-   * the Kreiss-Oliger filter of the GH variables, if they are filtered.
+   * the Kreiss-Oliger filter of the GH variables, if they are filtered. With
+   * the DG patches among the `local_patches` (the patches in this process,
+   * indexed by patch) the patch exchanges the data of their faces in device
+   * memory (see `evolution::dg::subcell::fd_patch::FdPatchElements`).
    */
   Patch(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
@@ -204,7 +207,8 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
       const std::array<
           const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
           damping_functions,
-      std::optional<double> spacetime_dissipation);
+      std::optional<double> spacetime_dissipation,
+      const std::vector<bool>& local_patches = {});
 
   /*!
    * \brief The initial state of the elements from the `initial_data` of each

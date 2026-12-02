@@ -64,7 +64,8 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
     const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
     const std::vector<std::array<size_t, 3>>& initial_extents,
-    const Spectral::Quadrature quadrature, const bool interpolate_on_device)
+    const Spectral::Quadrature quadrature, const bool interpolate_on_device,
+    const std::vector<bool>& local_patches)
     : mesh_(mesh) {
   const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
   for (const auto& [slot, direction] : host_faces) {
@@ -140,6 +141,9 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
             << element.id() << " has the FD neighbor " << neighbor
             << " in the direction " << direction);
       }
+      mortar.exchanged_on_device = mortar.neighbor_is_fd and
+                                   location->patch < local_patches.size() and
+                                   local_patches[location->patch];
       mortar.interpolated_on_device =
           interpolate_on_device and not face.multiple_nonconforming and
           mortar.info.interface_data_policy() ==
@@ -163,9 +167,11 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
       for (const auto& neighbor : neighbors) {
         add_mortar(neighbor, neighbor);
       }
-      number_of_messages_ += face.mortars.size();
       for (size_t m = 0; m < face.mortars.size(); ++m) {
-        outgoing_.emplace_back(faces_.size(), m);
+        if (not face.mortars[m].exchanged_on_device) {
+          ++number_of_messages_;
+          outgoing_.emplace_back(faces_.size(), m);
+        }
       }
     }
     for (const Mortar& mortar : face.mortars) {
@@ -374,6 +380,11 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
                                       << " twice");
     }
     mortar.received = true;
+    if (mortar.exchanged_on_device) {
+      ERROR("Got boundary data from "
+            << sender << " for " << receiver
+            << ", which exchange it in device memory");
+    }
     if (mortar.neighbor_is_fd) {
       // The neighbor's ghost cells and RDMP data, as they arrived
       if (not data.ghost_cell_data.has_value()) {

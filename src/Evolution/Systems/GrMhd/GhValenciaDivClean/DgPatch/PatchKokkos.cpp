@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -209,22 +210,35 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
   // The neighbors' data of the faces with non-conforming neighbors that the
   // faces interpolate to their points is interpolated on the device
+  // The faces with FD neighbors in patches of this process exchange their
+  // data with them in device memory
   host_faces_ = HostFaces{domain,     patch_table, patch_elements_.elements(),
                           mesh,       host_faces,  initial_extents,
-                          quadrature, true};
-  // The faces with FD neighbors, whose data the host exchanges with them
+                          quadrature, true,        local_patches};
+  // The faces with FD neighbors
   {
     std::vector<FdNeighborFaces::Face> fd_neighbor_faces{};
     for (size_t f = 0; f < host_faces_.size(); ++f) {
       if (host_faces_.neighbor_is_fd(f)) {
+        const auto [slot, face] = patch_elements_.host_faces()[f];
+        const Element<3>& element = patch_elements_.elements()[slot];
+        const Direction<3>& direction = patch_elements_.face_directions()[face];
+        const auto& neighbors = element.neighbors().at(direction);
+        const ElementId<3>& neighbor = *neighbors.begin();
         fd_neighbor_faces.push_back(
             {.host_face = f,
-             .slot = patch_elements_.host_faces()[f].first,
-             .face = patch_elements_.host_faces()[f].second});
+             .slot = slot,
+             .face = face,
+             .on_device = host_faces_.exchanged_on_device(f),
+             .neighbor_patch = patch_table.location(neighbor)->patch,
+             .neighbor_face = DirectionalId<3>{
+                 neighbors.orientation(neighbor)(direction.opposite()),
+                 neighbor}});
       }
     }
     fd_neighbor_faces_ = FdNeighborFaces{
         exec,
+        patch,
         patch_elements_.dg_mesh(),
         patch_elements_.elements(),
         patch_elements_.face_directions(),
@@ -437,6 +451,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       Variables<packaged_data_tags>::number_of_independent_components,
       exchange_batches,
       exchange_batches};
+  // The patches that exchange data with this one in device memory: DG patches
+  // (`face_exchange_`) and FD patches (`fd_neighbor_faces_`)
+  std::ranges::set_union(face_exchange_.neighbor_patches(),
+                         fd_neighbor_faces_.device_neighbor_patches(),
+                         std::back_inserter(device_neighbor_patches_));
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -794,11 +813,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
           in_direction.slots);
     }
   }
-  // The data of the elements with FD neighbors, from which the host computes
-  // their ghost data after the wait below
-  fd_neighbor_faces_.gather(exec, evolved_variables, primitives,
-                            volume_terms_.gammas(), geometry.inertial(),
-                            patch_elements_.mesh_is_moving(), normals_);
   // The data of the faces on external boundaries for their boundary
   // conditions, which the host applies after the wait below
   if (not boundary_faces_.empty()) {
@@ -817,6 +831,15 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The faces that other patches of the process read in device memory,
   // complete after the wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
+  // The data of the elements with FD neighbors: for their ghost data, which
+  // the host computes after the wait below for the neighbors outside this
+  // process, the outboxes for the FD patches of this process (in the same
+  // buffer as the faces exchanged with DG patches), and the first steps of
+  // the reconstruction of the neighbors' data
+  fd_neighbor_faces_.gather(exec, evolved_variables, primitives,
+                            volume_terms_.gammas(), geometry.inertial(),
+                            patch_elements_.mesh_is_moving(), normals_,
+                            packaged_data_, device_data_buffer_);
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
@@ -826,7 +849,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     // FD neighbors
     exec.fence("GhValenciaDivClean::dg_patch::host_read_faces");
   }
-  if (not face_exchange_.neighbor_patches().empty()) {
+  if (not device_neighbor_patches_.empty()) {
     // The neighbors read the outbox once notified, and they notify this patch
     // of the next substep only after their reads of the last outbox completed
     // (`DeviceFaceExchange`). `check_last_step()` already waited, so this
@@ -863,7 +886,7 @@ bool Patch<OrderedListOfPrimitiveRecoverySchemes>::received_all(
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::received_all"};
   return host_faces_.received_all(messages) and
-         device_messages.size() >= face_exchange_.neighbor_patches().size();
+         device_messages.size() >= device_neighbor_patches_.size();
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -879,10 +902,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::receive(
   for (const auto& [sender, buffer] : device_messages) {
     senders.push_back(sender);
   }
-  if (senders != face_exchange_.neighbor_patches()) {
+  if (senders != device_neighbor_patches_) {
     ERROR("Got notices of data in device memory from "
-          << senders << " instead of the patches "
-          << face_exchange_.neighbor_patches());
+          << senders << " instead of the patches " << device_neighbor_patches_);
   }
   device_notices_ = std::move(device_messages);
 }
@@ -935,7 +957,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           }
           return host_faces_.neighbor_data(f);
         },
-        boundary_correction_->valencia_correction(),
+        device_notices_, boundary_correction_->valencia_correction(),
         fixing_.equation_of_state());
     // The neighbors' data that the device interpolates, through pinned memory
     Parallel::parallel_for_on_node(

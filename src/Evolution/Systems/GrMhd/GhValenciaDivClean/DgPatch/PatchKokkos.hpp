@@ -285,10 +285,12 @@ class Patch {
 
   /// @{
   /// The patches that read the data of faces with this patch's elements from
-  /// device memory, and the buffer that the last `prepare_send()` wrote (see
-  /// `evolution::dg::dg_patch::DeviceFaceExchange`)
+  /// device memory (DG patches, see
+  /// `evolution::dg::dg_patch::DeviceFaceExchange`, and FD patches, see
+  /// `FdNeighborFaces`), in increasing order, and the buffer that the last
+  /// `prepare_send()` wrote
   const std::vector<size_t>& device_neighbor_patches() const {
-    return face_exchange_.neighbor_patches();
+    return device_neighbor_patches_;
   }
   size_t device_data_buffer() const { return device_data_buffer_; }
   /// @}
@@ -462,6 +464,7 @@ class Patch {
   evolution::dg::dg_patch::DeviceFaceExchange face_exchange_{};
   size_t device_data_buffer_ = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
+  std::vector<size_t> device_neighbor_patches_{};
   // The neighbors outside patches, as (slot, neighbor, the key of the data in
   // the neighbor's inbox)
   std::vector<std::tuple<size_t, ElementId<3>, DirectionalId<3>>>

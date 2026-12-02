@@ -26,10 +26,14 @@
 #include "Domain/InertialGeometryKokkos.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/Element.hpp"
+#include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/OrientationMap.hpp"
 #include "Domain/Structure/OrientationMapHelpers.hpp"
+#include "Domain/Structure/SegmentId.hpp"
 #include "Domain/Tags.hpp"
+#include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
@@ -309,6 +313,169 @@ void test_host_faces() {
       }
     }
   }
+}
+
+// With one element in an FD patch and one DG element per patch, the
+// faces with the FD neighbor send it their ghost data with their packaged
+// data, and keep the ghost data it sends for the caller. With all patches in
+// the process, they exchange no messages with it.
+void test_fd_neighbor_faces() {
+  // A periodic brick of 2x2x2 elements in one block, so the FD neighbors are
+  // aligned
+  const domain::creators::Brick domain_creator{{{0.0, 0.0, 0.0}},
+                                               {{2.0, 2.0, 2.0}},
+                                               {{1, 1, 1}},
+                                               {{4, 4, 4}},
+                                               {{true, true, true}}};
+  const auto domain = domain_creator.create_domain();
+  const ElementId<3> fd_element{
+      0, {{SegmentId{1, 0}, SegmentId{1, 0}, SegmentId{1, 0}}}};
+  const PatchTable<3> patch_table{
+      domain.blocks(), domain_creator.initial_refinement_levels(),
+      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+        return PatchTable<3>::Kind{
+            .method = element.id() == fd_element
+                          ? evolution::patches::Method::FiniteDifference
+                          : evolution::patches::Method::DiscontinuousGalerkin,
+            .dg_mesh = domain::create_initial_mesh(
+                domain_creator.initial_extents(), element,
+                Spectral::Basis::Legendre, Spectral::Quadrature::GaussLobatto)};
+      },
+      1};
+  const size_t number_of_patches = patch_table.number_of_patches();
+  REQUIRE(number_of_patches == 8);
+  const Kokkos::DefaultExecutionSpace exec{};
+  const TimeStepId next_time_step_id{true, 0, Time{Slab{0.0, 1.0}, {1, 2}}};
+  size_t number_of_fd_faces = 0;
+  for (size_t patch = 0; patch < number_of_patches; ++patch) {
+    if (patch_table.method(patch) !=
+        evolution::patches::Method::DiscontinuousGalerkin) {
+      continue;
+    }
+    CAPTURE(patch);
+    const DgPatchElements elements{exec,
+                                   domain,
+                                   patch_table,
+                                   patch,
+                                   domain_creator.initial_refinement_levels(),
+                                   0.0,
+                                   ::domain::FunctionsOfTimeMap{}};
+    const Mesh<3>& mesh = elements.dg_mesh();
+    std::vector<std::pair<size_t, Direction<3>>> faces{};
+    std::vector<HostFaces::PackagedData> packaged{};
+    for (const auto& [slot, face] : elements.host_faces()) {
+      const Direction<3>& direction = elements.face_directions()[face];
+      faces.emplace_back(slot, direction);
+      packaged.emplace_back(
+          mesh.slice_away(direction.dimension()).number_of_grid_points(), 1.0);
+    }
+    const DataVector element_ghost_data{1.0, 2.0, 3.0};
+    const std::vector<gsl::span<const double>> ghost_data{
+        {element_ghost_data.data(), element_ghost_data.size()}};
+    for (const bool all_in_process : {false, true}) {
+      CAPTURE(all_in_process);
+      HostFaces host_faces{
+          domain,
+          patch_table,
+          elements.elements(),
+          mesh,
+          faces,
+          domain_creator.initial_extents(),
+          Spectral::Quadrature::GaussLobatto,
+          false,
+          std::vector<bool>(number_of_patches, all_in_process)};
+      std::vector<size_t> fd_faces{};
+      for (size_t f = 0; f < faces.size(); ++f) {
+        const auto& neighbors =
+            elements.elements()[faces[f].first].neighbors().at(faces[f].second);
+        const bool fd_neighbor = *neighbors.begin() == fd_element;
+        CHECK(host_faces.neighbor_is_fd(f) == fd_neighbor);
+        CHECK(host_faces.exchanged_on_device(f) ==
+              (fd_neighbor and all_in_process));
+        if (fd_neighbor) {
+          fd_faces.push_back(f);
+          CHECK(host_faces.corrections_from_exterior(f));
+        }
+      }
+      number_of_fd_faces += fd_faces.size();
+      // The messages to the FD neighbor hold the ghost data and the packaged
+      // data, unless the data is exchanged in device memory
+      const auto messages =
+          host_faces.messages(packaged, next_time_step_id, 2, ghost_data);
+      size_t messages_to_fd = 0;
+      for (const auto& message : messages) {
+        if (message.receiver == fd_element) {
+          ++messages_to_fd;
+          CHECK_FALSE(message.receiver_is_dg);
+          CHECK(message.data.ghost_cell_data == element_ghost_data);
+          CHECK(message.data.volume_mesh_ghost_cell_data == mesh);
+          CHECK(message.data.boundary_correction_data.has_value());
+        } else {
+          CHECK_FALSE(message.data.ghost_cell_data.has_value());
+        }
+      }
+      CHECK(messages_to_fd == (all_in_process ? 0 : fd_faces.size()));
+      CHECK(messages.size() ==
+            faces.size() - (all_in_process ? fd_faces.size() : 0));
+      if (fd_faces.empty()) {
+        continue;
+      }
+      if (not all_in_process) {
+        CHECK_THROWS_WITH(
+            host_faces.messages(packaged, next_time_step_id, 2),
+            Catch::Matchers::ContainsSubstring("No ghost data for the FD"));
+      }
+
+      // The neighbors' messages: the FD neighbor's ghost cells (unless they
+      // are exchanged in device memory) and the others' packaged data
+      HostFaces::Messages received{};
+      for (size_t f = 0; f < faces.size(); ++f) {
+        const auto& [slot, direction] = faces[f];
+        const ElementId<3>& receiver = elements.elements()[slot].id();
+        const ElementId<3>& neighbor =
+            *elements.elements()[slot].neighbors().at(direction).begin();
+        evolution::dg::BoundaryData<3> data{};
+        data.volume_mesh = mesh;
+        data.volume_mesh_ghost_cell_data = mesh;
+        data.validity_range = next_time_step_id;
+        data.integration_order = 2;
+        if (host_faces.neighbor_is_fd(f)) {
+          if (all_in_process) {
+            continue;
+          }
+          data.ghost_cell_data = DataVector{static_cast<double>(f), 5.0};
+        } else {
+          data.boundary_correction_mesh =
+              mesh.slice_away(direction.dimension());
+          data.boundary_correction_data =
+              DataVector{3 * packaged[f].number_of_grid_points(), 1.0};
+        }
+        received.emplace_back(receiver, DirectionalId<3>{direction, neighbor},
+                              std::move(data));
+      }
+      CHECK(host_faces.received_all(received));
+      host_faces.receive(std::move(received));
+      for (const size_t f : fd_faces) {
+        if (not all_in_process) {
+          CHECK(host_faces.neighbor_data(f) ==
+                DataVector{static_cast<double>(f), 5.0});
+        }
+      }
+      // The caller reconstructs the FD neighbors' data on the faces
+      std::vector<HostFaces::PackagedData> exterior(faces.size());
+      host_faces.exterior_data(make_not_null(&exterior));
+      for (const size_t f : fd_faces) {
+        CHECK(exterior[f].number_of_grid_points() == 0);
+      }
+      std::vector<HostFaces::Corrections> corrections{};
+      CHECK_THROWS_WITH(
+          host_faces.boundary_corrections(make_not_null(&corrections), packaged,
+                                          DifferenceCorrection{}, true),
+          Catch::Matchers::ContainsSubstring(
+              "is interpolated or reconstructed by the caller"));
+    }
+  }
+  CHECK(number_of_fd_faces > 0);
 }
 
 // The packaged data of the faces of the elements of a patch, scaled by
@@ -981,6 +1148,7 @@ void test_interpolated_faces() {
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
   test_device_faces();
   test_host_faces();
+  test_fd_neighbor_faces();
   test_exchanged_faces();
   test_exchanged_projected_faces();
   test_host_geometry();

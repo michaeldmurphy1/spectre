@@ -37,6 +37,10 @@ struct DeviceOutbox {
   std::array<Kokkos::View<double*>, 2> buffers{};
   /// The offset and size of the data of each face in the buffers
   std::unordered_map<DirectionalId<3>, std::pair<size_t, size_t>> faces{};
+  /// For faces whose data is at some of the points of the reader's face (e.g.
+  /// interpolated to them across a non-conforming interface), those points,
+  /// in the order of the data
+  std::unordered_map<DirectionalId<3>, std::vector<size_t>> points{};
 };
 
 /// Publish the `outbox` of the `patch` with the `name` in the process, for

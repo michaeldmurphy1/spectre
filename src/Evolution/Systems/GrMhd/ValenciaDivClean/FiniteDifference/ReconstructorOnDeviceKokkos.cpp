@@ -58,11 +58,11 @@ constexpr size_t number_of_reconstructed_variables =
     Variables<reconstructed_face_tags>::number_of_independent_components;
 
 // The variables in [`begin`, `end`) of the `views`
-template <typename View>
-std::array<View, 3> variable_range(const std::array<View, 3>& views,
-                                   const size_t begin, const size_t end) {
-  std::array<View, 3> result{};
-  for (size_t d = 0; d < 3; ++d) {
+template <typename View, size_t Dim>
+std::array<View, Dim> variable_range(const std::array<View, Dim>& views,
+                                     const size_t begin, const size_t end) {
+  std::array<View, Dim> result{};
+  for (size_t d = 0; d < Dim; ++d) {
     gsl::at(result, d) = Kokkos::subview(
         gsl::at(views, d), Kokkos::ALL(), Kokkos::make_pair(begin, end),
         Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL());
@@ -109,14 +109,15 @@ ReconstructorOnDevice::ReconstructorOnDevice(
       eight_to_the_alpha_9_(eight_to_the_alpha_9),
       reconstruct_rho_times_temperature_(reconstruct_rho_times_temperature) {}
 
+template <size_t Dim>
 void ReconstructorOnDevice::reconstruct(
     const Kokkos::DefaultExecutionSpace& exec,
-    const std::array<::fd::device::StridedVolumeView, 3>&
+    const std::array<::fd::device::StridedVolumeView, Dim>&
         upper_side_of_face_vars,
-    const std::array<::fd::device::StridedVolumeView, 3>&
+    const std::array<::fd::device::StridedVolumeView, Dim>&
         lower_side_of_face_vars,
     const ::fd::device::SplitVolumeView& ghost_variables,
-    const Index<3>& volume_extents) {
+    const Index<Dim>& volume_extents) {
   ASSERT(ghost_variables.padded.extent(1) >= number_of_reconstructed_variables,
          "The padded ghost variables have "
              << ghost_variables.padded.extent(1)
@@ -148,12 +149,17 @@ void ReconstructorOnDevice::reconstruct(
     const auto& rho_times_temperature = rho_times_temperature_;
     // The edges and corners of the padded data aren't set (they are signaling
     // NaNs with `SPECTRE_NAN_INIT`) and aren't used, so skip them. The cells
-    // of the elements are read from the interior.
+    // of the elements are read from the interior. Unused dimensions (of
+    // extent 1) aren't padded.
     const size_t ghost_width =
         ::fd::device::detail::ghost_width(padded, volume_extents);
-    const Kokkos::Array<size_t, 3> interior_end{
-        ghost_width + volume_extents[2], ghost_width + volume_extents[1],
-        ghost_width + volume_extents[0]};
+    // The padding and the end of the interior in the z, y and x indices
+    Kokkos::Array<size_t, 3> padding{};
+    Kokkos::Array<size_t, 3> interior_end{};
+    for (size_t d = 0; d < 3; ++d) {
+      padding[2 - d] = d < Dim ? ghost_width : 0;
+      interior_end[2 - d] = padding[2 - d] + (d < Dim ? volume_extents[d] : 1);
+    }
     Kokkos::parallel_for(
         "grmhd::ValenciaDivClean::fd::ReconstructorOnDevice::"
         "rho_times_temperature",
@@ -167,16 +173,16 @@ void ReconstructorOnDevice::reconstruct(
                                         padded.extent(3), padded.extent(4)}),
         KOKKOS_LAMBDA(const size_t e, const size_t k, const size_t j,
                       const size_t i) {
-          const bool k_outside = k < ghost_width or k >= interior_end[0];
-          const bool j_outside = j < ghost_width or j >= interior_end[1];
-          const bool i_outside = i < ghost_width or i >= interior_end[2];
+          const bool k_outside = k < padding[0] or k >= interior_end[0];
+          const bool j_outside = j < padding[1] or j >= interior_end[1];
+          const bool i_outside = i < padding[2] or i >= interior_end[2];
           const size_t outside = static_cast<size_t>(k_outside) +
                                  static_cast<size_t>(j_outside) +
                                  static_cast<size_t>(i_outside);
           if (outside == 0) {
-            const size_t k0 = k - ghost_width;
-            const size_t j0 = j - ghost_width;
-            const size_t i0 = i - ghost_width;
+            const size_t k0 = k - padding[0];
+            const size_t j0 = j - padding[1];
+            const size_t i0 = i - padding[2];
             rho_times_temperature(e, 0, k, j, i) =
                 interior(e, temperature_index, k0, j0, i0) *
                 interior(e, rest_mass_density_index, k0, j0, i0);
@@ -235,7 +241,7 @@ void ReconstructorOnDevice::reconstruct(
 
   if (reconstruct_rho_times_temperature_) {
     // Divide by the reconstructed rest mass density, as the host does
-    for (size_t d = 0; d < 3; ++d) {
+    for (size_t d = 0; d < Dim; ++d) {
       for (const auto& face_vars : {gsl::at(upper_side_of_face_vars, d),
                                     gsl::at(lower_side_of_face_vars, d)}) {
         Kokkos::parallel_for(
@@ -257,5 +263,22 @@ void ReconstructorOnDevice::reconstruct(
     }
   }
 }
+
+template void ReconstructorOnDevice::reconstruct(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::array<::fd::device::StridedVolumeView, 1>&
+        upper_side_of_face_vars,
+    const std::array<::fd::device::StridedVolumeView, 1>&
+        lower_side_of_face_vars,
+    const ::fd::device::SplitVolumeView& ghost_variables,
+    const Index<1>& volume_extents);
+template void ReconstructorOnDevice::reconstruct(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::array<::fd::device::StridedVolumeView, 3>&
+        upper_side_of_face_vars,
+    const std::array<::fd::device::StridedVolumeView, 3>&
+        lower_side_of_face_vars,
+    const ::fd::device::SplitVolumeView& ghost_variables,
+    const Index<3>& volume_extents);
 }  // namespace grmhd::ValenciaDivClean::fd
 #endif  // SPECTRE_KOKKOS

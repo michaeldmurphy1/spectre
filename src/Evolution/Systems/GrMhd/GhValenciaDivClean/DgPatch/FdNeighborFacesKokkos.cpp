@@ -6,33 +6,36 @@
 #ifdef SPECTRE_KOKKOS
 #include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
-#include "DataStructures/ApplyMatrices.hpp"
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Index.hpp"
 #include "DataStructures/Matrix.hpp"
-#include "DataStructures/Tensor/Slice.hpp"
+#include "DataStructures/Tensor/AtIndex.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Structure/Direction.hpp"
-#include "Domain/Structure/DirectionalId.hpp"
-#include "Domain/Structure/DirectionalIdMap.hpp"
-#include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/Side.hpp"
-#include "Evolution/DgSubcell/GhostData.hpp"
 #include "Evolution/DgSubcell/Matrices.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
 #include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
-#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/NeighborPackagedData.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.tpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/SpacetimeOnFacesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/PrimitiveGhostData.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Tags.hpp"
-#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/OnDeviceKokkos.hpp"
+#include "NumericalAlgorithms/FiniteDifference/UnlimitedKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
@@ -41,10 +44,74 @@
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
-#include "Utilities/MakeArray.hpp"
+#include "Utilities/Literals.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
 namespace {
+using ghost_variables_tags =
+    subcell::PrimitiveGhostVariables::ghost_variables_tag_list;
+constexpr size_t number_of_ghost_variables =
+    Variables<ghost_variables_tags>::number_of_independent_components;
+constexpr size_t number_of_hydro_ghost_variables =
+    Variables<ValenciaDivClean::fd::reconstructed_face_tags>::
+        number_of_independent_components;
+static_assert(
+    std::is_same_v<ghost_variables_tags,
+                   tmpl::append<ValenciaDivClean::fd::reconstructed_face_tags,
+                                subcell::gh_tags_on_device>>,
+    "The ghost variables are the hydro variables and then the GH variables");
+static_assert(std::is_same_v<tmpl::front<subcell::evolved_tags_on_device>,
+                             tmpl::front<subcell::gh_tags_on_device>>,
+              "The GH variables come first in the evolved variables");
+
+// The index of the first component of `Tag` in the `Tags`
+template <typename Tag, typename... Tags>
+constexpr size_t first_component(tmpl::list<Tags...> /*meta*/) {
+  static_assert((std::is_same_v<Tag, Tags> or ...), "The tag isn't listed");
+  size_t result = 0;
+  bool found = false;
+  ((found = found or std::is_same_v<Tag, Tags>,
+    result += found ? 0 : Tags::type::size()),
+   ...);
+  return result;
+}
+
+// The components of the primitive variables that the hydro ghost variables
+// are made of
+using primitive_tags = hydro::grmhd_tags<DataVector>;
+constexpr size_t rest_mass_density_component =
+    first_component<hydro::Tags::RestMassDensity<DataVector>>(primitive_tags{});
+constexpr size_t electron_fraction_component =
+    first_component<hydro::Tags::ElectronFraction<DataVector>>(
+        primitive_tags{});
+constexpr size_t temperature_component =
+    first_component<hydro::Tags::Temperature<DataVector>>(primitive_tags{});
+constexpr size_t spatial_velocity_component =
+    first_component<hydro::Tags::SpatialVelocity<DataVector, 3>>(
+        primitive_tags{});
+constexpr size_t lorentz_factor_component =
+    first_component<hydro::Tags::LorentzFactor<DataVector>>(primitive_tags{});
+constexpr size_t magnetic_field_component =
+    first_component<hydro::Tags::MagneticField<DataVector, 3>>(
+        primitive_tags{});
+constexpr size_t divergence_cleaning_field_component =
+    first_component<hydro::Tags::DivergenceCleaningField<DataVector>>(
+        primitive_tags{});
+static_assert(
+    std::is_same_v<
+        ValenciaDivClean::fd::reconstructed_face_tags,
+        tmpl::list<
+            hydro::Tags::RestMassDensity<DataVector>,
+            hydro::Tags::ElectronFraction<DataVector>,
+            hydro::Tags::Temperature<DataVector>,
+            hydro::Tags::LorentzFactorTimesSpatialVelocity<DataVector, 3>,
+            hydro::Tags::MagneticField<DataVector, 3>,
+            hydro::Tags::DivergenceCleaningField<DataVector>>>,
+    "Update the hydro ghost variables of the lines");
+
+template <typename Tag>
+using Batch = typename ::Tags::BatchView<Tag>::type;
+
 Kokkos::View<size_t*> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                 const std::vector<size_t>& values,
                                 const std::string& name) {
@@ -56,30 +123,368 @@ Kokkos::View<size_t*> to_device(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::deep_copy(exec, result, host);
   return result;
 }
+
+// The points of data with `extents` next to the faces in the direction with
+// `dimension`: the point with index `index` in the `dimension` at the face
+// point `p` (whose dimensions are the other two in order)
+struct FacePoints {
+  Kokkos::Array<size_t, 3> extents{};
+  size_t dimension = 0;
+  // The first and second dimensions of the faces
+  size_t first = 0;
+  size_t second = 0;
+
+  KOKKOS_FUNCTION size_t operator()(const size_t p, const size_t index) const {
+    Kokkos::Array<size_t, 3> point{};
+    point[dimension] = index;
+    point[first] = p % extents[first];
+    point[second] = p / extents[first];
+    return point[0] + extents[0] * (point[1] + extents[1] * point[2]);
+  }
+};
+
+FacePoints face_points(const Index<3>& extents, const size_t dimension) {
+  return {.extents = {extents[0], extents[1], extents[2]},
+          .dimension = dimension,
+          .first = dimension == 0 ? 1_st : 0_st,
+          .second = dimension == 2 ? 1_st : 2_st};
+}
+
+// Fill the lines of cells through the faces: the neighbor's cell next to the
+// face is the cell of the line, and the ghost zones of the line are the
+// element's subcells (the slab) on one side and the neighbor's other cells (the
+// `ghost_cells`, the farthest one repeated, which isn't read for the values on
+// the face) on the other, as `fd::reconstruction::reconstruct_neighbor` reads
+// them
+void fill_lines(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const ::fd::device::VolumeView& padded_lines,
+    const ::fd::device::VolumeView& line_cells,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& slab_spacetime,
+    const Kokkos::View<const double***, Kokkos::LayoutLeft>& slab_primitives,
+    const Kokkos::View<const double*>& ghost_cells,
+    const FacePoints& slab_points, const size_t face_points,
+    const size_t ghost_zone_size, const bool upper) {
+  const size_t width = padded_lines.extent(4);
+  const auto padding = static_cast<int>(ghost_zone_size);
+  const size_t ghost_points = slab_spacetime.extent(0);
+  Kokkos::parallel_for(
+      "GhValenciaDivClean::dg_patch::FdNeighborFaces::fill_lines",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {padded_lines.extent(0), number_of_ghost_variables, width}),
+      KOKKOS_LAMBDA(const size_t line, const size_t variable,
+                    const size_t cell) {
+        const size_t k = line / face_points;
+        const size_t p = line % face_points;
+        // The position along the line, 0 at the neighbor's cell next to the
+        // face
+        const int position = static_cast<int>(cell) - padding;
+        const bool in_element = upper ? position < 0 : position > 0;
+        double value = 0.0;
+        if (in_element) {
+          // The subcells next to the face are the last or the first of the
+          // slab
+          const auto index =
+              static_cast<size_t>(upper ? padding + position : position - 1);
+          const size_t i = slab_points(p, index);
+          if (variable >= number_of_hydro_ghost_variables) {
+            value = slab_spacetime(
+                i, variable - number_of_hydro_ghost_variables, k);
+          } else if (variable == 0) {
+            value = slab_primitives(i, rest_mass_density_component, k);
+          } else if (variable == 1) {
+            value = slab_primitives(i, electron_fraction_component, k);
+          } else if (variable == 2) {
+            value = slab_primitives(i, temperature_component, k);
+          } else if (variable < 6) {
+            // W v^i, as `PrimitiveGhostVariables`
+            value = slab_primitives(
+                        i, spatial_velocity_component + variable - 3, k) *
+                    slab_primitives(i, lorentz_factor_component, k);
+          } else if (variable < 9) {
+            value =
+                slab_primitives(i, magnetic_field_component + variable - 6, k);
+          } else {
+            value = slab_primitives(i, divergence_cleaning_field_component, k);
+          }
+        } else {
+          // The neighbor's cells, in the frame of the element
+          const int last = padding - 1;
+          const int index = upper ? Kokkos::min(position, last)
+                                  : Kokkos::max(last + position, 0);
+          value = ghost_cells(k * number_of_ghost_variables * ghost_points +
+                              variable * ghost_points +
+                              slab_points(p, static_cast<size_t>(index)));
+        }
+        if (position == 0) {
+          line_cells(line, variable, 0, 0, 0) = value;
+        } else {
+          padded_lines(line, variable, 0, 0, cell) = value;
+        }
+      });
+}
+
+// Copy the values on the neighbor's side of the faces from the faces of the
+// lines into the batches on the subcell faces
+void extract_neighbor_side(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& reconstructed,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& reconstructed_spacetime,
+    const ::fd::device::VolumeView& upper_side_of_line_faces,
+    const ::fd::device::VolumeView& lower_side_of_line_faces,
+    const size_t face_points, const bool upper) {
+  Kokkos::parallel_for(
+      "GhValenciaDivClean::dg_patch::FdNeighborFaces::extract_neighbor_side",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<2>>(
+          exec, {0, 0},
+          {upper_side_of_line_faces.extent(0), number_of_ghost_variables}),
+      KOKKOS_LAMBDA(const size_t line, const size_t variable) {
+        const size_t k = line / face_points;
+        const size_t p = line % face_points;
+        // The neighbor is above an upper face, so its side is the upper side
+        // of the lower face of its cell, and vice versa
+        const double value =
+            upper ? upper_side_of_line_faces(line, variable, 0, 0, 0)
+                  : lower_side_of_line_faces(line, variable, 0, 0, 1);
+        if (variable < number_of_hydro_ghost_variables) {
+          reconstructed(p, variable, k) = value;
+        } else {
+          reconstructed_spacetime(p, variable - number_of_hydro_ghost_variables,
+                                  k) = value;
+        }
+      });
+}
+
+// The unlimited reconstruction of the GH variables along the `lines`, of the
+// `degree` of the spacetime reconstruction of the reconstructor
+void reconstruct_spacetime(const Kokkos::DefaultExecutionSpace& exec,
+                           const size_t degree,
+                           const ::fd::device::StridedVolumeView& upper,
+                           const ::fd::device::StridedVolumeView& lower,
+                           const ::fd::device::SplitVolumeView& lines) {
+  const std::array<::fd::device::StridedVolumeView, 1> upper_faces{{upper}};
+  const std::array<::fd::device::StridedVolumeView, 1> lower_faces{{lower}};
+  const Index<1> extents{1};
+  switch (degree) {
+    case 2:
+      ::fd::device::unlimited<2>(exec, upper_faces, lower_faces, lines,
+                                 extents);
+      break;
+    case 4:
+      ::fd::device::unlimited<4>(exec, upper_faces, lower_faces, lines,
+                                 extents);
+      break;
+    case 6:
+      ::fd::device::unlimited<6>(exec, upper_faces, lower_faces, lines,
+                                 extents);
+      break;
+    case 8:
+      ::fd::device::unlimited<8>(exec, upper_faces, lower_faces, lines,
+                                 extents);
+      break;
+    default:
+      ERROR("Unsupported degree of the spacetime reconstruction: " << degree);
+  }
+}
+
+// The tensors at a point of the batch views of the `Tags`, in a tuple
+template <typename... Tags, typename Views>
+KOKKOS_FUNCTION auto tensors_at(tmpl::list<Tags...> /*meta*/,
+                                const Views& views, const size_t i,
+                                const size_t e) {
+  return [&]<size_t... Is>(std::index_sequence<Is...> /*meta*/) {
+    return std::tuple{make_at_index(std::get<Is>(views), i, e)...};
+  }(std::make_index_sequence<sizeof...(Tags)>{});
+}
+
+// The `UpwindPenalty` packaged data on the subcell faces, with the normal of
+// the neighbor's side as `subcell::NeighborPackagedData` computes it on the
+// host: the negated `conormal` (the projected unit normal of the element)
+// normalized with the reconstructed inverse spatial metric
+void gh_package_data(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<
+        BatchedVariables<FdNeighborFaces::gh_packaged_data_tags>*>
+        packaged_data,
+    const BatchedVariables<subcell::gh_tags_on_device>& spacetime,
+    const BatchedVariables<ValenciaDivClean::fd::reconstruction_face_tags>&
+        faces,
+    const BatchedVariables<FdNeighborFaces::face_gamma_tags>& gammas,
+    const Batch<evolution::dg::Tags::NormalCovector<3>>& conormal,
+    const std::optional<Batch<domain::Tags::MeshVelocityTensor<3>>>&
+        mesh_velocity) {
+  using UpwindPenalty = gh::BoundaryCorrections::UpwindPenalty<3>;
+  using packaged_tags = FdNeighborFaces::gh_packaged_data_tags;
+  const auto spacetime_metric =
+      get<::Tags::BatchView<gr::Tags::SpacetimeMetric<DataVector, 3>>>(
+          spacetime);
+  const auto pi =
+      get<::Tags::BatchView<gh::Tags::Pi<DataVector, 3>>>(spacetime);
+  const auto phi =
+      get<::Tags::BatchView<gh::Tags::Phi<DataVector, 3>>>(spacetime);
+  const auto gamma1 =
+      get<::Tags::BatchView<gh::Tags::ConstraintGamma1>>(gammas);
+  const auto gamma2 =
+      get<::Tags::BatchView<gh::Tags::ConstraintGamma2>>(gammas);
+  const auto lapse = get<::Tags::BatchView<gr::Tags::Lapse<DataVector>>>(faces);
+  const auto shift =
+      get<::Tags::BatchView<gr::Tags::Shift<DataVector, 3>>>(faces);
+  const auto inverse_spatial_metric =
+      get<::Tags::BatchView<gr::Tags::InverseSpatialMetric<DataVector, 3>>>(
+          faces);
+  const bool moving = mesh_velocity.has_value();
+  // Not read if the mesh doesn't move
+  const auto velocity_of_mesh =
+      moving ? *mesh_velocity : Batch<domain::Tags::MeshVelocityTensor<3>>{};
+  const auto packaged = [&]<typename... Tags>(tmpl::list<Tags...> /*meta*/) {
+    return std::tuple{get<::Tags::BatchView<Tags>>(*packaged_data)...};
+  }(packaged_tags{});
+  Kokkos::parallel_for(
+      "GhValenciaDivClean::dg_patch::FdNeighborFaces::gh_package_data",
+      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<2>>(
+          exec, {0, 0},
+          {packaged_data->number_of_grid_points(),
+           packaged_data->number_of_elements()}),
+      KOKKOS_LAMBDA(const size_t f, const size_t e) {
+        // As `NeighborPackagedData`
+        tnsr::i<double, 3> covector = make_at_index(conormal, f, e);
+        for (size_t i = 0; i < 3; ++i) {
+          covector.get(i) *= -1.0;
+        }
+        const auto inverse_metric = make_at_index(inverse_spatial_metric, f, e);
+        double magnitude_squared = 0.0;
+        for (size_t i = 0; i < 3; ++i) {
+          for (size_t j = 0; j < 3; ++j) {
+            magnitude_squared +=
+                inverse_metric.get(i, j) * covector.get(i) * covector.get(j);
+          }
+        }
+        const double magnitude = sqrt(magnitude_squared);
+        for (size_t i = 0; i < 3; ++i) {
+          covector.get(i) /= magnitude;
+        }
+        tnsr::I<double, 3> vector{};
+        for (size_t i = 0; i < 3; ++i) {
+          vector.get(i) = covector.get(0) * inverse_metric.get(i, 0) +
+                          covector.get(1) * inverse_metric.get(i, 1) +
+                          covector.get(2) * inverse_metric.get(i, 2);
+        }
+        Scalar<double> normal_dot_mesh_velocity{};
+        if (moving) {
+          const auto velocity = make_at_index(velocity_of_mesh, f, e);
+          get(normal_dot_mesh_velocity) = get<0>(velocity) * get<0>(covector);
+          for (size_t i = 1; i < 3; ++i) {
+            get(normal_dot_mesh_velocity) += velocity.get(i) * covector.get(i);
+          }
+        }
+        auto fields = tensors_at(packaged_tags{}, packaged, f, e);
+        std::apply(
+            [&](auto&... field) {
+              UpwindPenalty::dg_package_data_impl(
+                  make_not_null(&field)...,
+                  make_at_index(spacetime_metric, f, e),
+                  make_at_index(pi, f, e), make_at_index(phi, f, e),
+                  make_at_index(gamma1, f, e), make_at_index(gamma2, f, e),
+                  make_at_index(lapse, f, e), make_at_index(shift, f, e),
+                  covector, vector,
+                  moving ? &normal_dot_mesh_velocity : nullptr);
+            },
+            fields);
+        [&]<size_t... Is>(std::index_sequence<Is...> /*meta*/) {
+          const auto write = [f, e](const auto& batch, const auto& value) {
+            for (size_t c = 0; c < value.size(); ++c) {
+              batch[c](f, e) = value[c];
+            }
+          };
+          (write(std::get<Is>(packaged), std::get<Is>(fields)), ...);
+        }(std::make_index_sequence<tmpl::size<packaged_tags>::value>{});
+      });
+}
+
+// The 1D projection from a DG mesh to all its subcells, or to the
+// `ghost_zone_size` subcells next to the `side`
+Matrix projection_to_subcells(const Mesh<1>& dg_mesh,
+                              const size_t number_of_subcells,
+                              const std::optional<size_t>& ghost_zone_size = {},
+                              const Side side = Side::Lower) {
+  const Matrix& full = evolution::dg::subcell::fd::projection_matrix(
+      dg_mesh, number_of_subcells, Spectral::Quadrature::CellCentered,
+      Spectral::Parity::Even);
+  if (not ghost_zone_size.has_value()) {
+    return full;
+  }
+  const size_t first_row =
+      side == Side::Lower ? 0 : number_of_subcells - *ghost_zone_size;
+  Matrix result(*ghost_zone_size, full.columns());
+  for (size_t row = 0; row < *ghost_zone_size; ++row) {
+    for (size_t column = 0; column < full.columns(); ++column) {
+      result(row, column) = full(first_row + row, column);
+    }
+  }
+  return result;
+}
+
+// The matrix that slices data with `number_of_points` points in one dimension
+// to the point on the `side`
+Matrix slice_to_face(const size_t number_of_points, const Side side) {
+  Matrix result(1, number_of_points, 0.0);
+  result(0, side == Side::Lower ? 0 : number_of_points - 1) = 1.0;
+  return result;
+}
+
+// The components [`first`, `first + count`)
+std::vector<size_t> components(const size_t first, const size_t count) {
+  std::vector<size_t> result(count);
+  for (size_t i = 0; i < count; ++i) {
+    result[i] = first + i;
+  }
+  return result;
+}
+
+template <typename Tags>
+constexpr size_t number_of_components() {
+  return Variables<Tags>::number_of_independent_components;
+}
 }  // namespace
 
 FdNeighborFaces::FdNeighborFaces(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const evolution::dg::dg_patch::DgPatchElements& elements,
+    const Kokkos::DefaultExecutionSpace& exec, const Mesh<3>& dg_mesh,
+    const std::vector<Element<3>>& elements,
+    const std::vector<Direction<3>>& face_directions,
     const std::vector<Face>& faces, const size_t number_of_rdmp_values,
     const Reconstructor& reconstructor,
     const evolution::dg::subcell::fd::ReconstructionMethod
         reconstruction_method,
     const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere)
-    : dg_mesh_(elements.dg_mesh()),
-      elements_(elements.elements()),
+    : dg_mesh_(dg_mesh),
+      subcell_extents_(evolution::dg::subcell::fd::mesh(dg_mesh_).extents()),
+      elements_(elements),
+      face_directions_(face_directions),
       number_of_rdmp_values_(number_of_rdmp_values),
-      reconstructor_(reconstructor.get_clone()),
-      reconstruction_method_(reconstruction_method),
-      fix_to_atmosphere_(fix_to_atmosphere),
-      face_directions_(elements.face_directions()),
       faces_(faces) {
   if (faces_.empty()) {
     return;
   }
+  if (reconstruction_method !=
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim) {
+    ERROR(
+        "DG patches with FD neighbors only support the DimByDim "
+        "reconstruction from the subcells to the DG grid, but got "
+        << reconstruction_method);
+  }
+  ghost_zone_size_ = reconstructor.ghost_zone_size();
+  spacetime_reconstruction_degree_ =
+      subcell::spacetime_reconstruction_degree(reconstructor);
+  hydro_reconstructor_ = subcell::hydro_reconstructor_on_device(reconstructor);
+  if (subcell::fix_neighbor_states_to_atmosphere(reconstructor)) {
+    fix_to_atmosphere_ = fix_to_atmosphere.device_view();
+  }
+  status_ = decltype(status_){exec};
   const size_t number_of_points = dg_mesh_.number_of_grid_points();
   std::vector<std::optional<size_t>> index_of_slot(elements_.size());
   std::vector<std::vector<size_t>> slots_in_direction(face_directions_.size());
+  in_direction_.resize(face_directions_.size());
   for (size_t i = 0; i < faces_.size(); ++i) {
     const Face& face = faces_[i];
     if (face.slot >= elements_.size() or face.face >= face_directions_.size()) {
@@ -91,68 +496,147 @@ FdNeighborFaces::FdNeighborFaces(
     if (not index_of_slot[face.slot].has_value()) {
       index_of_slot[face.slot] = host_slots_.size();
       host_slots_.push_back(face.slot);
-      faces_of_slot_.emplace_back();
     }
-    faces_of_slot_[*index_of_slot[face.slot]].push_back(i);
-    index_in_direction_.push_back(slots_in_direction[face.face].size());
+    in_direction_[face.face].faces.push_back(i);
     slots_in_direction[face.face].push_back(face.slot);
   }
   slots_ = to_device(exec, host_slots_, "DG patch FD neighbor slots");
-  const size_t number_of_slots = host_slots_.size();
   evolved_ = BatchedVariables<subcell::evolved_tags_on_device, PinnedSpace>{
-      exec, number_of_points, number_of_slots};
+      exec, number_of_points, host_slots_.size()};
   primitives_ = BatchedVariables<hydro::grmhd_tags<DataVector>, PinnedSpace>{
-      exec, number_of_points, number_of_slots};
-  gammas_ = BatchedVariables<VolumeTermsOnDevice::gamma_tags, PinnedSpace>{
-      exec, number_of_points, number_of_slots};
-  geometry_ = BatchedVariables<geometry_tags, PinnedSpace>{
-      exec, number_of_points, number_of_slots};
+      exec, number_of_points, host_slots_.size()};
+  ghost_data_.resize(host_slots_.size());
+  ghost_data_by_slot_.resize(elements_.size());
+
+  constexpr size_t mesh_velocity_component =
+      first_component<domain::Tags::MeshVelocityTensor<3>>(geometry_tags{});
+  constexpr size_t normal_covector_component =
+      first_component<evolution::dg::Tags::NormalCovector<3>>(
+          face_normal_tags{});
   for (size_t face = 0; face < face_directions_.size(); ++face) {
-    if (slots_in_direction[face].empty()) {
-      slots_in_direction_.emplace_back();
-      normals_.emplace_back();
+    InDirection& in_direction = in_direction_[face];
+    const size_t number_of_faces = in_direction.faces.size();
+    if (number_of_faces == 0) {
       continue;
     }
-    slots_in_direction_.push_back(to_device(exec, slots_in_direction[face],
-                                            "DG patch FD neighbor faces"));
-    normals_.emplace_back(
-        exec,
-        dg_mesh_.slice_away(face_directions_[face].dimension())
-            .number_of_grid_points(),
-        slots_in_direction[face].size());
-  }
-  // For each face direction, the projection to the subcells next to the face
-  // in the normal dimension (the rows of the projection to all subcells), and
-  // the subcell mesh of those cells
-  const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(dg_mesh_);
-  const size_t ghost_zone_size = reconstructor_->ghost_zone_size();
-  for (const Direction<3>& direction : face_directions_) {
+    const Direction<3>& direction = face_directions_[face];
     const size_t dimension = direction.dimension();
-    const size_t number_of_subcells = subcell_mesh.extents(dimension);
-    if (ghost_zone_size > number_of_subcells) {
-      ERROR("The ghost zone size " << ghost_zone_size << " exceeds the "
-                                   << number_of_subcells << " subcells");
-    }
-    const Matrix& full = evolution::dg::subcell::fd::projection_matrix(
-        dg_mesh_.slice_through(dimension), number_of_subcells,
-        Spectral::Quadrature::CellCentered, Spectral::Parity::Even);
-    const size_t first_row = direction.side() == Side::Lower
-                                 ? 0
-                                 : number_of_subcells - ghost_zone_size;
-    Matrix& slab =
-        slab_projections_.emplace_back(ghost_zone_size, full.columns());
-    for (size_t row = 0; row < ghost_zone_size; ++row) {
-      for (size_t column = 0; column < full.columns(); ++column) {
-        slab(row, column) = full(first_row + row, column);
+    in_direction.slots =
+        to_device(exec, slots_in_direction[face], "DG patch FD neighbor faces");
+    // The operators, with the dimensions of the faces in order
+    std::array<Matrix, 3> to_slab{};
+    std::array<Matrix, 3> to_face{};
+    std::array<Matrix, 3> face_to_face{};
+    std::array<Matrix, 3> to_dg_face{};
+    Index<3> dg_face_extents{};
+    Index<3> subcell_face_extents{};
+    size_t face_dimension = 0;
+    for (size_t d = 0; d < 3; ++d) {
+      if (d == dimension) {
+        gsl::at(to_slab, d) = projection_to_subcells(
+            dg_mesh_.slice_through(d), subcell_extents_[d], ghost_zone_size_,
+            direction.side());
+        gsl::at(to_face, d) =
+            slice_to_face(dg_mesh_.extents(d), direction.side());
+        continue;
       }
+      gsl::at(to_slab, d) = projection_to_subcells(dg_mesh_.slice_through(d),
+                                                   subcell_extents_[d]);
+      gsl::at(to_face, d) = gsl::at(to_slab, d);
+      gsl::at(face_to_face, face_dimension) = gsl::at(to_slab, d);
+      gsl::at(to_dg_face, face_dimension) =
+          evolution::dg::subcell::fd::reconstruction_matrix(
+              dg_mesh_.slice_through(d), Index<1>{subcell_extents_[d]});
+      dg_face_extents[face_dimension] = dg_mesh_.extents(d);
+      subcell_face_extents[face_dimension] = subcell_extents_[d];
+      ++face_dimension;
     }
-    Index<3> slab_extents = subcell_mesh.extents();
-    slab_extents[dimension] = ghost_zone_size;
-    slab_meshes_.emplace_back(slab_extents.indices(), subcell_mesh.basis(),
-                              subcell_mesh.quadrature());
+    dg_face_extents[2] = 1;
+    subcell_face_extents[2] = 1;
+    in_direction.slab_spacetime = DeviceApplyMatrices{
+        to_slab, dg_mesh_.extents(),
+        components(0, number_of_components<subcell::gh_tags_on_device>())};
+    in_direction.slab_primitives =
+        DeviceApplyMatrices{to_slab, dg_mesh_.extents()};
+    in_direction.face_gammas =
+        DeviceApplyMatrices{to_face,
+                            dg_mesh_.extents(),
+                            {first_component<gh::Tags::ConstraintGamma1>(
+                                 VolumeTermsOnDevice::gamma_tags{}),
+                             first_component<gh::Tags::ConstraintGamma2>(
+                                 VolumeTermsOnDevice::gamma_tags{})}};
+    in_direction.face_mesh_velocity = DeviceApplyMatrices{
+        to_face, dg_mesh_.extents(), components(mesh_velocity_component, 3)};
+    in_direction.face_normals =
+        DeviceApplyMatrices{face_to_face, dg_face_extents,
+                            components(normal_covector_component, 3)};
+    in_direction.to_dg_face =
+        DeviceApplyMatrices{to_dg_face, subcell_face_extents};
+    in_direction.hydro_reconstructor = hydro_reconstructor_;
+
+    const size_t slab_points =
+        in_direction.slab_spacetime.destination_extents().product();
+    const size_t dg_face_points = dg_face_extents.product();
+    const size_t subcell_face_points = subcell_face_extents.product();
+    in_direction.evolved = BatchedVariables<subcell::evolved_tags_on_device>{
+        exec, number_of_points, number_of_faces};
+    in_direction.primitives = BatchedVariables<hydro::grmhd_tags<DataVector>>{
+        exec, number_of_points, number_of_faces};
+    in_direction.gammas = BatchedVariables<VolumeTermsOnDevice::gamma_tags>{
+        exec, number_of_points, number_of_faces};
+    in_direction.geometry = BatchedVariables<geometry_tags>{
+        exec, number_of_points, number_of_faces};
+    in_direction.normals = BatchedVariables<face_normal_tags>{
+        exec, dg_face_points, number_of_faces};
+    in_direction.slab_spacetime_vars =
+        BatchedVariables<subcell::gh_tags_on_device>{exec, slab_points,
+                                                     number_of_faces};
+    in_direction.slab_primitive_vars =
+        BatchedVariables<hydro::grmhd_tags<DataVector>>{exec, slab_points,
+                                                        number_of_faces};
+    in_direction.gammas_on_faces = BatchedVariables<face_gamma_tags>{
+        exec, subcell_face_points, number_of_faces};
+    in_direction.mesh_velocity_on_faces =
+        BatchedVariables<face_mesh_velocity_tags>{exec, subcell_face_points,
+                                                  number_of_faces};
+    in_direction.conormal_on_faces = BatchedVariables<face_conormal_tags>{
+        exec, subcell_face_points, number_of_faces};
+    const size_t ghost_cells_size =
+        number_of_faces * number_of_ghost_variables * slab_points;
+    in_direction.host_ghost_cells = Kokkos::View<double*, PinnedSpace>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "DG patch FD neighbors' ghost cells"),
+        ghost_cells_size};
+    in_direction.ghost_cells = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "DG patch FD neighbors' ghost cells"),
+        ghost_cells_size};
+    const size_t number_of_lines = number_of_faces * subcell_face_points;
+    in_direction.padded_lines = ::fd::device::make_volume_view(
+        exec, "DG patch FD neighbor lines", number_of_lines,
+        number_of_ghost_variables, Index<1>{1}, ghost_zone_size_);
+    in_direction.line_cells = ::fd::device::make_volume_view(
+        exec, "DG patch FD neighbor line cells", number_of_lines,
+        number_of_ghost_variables, Index<1>{1});
+    in_direction.upper_side_of_line_faces = ::fd::device::make_volume_view(
+        exec, "DG patch FD neighbor line faces", number_of_lines,
+        number_of_ghost_variables, Index<1>{2});
+    in_direction.lower_side_of_line_faces = ::fd::device::make_volume_view(
+        exec, "DG patch FD neighbor line faces", number_of_lines,
+        number_of_ghost_variables, Index<1>{2});
+    in_direction.reconstructed =
+        BatchedVariables<ValenciaDivClean::fd::reconstruction_face_tags>{
+            exec, subcell_face_points, number_of_faces};
+    in_direction.reconstructed_spacetime =
+        BatchedVariables<subcell::gh_tags_on_device>{exec, subcell_face_points,
+                                                     number_of_faces};
+    in_direction.gh_packaged = BatchedVariables<gh_packaged_data_tags>{
+        exec, subcell_face_points, number_of_faces};
+    in_direction.hll_packaged = BatchedVariables<hll_packaged_data_tags>{
+        exec, subcell_face_points, number_of_faces};
+    in_direction.dg_packaged = BatchedVariables<packaged_data_tags>{
+        exec, dg_face_points, number_of_faces};
   }
-  ghost_data_.resize(number_of_slots);
-  ghost_data_by_slot_.resize(elements_.size());
   exec.fence("DG patch FD neighbor faces");
 }
 
@@ -160,7 +644,7 @@ void FdNeighborFaces::gather(
     const Kokkos::DefaultExecutionSpace& exec,
     const BatchedVariables<subcell::evolved_tags_on_device>& evolved_variables,
     const BatchedVariables<hydro::grmhd_tags<DataVector>>& primitives,
-    const VolumeTermsOnDevice& volume_terms,
+    const BatchedVariables<VolumeTermsOnDevice::gamma_tags>& gammas,
     const BatchedVariables<geometry_tags>& geometry, const bool mesh_is_moving,
     const std::vector<BatchedVariables<face_normal_tags>>& normals) {
   if (faces_.empty()) {
@@ -168,18 +652,43 @@ void FdNeighborFaces::gather(
   }
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::FdNeighborFaces::gather"};
+  using evolution::dg::dg_patch::gather_device_elements;
   using evolution::dg::dg_patch::gather_elements;
+  // For the ghost data
   gather_elements(exec, evolved_.view(), evolved_variables.view(), slots_);
   gather_elements(exec, primitives_.view(), primitives.view(), slots_);
-  gather_elements(exec, gammas_.view(), volume_terms.gammas().view(), slots_);
+  // The projections of the data of the elements
   mesh_is_moving_ = mesh_is_moving;
-  if (mesh_is_moving_) {
-    gather_elements(exec, geometry_.view(), geometry.view(), slots_);
-  }
   for (size_t face = 0; face < face_directions_.size(); ++face) {
-    if (slots_in_direction_[face].extent(0) > 0) {
-      gather_elements(exec, normals_[face].view(), normals[face].view(),
-                      slots_in_direction_[face]);
+    InDirection& in_direction = in_direction_[face];
+    if (in_direction.faces.empty()) {
+      continue;
+    }
+    const auto& slots = in_direction.slots;
+    gather_device_elements(exec, in_direction.evolved.view(),
+                           evolved_variables.view(), slots);
+    gather_device_elements(exec, in_direction.primitives.view(),
+                           primitives.view(), slots);
+    gather_device_elements(exec, in_direction.gammas.view(), gammas.view(),
+                           slots);
+    gather_device_elements(exec, in_direction.normals.view(),
+                           normals[face].view(), slots);
+    in_direction.slab_spacetime.apply(exec,
+                                      in_direction.slab_spacetime_vars.view(),
+                                      in_direction.evolved.view());
+    in_direction.slab_primitives.apply(exec,
+                                       in_direction.slab_primitive_vars.view(),
+                                       in_direction.primitives.view());
+    in_direction.face_gammas.apply(exec, in_direction.gammas_on_faces.view(),
+                                   in_direction.gammas.view());
+    in_direction.face_normals.apply(exec, in_direction.conormal_on_faces.view(),
+                                    in_direction.normals.view());
+    if (mesh_is_moving_) {
+      gather_device_elements(exec, in_direction.geometry.view(),
+                             geometry.view(), slots);
+      in_direction.face_mesh_velocity.apply(
+          exec, in_direction.mesh_velocity_on_faces.view(),
+          in_direction.geometry.view());
     }
   }
 }
@@ -209,133 +718,178 @@ const std::vector<gsl::span<const double>>& FdNeighborFaces::ghost_data() {
   return ghost_data_by_slot_;
 }
 
-void FdNeighborFaces::exterior_data(
-    const gsl::not_null<std::vector<HostFaces::PackagedData>*> exterior,
-    const HostFaces& host_faces,
-    const BoundaryCorrectionOnDevice& boundary_correction,
-    const EquationOfState& equation_of_state) {
+void FdNeighborFaces::reconstruct(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::function<const DataVector&(size_t)>& neighbor_data,
+    const Hll& hll, const EquationOfState& equation_of_state) {
   if (faces_.empty()) {
     return;
   }
   const Kokkos::Profiling::ScopedRegion region{
-      "GhValenciaDivClean::dg_patch::FdNeighborFaces::exterior_data"};
-  static_assert(
-      std::is_same_v<
-          HostFaces::PackagedData::tags_list,
-          typename BoundaryCorrectionOnDevice::dg_package_field_tags>,
-      "The reconstructed packaged data is written into the exterior data");
-  static_assert(std::is_same_v<subcell::gh_tags_on_device,
-                               Tags::spacetime_reconstruction_tags> and
-                std::is_same_v<tmpl::front<subcell::evolved_tags_on_device>,
-                               tmpl::front<subcell::gh_tags_on_device>>);
-  const Index<3> subcell_extents =
-      evolution::dg::subcell::fd::mesh(dg_mesh_).extents();
-  // Each element's faces are reconstructed independently, on the PEs of the
-  // node that are idle
-  Parallel::parallel_for_on_node(host_slots_.size(), [&](const size_t i) {
-    const size_t slot = host_slots_[i];
-    const Element<3>& element = elements_[slot];
-    Variables<hydro::grmhd_tags<DataVector>> primitives{};
-    set_data_ref_to_element(make_not_null(&primitives), primitives_, i);
-    Variables<subcell::evolved_tags_on_device> evolved{};
-    set_data_ref_to_element(make_not_null(&evolved), evolved_, i);
-    Variables<VolumeTermsOnDevice::gamma_tags> gammas{};
-    set_data_ref_to_element(make_not_null(&gammas), gammas_, i);
-    Variables<geometry_tags> geometry{};
-    if (mesh_is_moving_) {
-      set_data_ref_to_element(make_not_null(&geometry), geometry_, i);
+      "GhValenciaDivClean::dg_patch::FdNeighborFaces::reconstruct"};
+  // The neighbors' ghost cells, without their RDMP data, into pinned memory,
+  // on the PEs of the node that are idle
+  Parallel::parallel_for_on_node(
+      face_directions_.size(), [&](const size_t face) {
+        InDirection& in_direction = in_direction_[face];
+        if (in_direction.faces.empty()) {
+          return;
+        }
+        const size_t size =
+            in_direction.host_ghost_cells.extent(0) / in_direction.faces.size();
+        for (size_t k = 0; k < in_direction.faces.size(); ++k) {
+          const Face& neighbor_face = faces_[in_direction.faces[k]];
+          const DataVector& data = neighbor_data(neighbor_face.host_face);
+          if (data.size() != size + number_of_rdmp_values_) {
+            ERROR("Got " << data.size()
+                         << " values from the FD neighbor of element "
+                         << elements_[neighbor_face.slot].id()
+                         << " in direction " << face_directions_[face]
+                         << " instead of " << size << " ghost values and "
+                         << number_of_rdmp_values_ << " RDMP values");
+          }
+          std::copy_n(data.begin(), size,
+                      &in_direction.host_ghost_cells(k * size));
+        }
+      });
+  status_.reset(exec);
+  for (size_t face = 0; face < face_directions_.size(); ++face) {
+    if (not in_direction_[face].faces.empty()) {
+      reconstruct_in_direction(exec, face, hll, equation_of_state);
     }
-    const Variables<Tags::spacetime_reconstruction_tags> spacetime_vars{
-        evolved.data(), Variables<Tags::spacetime_reconstruction_tags>::
-                                number_of_independent_components *
-                            evolved.number_of_grid_points()};
-    for (const size_t index : faces_of_slot_[i]) {
-      const Face& face = faces_[index];
-      const Direction<3>& direction = face_directions_[face.face];
-      // Only the cells next to the face, which the reconstruction reads, are
-      // projected to the subcells (`NeighborPackagedData` projects the whole
-      // volume): the rows of the projection in the normal dimension for these
-      // cells
-      const Matrix empty{};
-      auto projection = make_array<3>(std::cref(empty));
-      for (size_t d = 0; d < 3; ++d) {
-        gsl::at(projection, d) =
-            d == direction.dimension()
-                ? std::cref(slab_projections_[face.face])
-                : std::cref(evolution::dg::subcell::fd::projection_matrix(
-                      dg_mesh_.slice_through(d), subcell_extents[d],
-                      Spectral::Quadrature::CellCentered,
-                      Spectral::Parity::Even));
-      }
-      const auto subcell_volume_spacetime_vars =
-          apply_matrices(projection, spacetime_vars, dg_mesh_.extents());
-      const auto subcell_volume_prims =
-          apply_matrices(projection, primitives, dg_mesh_.extents());
-      if (not host_faces.neighbor_is_fd(face.host_face)) {
-        ERROR("The host face " << face.host_face << " of element "
-                               << element.id() << " has no FD neighbor");
-      }
-      // The neighbor's ghost cells, without its RDMP data
-      const DataVector& neighbor_data =
-          host_faces.neighbor_data(face.host_face);
-      if (neighbor_data.size() < number_of_rdmp_values_) {
-        ERROR("Got " << neighbor_data.size()
-                     << " values from the FD neighbor of element "
-                     << element.id() << " in direction " << direction
-                     << ", fewer than the " << number_of_rdmp_values_
-                     << " RDMP values");
-      }
-      DirectionalIdMap<3, evolution::dg::subcell::GhostData> ghost_data{};
-      const DirectionalId<3> mortar_id{
-          direction, *element.neighbors().at(direction).begin()};
-      ghost_data[mortar_id] = evolution::dg::subcell::GhostData{1};
-      DataVector& ghost_cells =
-          ghost_data.at(mortar_id).neighbor_ghost_data_for_reconstruction();
-      ghost_cells.destructive_resize(neighbor_data.size() -
-                                     number_of_rdmp_values_);
-      std::copy(neighbor_data.begin(),
-                std::next(neighbor_data.begin(),
-                          static_cast<std::ptrdiff_t>(ghost_cells.size())),
-                ghost_cells.begin());
+  }
+  status_.copy_to_host(exec);
+}
 
-      const size_t slice_index =
-          direction.side() == Side::Lower
-              ? 0
-              : dg_mesh_.extents(direction.dimension()) - 1;
-      std::optional<tnsr::I<DataVector, 3, Frame::Inertial>>
-          mesh_velocity_on_dg_face{};
-      if (mesh_is_moving_) {
-        mesh_velocity_on_dg_face = data_on_slice(
-            get<domain::Tags::MeshVelocityTensor<3>>(geometry),
-            dg_mesh_.extents(), direction.dimension(), slice_index);
-      }
-      Variables<face_normal_tags> normals{};
-      set_data_ref_to_element(make_not_null(&normals), normals_[face.face],
-                              index_in_direction_[index]);
-      const DataVector packaged_data =
-          subcell::neighbor_packaged_data_on_face<fd_patch::System>(
-              boundary_correction, *reconstructor_, equation_of_state,
-              fix_to_atmosphere_, element, ghost_data, dg_mesh_,
-              slab_meshes_[face.face], reconstruction_method_,
-              subcell_volume_prims, subcell_volume_spacetime_vars, direction,
-              mesh_velocity_on_dg_face,
-              data_on_slice(get<gh::Tags::ConstraintGamma1>(gammas),
-                            dg_mesh_.extents(), direction.dimension(),
-                            slice_index),
-              data_on_slice(get<gh::Tags::ConstraintGamma2>(gammas),
-                            dg_mesh_.extents(), direction.dimension(),
-                            slice_index),
-              get<evolution::dg::Tags::NormalCovector<3>>(normals));
-      HostFaces::PackagedData& face_exterior = (*exterior)[face.host_face];
-      if (packaged_data.size() != face_exterior.size()) {
-        ERROR("Reconstructed " << packaged_data.size()
-                               << " values of packaged data on the face of "
-                               << element.id() << " in direction " << direction
-                               << " instead of " << face_exterior.size());
-      }
-      std::ranges::copy(packaged_data, face_exterior.data());
-    }
-  });
+void FdNeighborFaces::reconstruct_in_direction(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const Hll& hll, const EquationOfState& equation_of_state) {
+  InDirection& in_direction = in_direction_[face];
+  const Direction<3>& direction = face_directions_[face];
+  const bool upper = direction.side() == Side::Upper;
+  Kokkos::deep_copy(exec, in_direction.ghost_cells,
+                    in_direction.host_ghost_cells);
+  const size_t subcell_face_points =
+      in_direction.reconstructed.number_of_grid_points();
+
+  // 1. The lines of cells through the faces
+  fill_lines(exec, in_direction.padded_lines, in_direction.line_cells,
+             in_direction.slab_spacetime_vars.view(),
+             in_direction.slab_primitive_vars.view(), in_direction.ghost_cells,
+             face_points(in_direction.slab_spacetime.destination_extents(),
+                         direction.dimension()),
+             subcell_face_points, ghost_zone_size_, upper);
+
+  // 2. The reconstruction along the lines: the hydro variables as the FD
+  // patches reconstruct them and the GH variables unlimited, as the
+  // reconstructors on the host do
+  const ::fd::device::SplitVolumeView lines{
+      .interior = in_direction.line_cells, .padded = in_direction.padded_lines};
+  const auto variables = [](const ::fd::device::VolumeView& view,
+                            const size_t begin, const size_t end) {
+    return ::fd::device::StridedVolumeView{
+        Kokkos::subview(view, Kokkos::ALL(), Kokkos::make_pair(begin, end),
+                        Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL())};
+  };
+  in_direction.hydro_reconstructor.reconstruct<1>(
+      exec,
+      {{variables(in_direction.upper_side_of_line_faces, 0,
+                  number_of_hydro_ghost_variables)}},
+      {{variables(in_direction.lower_side_of_line_faces, 0,
+                  number_of_hydro_ghost_variables)}},
+      ::fd::device::variable_range(lines, 0, number_of_hydro_ghost_variables),
+      Index<1>{1});
+  reconstruct_spacetime(
+      exec, spacetime_reconstruction_degree_,
+      variables(in_direction.upper_side_of_line_faces,
+                number_of_hydro_ghost_variables, number_of_ghost_variables),
+      variables(in_direction.lower_side_of_line_faces,
+                number_of_hydro_ghost_variables, number_of_ghost_variables),
+      ::fd::device::variable_range(lines, number_of_hydro_ghost_variables,
+                                   number_of_ghost_variables));
+  extract_neighbor_side(exec, in_direction.reconstructed.view(),
+                        in_direction.reconstructed_spacetime.view(),
+                        in_direction.upper_side_of_line_faces,
+                        in_direction.lower_side_of_line_faces,
+                        subcell_face_points, upper);
+
+  // 3. The spacetime variables on the faces
+  auto& reconstructed = in_direction.reconstructed;
+  fd::spacetime_on_faces_on_device(
+      exec, get<::Tags::BatchView<gr::Tags::Lapse<DataVector>>>(reconstructed),
+      get<::Tags::BatchView<gr::Tags::Shift<DataVector, 3>>>(reconstructed),
+      get<::Tags::BatchView<gr::Tags::SpatialMetric<DataVector, 3>>>(
+          reconstructed),
+      get<::Tags::BatchView<gr::Tags::SqrtDetSpatialMetric<DataVector>>>(
+          reconstructed),
+      get<::Tags::BatchView<gr::Tags::InverseSpatialMetric<DataVector, 3>>>(
+          reconstructed),
+      get<::Tags::BatchView<gr::Tags::SpacetimeMetric<DataVector, 3>>>(
+          in_direction.reconstructed_spacetime));
+
+  // 4. The packaged data on the subcell faces
+  const auto conormal =
+      get<::Tags::BatchView<evolution::dg::Tags::NormalCovector<3>>>(
+          in_direction.conormal_on_faces);
+  const auto mesh_velocity =
+      get<::Tags::BatchView<domain::Tags::MeshVelocityTensor<3>>>(
+          in_direction.mesh_velocity_on_faces);
+  ValenciaDivClean::BoundaryCorrections::
+      package_data_from_reconstruction_on_device(
+          exec, make_not_null(&in_direction.hll_packaged),
+          make_not_null(&status_), reconstructed, conormal, -1.0,
+          mesh_is_moving_ ? &mesh_velocity : nullptr, hll, equation_of_state,
+          fix_to_atmosphere_.has_value() ? &*fix_to_atmosphere_ : nullptr,
+          nullptr, &in_direction.use_hydro_speeds);
+  gh_package_data(
+      exec, make_not_null(&in_direction.gh_packaged),
+      in_direction.reconstructed_spacetime, reconstructed,
+      in_direction.gammas_on_faces, conormal,
+      mesh_is_moving_
+          ? std::optional<
+                Batch<domain::Tags::MeshVelocityTensor<3>>>{mesh_velocity}
+          : std::nullopt);
+
+  // 5. The packaged data on the DG faces
+  constexpr size_t number_of_gh_packaged =
+      number_of_components<gh_packaged_data_tags>();
+  constexpr size_t number_of_packaged =
+      number_of_components<packaged_data_tags>();
+  const auto& dg_packaged = in_direction.dg_packaged.view();
+  in_direction.to_dg_face.apply(
+      exec,
+      Kokkos::subview(dg_packaged, Kokkos::ALL(),
+                      Kokkos::make_pair(0_st, number_of_gh_packaged),
+                      Kokkos::ALL()),
+      in_direction.gh_packaged.view());
+  in_direction.to_dg_face.apply(
+      exec,
+      Kokkos::subview(
+          dg_packaged, Kokkos::ALL(),
+          Kokkos::make_pair(number_of_gh_packaged, number_of_packaged),
+          Kokkos::ALL()),
+      in_direction.hll_packaged.view());
+}
+
+void FdNeighborFaces::scatter_exterior(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& exterior) const {
+  if (face >= in_direction_.size() or in_direction_[face].faces.empty()) {
+    return;
+  }
+  const InDirection& in_direction = in_direction_[face];
+  evolution::dg::dg_patch::scatter_device_elements(
+      exec, exterior, in_direction.dg_packaged.view(), in_direction.slots);
+}
+
+void FdNeighborFaces::check_last_step() const {
+  if (faces_.empty() or not status_.failed()) {
+    return;
+  }
+  ::VariableFixing::error_fixing_to_atmosphere_on_device(
+      status_, subcell_extents_.slice_away(0).product(),
+      "a face of a DG patch element with an FD neighbor (reconstructing the "
+      "neighbor's data)");
 }
 }  // namespace grmhd::GhValenciaDivClean::dg_patch
 #endif  // SPECTRE_KOKKOS

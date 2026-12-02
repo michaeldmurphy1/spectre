@@ -4,23 +4,38 @@
 #pragma once
 
 #include <cstddef>
-#include <memory>
+#include <functional>
+#include <optional>
 #include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/BatchedVariablesKokkos.hpp"
 #include "DataStructures/DataVector.hpp"
-#include "DataStructures/Matrix.hpp"
+#include "DataStructures/DeferredPointwiseStatusKokkos.hpp"
+#include "DataStructures/Index.hpp"
 #include "Domain/InertialGeometryKokkos.hpp"
+#include "Domain/Structure/Direction.hpp"
+#include "Domain/Structure/Element.hpp"
+#include "Domain/Tags.hpp"
 #include "Evolution/DgSubcell/ReconstructionMethod.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
+#include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/Reconstructor.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/Hll.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/FaceTags.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/ReconstructorOnDeviceKokkos.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphere.hpp"
+#include "Evolution/VariableFixing/FixToAtmosphereOnDeviceKokkos.hpp"
+#include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -43,27 +58,48 @@ using HostFaces =
 
 /*!
  * \brief The faces of the elements of a DG patch whose neighbors are FD
- * elements (of FD patches), whose data the host exchanges as a DG element
- * does with FD neighbors.
+ * elements (of FD patches), whose data is exchanged with them through the
+ * host, as DG elements do with FD neighbors.
  *
  * \details Each substep:
  * 1. `gather()` enqueues copying the volume data of the elements with such
- *    faces (the evolved and primitive variables, the constraint damping
- *    parameters and, if the mesh moves, the mesh velocity) and the normals of
- *    the faces into pinned host memory.
+ *    faces (the evolved and primitive variables) into pinned host memory, for
+ *    the ghost data, and the steps of the reconstruction of the neighbors'
+ *    packaged data on the faces that don't need the neighbors' data: the
+ *    projection of the GH and primitive variables of the elements to the
+ *    subcells next to the faces that the reconstruction reads (as many as the
+ *    reconstructor's ghost zone), and of the constraint damping parameters,
+ *    the mesh velocity and the unit normal covector on the faces to the
+ *    subcell faces.
  * 2. Once the device is done, `ghost_data()` holds the ghost variables that
  *    the elements send to their FD neighbors, as
  *    `evolution::dg::subcell::prepare_neighbor_data` sends them on the DG grid
  *    (`subcell::PrimitiveGhostVariables`), followed by the RDMP data.
  * 3. After the neighbors' ghost cells are received (see
- *    `HostFaces::neighbor_is_fd()`), `exterior_data()` reconstructs the
- *    neighbors' packaged data on the faces from them, as
- *    `subcell::NeighborPackagedData` does (with
- *    `subcell::neighbor_packaged_data_on_face`), on the PEs of the node that
- *    are idle. Unlike `subcell::NeighborPackagedData`, which projects the
- *    whole volume of the element to the subcells, only the cells next to the
- *    face that the reconstruction reads (as many as the reconstructor's ghost
- *    zone) are projected, so the results agree to roundoff.
+ *    `HostFaces::neighbor_is_fd()`), `reconstruct()` copies them to the
+ *    device and enqueues reconstructing the neighbors' packaged data on the
+ *    faces, as `subcell::NeighborPackagedData` does on the host:
+ *    - the hydro variables (with the FD reconstruction of the patch, see
+ *      `subcell::hydro_reconstructor_on_device`) and the GH variables (with
+ *      unlimited reconstruction) on the neighbor's side of the face, along the
+ *      lines of cells through it, made of the subcells of the element and the
+ *      neighbor's ghost cells,
+ *    - the lapse, shift and spatial metric there, then the fix to the
+ *      atmosphere (if the reconstructor fixes states at DG-FD interfaces, see
+ *      `subcell::fix_neighbor_states_to_atmosphere`), the conserved
+ *      variables, the fluxes minus the mesh velocity times the evolved
+ *      variables, and the `Hll` packaged data, with the negated normal
+ *      normalized with the reconstructed inverse spatial metric
+ *      (`ValenciaDivClean::BoundaryCorrections::
+ *      package_data_from_reconstruction_on_device`),
+ *    - the `UpwindPenalty` packaged data with the same normal, and
+ *    - the reconstruction of the packaged data from the subcell faces to the
+ *      DG faces, dimension by dimension.
+ * 4. `scatter_exterior()` writes the result into the exterior data of the
+ *    faces in a direction.
+ *
+ * The results agree with the host to roundoff. Failures of the fix to the
+ * atmosphere are reported by `check_last_step()`.
  *
  * The elements of DG patches never switch to FD, and their FD neighbors never
  * switch to DG (with `AlwaysUseSubcells`) and don't use the RDMP data of
@@ -76,6 +112,13 @@ class FdNeighborFaces {
   using PinnedSpace = Kokkos::SharedHostPinnedSpace;
   using EquationOfState = EquationsOfState::EquationOfState<true, 3>;
   using Reconstructor = fd::Reconstructor<fd_patch::System>;
+  using Hll = ValenciaDivClean::BoundaryCorrections::Hll;
+  using gh_packaged_data_tags =
+      typename gh::BoundaryCorrections::UpwindPenalty<3>::dg_package_field_tags;
+  using hll_packaged_data_tags = typename Hll::dg_package_field_tags;
+  /// The constraint damping parameters on the subcell faces
+  using face_gamma_tags =
+      tmpl::list<gh::Tags::ConstraintGamma1, gh::Tags::ConstraintGamma2>;
 
   /// A face with an FD neighbor: its index in the `HostFaces`, the slot of
   /// its element and its direction (an index of the patch's face directions)
@@ -92,13 +135,16 @@ class FdNeighborFaces {
   FdNeighborFaces& operator=(FdNeighborFaces&&) = default;
   ~FdNeighborFaces() = default;
 
-  /// The `faces` of the `elements` of a patch with FD neighbors, whose
-  /// neighbors' packaged data is reconstructed with the `reconstructor`, the
-  /// `reconstruction_method` and the `fix_to_atmosphere`, as on the host. The
-  /// ghost data has `number_of_rdmp_values` RDMP values.
+  /// The `faces` with FD neighbors of the `elements` (in slot order, with the
+  /// `dg_mesh`) of a patch whose faces are in the `face_directions`, whose
+  /// neighbors' packaged data is reconstructed with the `reconstructor` and
+  /// the `reconstruction_method` (which must be `DimByDim`) and fixed with
+  /// the `fix_to_atmosphere`, as on the host. The ghost data has
+  /// `number_of_rdmp_values` RDMP values.
   FdNeighborFaces(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const evolution::dg::dg_patch::DgPatchElements& elements,
+      const Kokkos::DefaultExecutionSpace& exec, const Mesh<3>& dg_mesh,
+      const std::vector<Element<3>>& elements,
+      const std::vector<Direction<3>>& face_directions,
       const std::vector<Face>& faces, size_t number_of_rdmp_values,
       const Reconstructor& reconstructor,
       evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method,
@@ -107,17 +153,19 @@ class FdNeighborFaces {
   /// Whether there are faces with FD neighbors
   bool empty() const { return faces_.empty(); }
 
-  /// Enqueue copying the volume data of the elements with FD neighbors and
-  /// the `normals` of the faces (for each face direction) into pinned host
-  /// memory on `exec` (the `geometry` is
-  /// `DgPatchElements::Geometry::inertial()`, whose mesh velocity is copied
-  /// if `mesh_is_moving`)
+  /// Enqueue copying the volume data of the elements with FD neighbors into
+  /// pinned host memory, and the steps of the reconstruction that don't need
+  /// the neighbors' data, on `exec` (see the class documentation), from the
+  /// variables, the constraint damping parameters (`gammas`), the
+  /// mesh velocity of the `geometry` (`DgPatchElements::Geometry::
+  /// inertial()`) if `mesh_is_moving`, and the unit `normals` on the faces in
+  /// each direction
   void gather(
       const Kokkos::DefaultExecutionSpace& exec,
       const BatchedVariables<subcell::evolved_tags_on_device>&
           evolved_variables,
       const BatchedVariables<hydro::grmhd_tags<DataVector>>& primitives,
-      const VolumeTermsOnDevice& volume_terms,
+      const BatchedVariables<VolumeTermsOnDevice::gamma_tags>& gammas,
       const BatchedVariables<domain::inertial_geometry_tags<3, true>>& geometry,
       bool mesh_is_moving,
       const std::vector<BatchedVariables<face_normal_tags>>& normals);
@@ -127,49 +175,113 @@ class FdNeighborFaces {
   /// the elements without FD neighbors. Valid until the next call.
   const std::vector<gsl::span<const double>>& ghost_data();
 
-  /// Write the neighbors' packaged data of the faces with FD neighbors into
-  /// their `exterior` (in the order of the `host_faces`), from the ghost
-  /// cells that the `host_faces` received and the data of the last
-  /// `gather()`, with the `boundary_correction` and the `equation_of_state`
-  void exterior_data(
-      gsl::not_null<std::vector<HostFaces::PackagedData>*> exterior,
-      const HostFaces& host_faces,
-      const BoundaryCorrectionOnDevice& boundary_correction,
-      const EquationOfState& equation_of_state);
+  /// Enqueue the reconstruction of the neighbors' packaged data on the faces
+  /// on `exec`, from the ghost cells that the neighbors sent (copied to the
+  /// device first) and the data of the last `gather()`, with the `hll`
+  /// correction and the `equation_of_state`. `neighbor_data` returns the data
+  /// that the neighbor of the face with a `Face::host_face` sent: its ghost
+  /// cells followed by its RDMP data (see `HostFaces::neighbor_data()`). The
+  /// pinned memory of the ghost cells must not be in use by the device, e.g.
+  /// after the wait in the patch's `prepare_send()`.
+  void reconstruct(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const std::function<const DataVector&(size_t)>& neighbor_data,
+      const Hll& hll, const EquationOfState& equation_of_state);
+
+  /// Enqueue writing the packaged data of the last `reconstruct()` into the
+  /// `exterior` data (indexed by face point, component and slot) of the faces
+  /// in `face_directions()[face]` on `exec`
+  void scatter_exterior(
+      const Kokkos::DefaultExecutionSpace& exec, size_t face,
+      const Kokkos::View<double***, Kokkos::LayoutLeft>& exterior) const;
+
+  /// ERRORs if the fix to the atmosphere failed in the last `reconstruct()`.
+  /// Only valid after the device finished it.
+  void check_last_step() const;
 
  private:
   using geometry_tags = domain::inertial_geometry_tags<3, true>;
+  using face_conormal_tags = tmpl::list<evolution::dg::Tags::NormalCovector<3>>;
+  using face_mesh_velocity_tags =
+      tmpl::list<domain::Tags::MeshVelocityTensor<3>>;
+  // The faces with FD neighbors in a direction and what their reconstruction
+  // needs
+  struct InDirection {
+    // The faces (indices of `faces_`) and their slots on the device
+    std::vector<size_t> faces{};
+    Kokkos::View<size_t*> slots{};
+    // The projections to the subcells next to the faces of the GH variables
+    // (the first components of the evolved variables) and of the primitive
+    // variables, and to the subcell faces of the gammas, the mesh velocity and
+    // the normal covector
+    DeviceApplyMatrices slab_spacetime{};
+    DeviceApplyMatrices slab_primitives{};
+    DeviceApplyMatrices face_gammas{};
+    DeviceApplyMatrices face_mesh_velocity{};
+    DeviceApplyMatrices face_normals{};
+    // The reconstruction from the subcell faces to the DG faces
+    DeviceApplyMatrices to_dg_face{};
+    // The reconstruction of the hydro variables (one per direction, since it
+    // keeps a buffer of the size of the data)
+    ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor{};
+    // The data of the elements gathered from the patch's batches
+    BatchedVariables<subcell::evolved_tags_on_device> evolved{};
+    BatchedVariables<hydro::grmhd_tags<DataVector>> primitives{};
+    BatchedVariables<VolumeTermsOnDevice::gamma_tags> gammas{};
+    BatchedVariables<geometry_tags> geometry{};
+    BatchedVariables<face_normal_tags> normals{};
+    // The projections
+    BatchedVariables<subcell::gh_tags_on_device> slab_spacetime_vars{};
+    BatchedVariables<hydro::grmhd_tags<DataVector>> slab_primitive_vars{};
+    BatchedVariables<face_gamma_tags> gammas_on_faces{};
+    BatchedVariables<face_mesh_velocity_tags> mesh_velocity_on_faces{};
+    BatchedVariables<face_conormal_tags> conormal_on_faces{};
+    // The neighbors' ghost cells, in pinned memory and on the device
+    Kokkos::View<double*, PinnedSpace> host_ghost_cells{};
+    Kokkos::View<double*> ghost_cells{};
+    // The lines of cells through the faces (padded, and the neighbor's cells
+    // next to the faces), and the reconstructed values on their faces
+    ::fd::device::VolumeView padded_lines{};
+    ::fd::device::VolumeView line_cells{};
+    ::fd::device::VolumeView upper_side_of_line_faces{};
+    ::fd::device::VolumeView lower_side_of_line_faces{};
+    // The variables and packaged data on the subcell faces, and the packaged
+    // data on the DG faces
+    BatchedVariables<ValenciaDivClean::fd::reconstruction_face_tags>
+        reconstructed{};
+    BatchedVariables<subcell::gh_tags_on_device> reconstructed_spacetime{};
+    BatchedVariables<gh_packaged_data_tags> gh_packaged{};
+    BatchedVariables<hll_packaged_data_tags> hll_packaged{};
+    BatchedVariables<packaged_data_tags> dg_packaged{};
+    Kokkos::View<bool*> use_hydro_speeds{};
+  };
+
+  void reconstruct_in_direction(const Kokkos::DefaultExecutionSpace& exec,
+                                size_t face, const Hll& hll,
+                                const EquationOfState& equation_of_state);
 
   Mesh<3> dg_mesh_{};
+  Index<3> subcell_extents_{};
   std::vector<Element<3>> elements_{};
-  size_t number_of_rdmp_values_ = 0;
-  std::unique_ptr<Reconstructor> reconstructor_{};
-  evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method_{};
-  VariableFixing::FixToAtmosphere<3> fix_to_atmosphere_{};
   std::vector<Direction<3>> face_directions_{};
-  // For each face direction, the projection to the subcells next to the face
-  // in the normal dimension, and the subcell mesh of those cells
-  std::vector<Matrix> slab_projections_{};
-  std::vector<Mesh<3>> slab_meshes_{};
-  // The slots of the elements with FD neighbors (on the host and the device),
-  // and for each of them its faces with FD neighbors (indices of `faces_`)
+  size_t number_of_rdmp_values_ = 0;
+  size_t ghost_zone_size_ = 0;
+  size_t spacetime_reconstruction_degree_ = 0;
+  ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor_{};
+  std::optional<VariableFixing::FixToAtmosphere<3>::DeviceView>
+      fix_to_atmosphere_{};
+  std::vector<Face> faces_{};
+  std::vector<InDirection> in_direction_{};
+  bool mesh_is_moving_ = false;
+  // The failures of the fix to the atmosphere on the faces
+  DeferredPointwiseStatus<ValenciaDivClean::fd::face_atmosphere_snapshot_tags>
+      status_{};
+  // The slots of the elements with FD neighbors and their volume data in
+  // pinned memory, and their ghost data, also by slot
   std::vector<size_t> host_slots_{};
   Kokkos::View<size_t*> slots_{};
-  std::vector<std::vector<size_t>> faces_of_slot_{};
-  std::vector<Face> faces_{};
-  // For each face direction, the slots of the faces with FD neighbors in it
-  // (on the device) and the index of each face in them
-  std::vector<Kokkos::View<size_t*>> slots_in_direction_{};
-  std::vector<size_t> index_in_direction_{};
-  // The gathered data, indexed like `host_slots_` and, for the normals, like
-  // `slots_in_direction_`
   BatchedVariables<subcell::evolved_tags_on_device, PinnedSpace> evolved_{};
   BatchedVariables<hydro::grmhd_tags<DataVector>, PinnedSpace> primitives_{};
-  BatchedVariables<VolumeTermsOnDevice::gamma_tags, PinnedSpace> gammas_{};
-  BatchedVariables<geometry_tags, PinnedSpace> geometry_{};
-  bool mesh_is_moving_ = false;
-  std::vector<BatchedVariables<face_normal_tags, PinnedSpace>> normals_{};
-  // The ghost data of the elements with FD neighbors, and views of it by slot
   std::vector<DataVector> ghost_data_{};
   std::vector<gsl::span<const double>> ghost_data_by_slot_{};
 };

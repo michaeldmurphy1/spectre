@@ -171,15 +171,19 @@ size_t spacetime_reconstruction_degree(
       "reconstructors.");
 }
 
+namespace {
+// Whether the reconstructor's `FixReconstructedStateToAtmosphere` is one of
+// the `fixing` ones
 template <typename System>
-bool fix_reconstructed_states_to_atmosphere(
-    const fd::Reconstructor<System>& reconstructor) {
-  using ::VariableFixing::FixReconstructedStateToAtmosphere;
-  // As the reconstructors on the host for elements doing FD
-  const auto fixes = [](const FixReconstructedStateToAtmosphere where) {
-    return where == FixReconstructedStateToAtmosphere::Always or
-           where == FixReconstructedStateToAtmosphere::OnFdOnly;
-  };
+bool fixes_reconstructed_states(
+    const fd::Reconstructor<System>& reconstructor,
+    const std::array<::VariableFixing::FixReconstructedStateToAtmosphere, 2>&
+        fixing) {
+  const auto fixes =
+      [&fixing](
+          const ::VariableFixing::FixReconstructedStateToAtmosphere where) {
+        return where == fixing[0] or where == fixing[1];
+      };
   if (const auto* const monotonised_central =
           dynamic_cast<const fd::MonotonisedCentralPrim<System>*>(
               &reconstructor);
@@ -196,6 +200,28 @@ bool fix_reconstructed_states_to_atmosphere(
       "FD patches of GhValenciaDivClean only support the "
       "MonotonisedCentralPrim and PositivityPreservingAdaptiveOrderPrim "
       "reconstructors.");
+}
+}  // namespace
+
+template <typename System>
+bool fix_reconstructed_states_to_atmosphere(
+    const fd::Reconstructor<System>& reconstructor) {
+  using ::VariableFixing::FixReconstructedStateToAtmosphere;
+  // As the reconstructors on the host for elements doing FD
+  return fixes_reconstructed_states(
+      reconstructor, {{FixReconstructedStateToAtmosphere::Always,
+                       FixReconstructedStateToAtmosphere::OnFdOnly}});
+}
+
+template <typename System>
+bool fix_neighbor_states_to_atmosphere(
+    const fd::Reconstructor<System>& reconstructor) {
+  using ::VariableFixing::FixReconstructedStateToAtmosphere;
+  // As `reconstruct_fd_neighbor` of the reconstructors on the host
+  return fixes_reconstructed_states(
+      reconstructor,
+      {{FixReconstructedStateToAtmosphere::Always,
+        FixReconstructedStateToAtmosphere::AtDgFdInterfaceOnly}});
 }
 
 template <typename Correction>
@@ -448,6 +474,9 @@ hydro_reconstructor_on_device(
     const fd::Reconstructor<System<RadiationTransport::NoNeutrinos::System>>&
         reconstructor);
 template bool fix_reconstructed_states_to_atmosphere(
+    const fd::Reconstructor<System<RadiationTransport::NoNeutrinos::System>>&
+        reconstructor);
+template bool fix_neighbor_states_to_atmosphere(
     const fd::Reconstructor<System<RadiationTransport::NoNeutrinos::System>>&
         reconstructor);
 template size_t spacetime_reconstruction_degree(

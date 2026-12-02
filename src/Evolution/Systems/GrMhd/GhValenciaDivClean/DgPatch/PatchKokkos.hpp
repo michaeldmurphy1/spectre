@@ -117,8 +117,9 @@ using System = fd_patch::System;
  *
  * Elements next to FD elements (of FD patches) exchange their data with them
  * through the host, as DG elements do: they send their ghost variables, and
- * the host reconstructs the neighbors' packaged data on the faces from the
- * neighbors' ghost cells with the FD `reconstructor` (see `FdNeighborFaces`).
+ * the neighbors' packaged data on the faces is reconstructed on the device
+ * from the neighbors' ghost cells with the FD `reconstructor` (see
+ * `FdNeighborFaces`).
  *
  * The state and the operations are split as for FD patches (see
  * `fd_patch::Patch`). Supported are the harmonic gauge, damping functions

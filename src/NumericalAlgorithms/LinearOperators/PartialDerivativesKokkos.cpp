@@ -421,6 +421,69 @@ KOKKOS_FUNCTION ScratchView scratch_buffer(const Member& team, const int level,
                                            const uint32_t points) {
   return ScratchView{team.team_scratch(level), points};
 }
+// The divergence with a team for each of its nine terms of each component and
+// element, written to `terms` (indexed by point, term and component, and
+// element), then summed in the order of the host, for meshes whose buffers
+// don't fit in shared memory (see `DeviceDivergence`)
+void divergence_by_terms(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const DeviceMatrixStages::View& divergence,
+    const DeviceMatrixStages::ConstView& fluxes,
+    const DeviceMatrixStages::ConstView& inverse_jacobian,
+    const Kokkos::View<size_t**>& components, const DerivativeStages& stages,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& terms) {
+  const size_t number_of_results = components.extent(0);
+  const size_t number_of_elements = fluxes.extent(2);
+  const size_t number_of_points = fluxes.extent(0);
+  const Kokkos::Array<size_t, 9> jacobian_components =
+      inverse_jacobian_components();
+  // Each term `J^d_i \partial_d F^i` of each component and element, with
+  // term index `3 i + d`
+  const auto [policy, level] =
+      team_policy(exec, 9 * number_of_results * number_of_elements, stages, 4);
+  Kokkos::parallel_for(
+      "DeviceDivergence::terms", policy, KOKKOS_LAMBDA(const Member& team) {
+        const auto league_rank = static_cast<size_t>(team.league_rank());
+        const size_t term = league_rank % 9;
+        const size_t c = (league_rank / 9) % number_of_results;
+        const size_t e = league_rank / (9 * number_of_results);
+        const size_t flux_index = term / 3;
+        const size_t d = term % 3;
+        const uint32_t points = stages.number_of_points;
+        const ScratchView flux = scratch_buffer(team, level, points);
+        const ScratchView buffer_0 =
+            scratch_buffer(team, level, stages.buffer_points);
+        const ScratchView buffer_1 =
+            scratch_buffer(team, level, stages.buffer_points);
+        const ScratchView logical = scratch_buffer(team, level, points);
+        const size_t source = components(c, flux_index);
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, points),
+            [&](const uint32_t p) { flux(p) = fluxes(p, source, e); });
+        team.team_barrier();
+        logical_derivative(team, stages, d, flux, buffer_0, buffer_1, logical);
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
+              terms(p, term * number_of_results + c, e) =
+                  inverse_jacobian(p, jacobian_components[d * 3 + flux_index],
+                                   e) *
+                  logical(p);
+            });
+      });
+  // The terms summed in the order of the host, as `apply()`
+  Kokkos::parallel_for(
+      "DeviceDivergence::sum",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3, Kokkos::Iterate::Left>>(
+          exec, {0, 0, 0},
+          {number_of_points, number_of_results, number_of_elements}),
+      KOKKOS_LAMBDA(const size_t p, const size_t c, const size_t e) {
+        double result = 0.0 + terms(p, c, e);
+        for (size_t term = 1; term < 9; ++term) {
+          result += terms(p, term * number_of_results + c, e);
+        }
+        divergence(p, c, e) = result;
+      });
+}
 }  // namespace
 
 DeviceLogicalDerivatives::DeviceLogicalDerivatives(
@@ -615,6 +678,23 @@ void DeviceDivergence::apply(const Kokkos::DefaultExecutionSpace& exec,
   const auto& stages = logical_derivatives_.stages();
   const auto [policy, level] =
       team_policy(exec, number_of_results * number_of_elements, stages, 5);
+  if (level == 1) {
+    // The buffers of an element don't fit in shared memory, so a team per
+    // component and element would be few teams working in global memory:
+    // each term of the divergence gets its own team instead
+    const size_t number_of_points = fluxes.extent(0);
+    if (terms_.extent(0) != number_of_points or
+        terms_.extent(1) != 9 * number_of_results or
+        terms_.extent(2) < number_of_elements) {
+      terms_ = Kokkos::View<double***, Kokkos::LayoutLeft>{
+          Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                             "DeviceDivergence terms"),
+          number_of_points, 9 * number_of_results, number_of_elements};
+    }
+    divergence_by_terms(exec, divergence, fluxes, inverse_jacobian, components_,
+                        stages, terms_);
+    return;
+  }
   Kokkos::parallel_for(
       "DeviceDivergence", policy, KOKKOS_LAMBDA(const Member& team) {
         const auto league_rank = static_cast<size_t>(team.league_rank());
@@ -655,4 +735,5 @@ void DeviceDivergence::apply(const Kokkos::DefaultExecutionSpace& exec,
             [&](const uint32_t p) { divergence(p, c, e) = result(p); });
       });
 }
+
 #endif  // SPECTRE_KOKKOS

@@ -95,6 +95,16 @@ bool fix_reconstructed_states_to_atmosphere(
     const fd::Reconstructor<System>& reconstructor);
 
 /*!
+ * \brief Whether the reconstruction of the data of an FD neighbor on the face
+ * of a DG element fixes the reconstructed states to the atmosphere, as
+ * `reconstruct_fd_neighbor` of the GhValenciaDivClean `reconstructor` does on
+ * the host: with `AtmosphereTreatment` `Always` or `AtDgFdInterfaceOnly`.
+ */
+template <typename System>
+bool fix_neighbor_states_to_atmosphere(
+    const fd::Reconstructor<System>& reconstructor);
+
+/*!
  * \brief The FD time derivative of the GhValenciaDivClean system for a batch
  * of elements whose data is on the device, as `subcell::TimeDerivative`
  * computes it for one element on the host, with the harmonic gauge.

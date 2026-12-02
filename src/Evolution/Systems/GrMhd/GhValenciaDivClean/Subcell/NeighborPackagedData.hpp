@@ -82,10 +82,7 @@ struct NeighborPackagedData {
  *
  * \details The neighbor's ghost cells are in `ghost_data`, and the
  * `subcell_volume_prims` and `subcell_volume_spacetime_vars` are those of the
- * element projected to its `subcell_mesh`. Since the reconstruction only reads
- * the subcells next to the face, these may also be only those cells: the
- * `subcell_mesh` then has as many cells as the reconstructor's ghost zone in
- * the dimension of `direction`. The mesh velocity (if the mesh
+ * element projected to its `subcell_mesh`. The mesh velocity (if the mesh
  * moves), the constraint damping parameters \f$\gamma_1\f$ and
  * \f$\gamma_2\f$, and the element's outward unit normal covector are those on
  * the element's DG face in `direction`. The result holds the

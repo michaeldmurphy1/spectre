@@ -244,6 +244,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<evolution::dg::Tags::Quadrature>(box),
         db::get<::Tags::Time>(box),
         Parallel::get<domain::Tags::FunctionsOfTime>(cache),
+        db::get<fd::Tags::Reconstructor<System>>(box),
+        db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box)
+            .reconstruction_method(),
         db::get<evolution::Tags::BoundaryCorrection>(box),
         db::get<hydro::Tags::GrmhdEquationOfState>(box),
         db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(box),

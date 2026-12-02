@@ -289,11 +289,11 @@ void test_different_meshes() {
 
 // With `dg_patches`, the elements that never use subcell (in or bordering a
 // DG-only block) without external boundaries whose neighbors never use
-// subcell either go into DG patches. In the 3x3 blocks of
-// `test_dg_only_surrounding_blocks` (12x12 elements), these are the elements
-// of the outer blocks except the 44 on the external boundary, and the 4
-// corner elements of the central block: its other 8 border elements border
-// its 4 FD elements.
+// subcell either or are FD elements in the same block go into DG patches. In
+// the 3x3 blocks of `test_dg_only_surrounding_blocks` (12x12 elements), these
+// are the elements of the outer blocks except the 44 on the external boundary,
+// and the 12 border elements of the central block, 8 of which border its 4 FD
+// elements.
 void test_dg_patches() {
   const auto domain = rectilinear_domain<2>(
       Index<2>{3, 3}, std::array<std::vector<double>, 2>{
@@ -313,9 +313,9 @@ void test_dg_patches() {
   CHECK(patches.method(1) == evolution::patches::Method::FiniteDifference);
   CHECK(patches.dg_mesh(0) == mesh);
   CHECK(patches.dg_mesh(1) == mesh);
-  CHECK(patches.element_ids(0).size() == 128 - 44 + 4);
+  CHECK(patches.element_ids(0).size() == 128 - 44 + 12);
   CHECK(patches.element_ids(1).size() == 4);
-  CHECK(patches.number_of_elements_outside_patches() == 144 - 88 - 4);
+  CHECK(patches.number_of_elements_outside_patches() == 44);
   const auto never_fd = [&](const Element<2>& element) {
     return not evolution::dg::subcell::subcell_allowed_in_element(
         element, mesh, only_dg_block_ids);
@@ -327,8 +327,10 @@ void test_dg_patches() {
     CHECK(element.external_boundaries().empty());
     for (const auto& [direction, neighbors] : element.neighbors()) {
       for (const auto& neighbor : neighbors) {
-        CHECK(never_fd(domain::create_initial_element(neighbor, domain.blocks(),
-                                                      refinement)));
+        const auto location = patches.location(neighbor);
+        CHECK((never_fd(domain::create_initial_element(
+                   neighbor, domain.blocks(), refinement)) or
+               (location.has_value() and location->patch == 1)));
       }
     }
   }
@@ -343,9 +345,8 @@ void test_dg_patches() {
   CHECK(patches.location(ElementId<2>{4, {{SegmentId{2, 0}, SegmentId{2, 0}}}})
             .has_value());
   // Borders an FD element of the central block
-  CHECK_FALSE(
-      patches.location(ElementId<2>{4, {{SegmentId{2, 1}, SegmentId{2, 0}}}})
-          .has_value());
+  CHECK(patches.location(ElementId<2>{4, {{SegmentId{2, 1}, SegmentId{2, 0}}}})
+            .has_value());
   // On the external boundary
   CHECK_FALSE(
       patches.location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
@@ -362,8 +363,8 @@ void test_dg_patches() {
       only_dg_block_ids, true, std::nullopt, false, true,
       std::vector<std::unordered_set<Direction<2>>>(9, all_directions));
   REQUIRE(all_supported.number_of_patches() == 2);
-  CHECK(all_supported.element_ids(0).size() == 128 + 4);
-  CHECK(all_supported.number_of_elements_outside_patches() == 144 - 132 - 4);
+  CHECK(all_supported.element_ids(0).size() == 128 + 12);
+  CHECK(all_supported.number_of_elements_outside_patches() == 0);
   CHECK(all_supported
             .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
             .has_value());
@@ -374,7 +375,7 @@ void test_dg_patches() {
   const auto some_supported = patch_table<2>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
       only_dg_block_ids, true, std::nullopt, false, true, lower_xi_of_block_0);
-  CHECK(some_supported.element_ids(0).size() == 88 + 3);
+  CHECK(some_supported.element_ids(0).size() == 96 + 3);
   CHECK(some_supported
             .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}})
             .has_value());
@@ -383,6 +384,28 @@ void test_dg_patches() {
       some_supported
           .location(ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 0}}}})
           .has_value());
+
+  // FD neighbors in other blocks aren't supported: in three blocks of one
+  // element each, the first DG-only, the element of the second never uses
+  // subcell and borders the FD element of the third
+  {
+    const auto three_blocks = rectilinear_domain<2>(
+        Index<2>{3, 1},
+        std::array<std::vector<double>, 2>{{{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0}}});
+    const auto in_three_blocks = patch_table<2>(
+        three_blocks.blocks(), std::vector<std::array<size_t, 2>>(3, {{0, 0}}),
+        std::vector<std::array<size_t, 2>>(3, {{5, 5}}),
+        Spectral::Quadrature::GaussLobatto, {0}, true, std::nullopt, false,
+        true, std::vector<std::unordered_set<Direction<2>>>(3, all_directions));
+    REQUIRE(in_three_blocks.number_of_patches() == 2);
+    CHECK(in_three_blocks.location(ElementId<2>{0})->patch == 0);
+    CHECK(in_three_blocks.method(0) ==
+          evolution::patches::Method::DiscontinuousGalerkin);
+    CHECK_FALSE(in_three_blocks.location(ElementId<2>{1}).has_value());
+    CHECK(in_three_blocks.location(ElementId<2>{2})->patch == 1);
+    CHECK(in_three_blocks.method(1) ==
+          evolution::patches::Method::FiniteDifference);
+  }
 }
 
 template <bool EnabledAtExternalBoundary>

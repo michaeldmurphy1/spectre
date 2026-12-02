@@ -18,6 +18,7 @@
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Domain/Structure/DirectionMap.hpp"
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
+#include "Evolution/DgSubcell/ReconstructionMethod.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
@@ -32,8 +33,10 @@
 #include "Evolution/Patches/TagsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/FdNeighborFacesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/ObservablesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/Reconstructor.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
@@ -112,6 +115,11 @@ using System = fd_patch::System;
  * sending, since the packaged data needs them (as an element computes them in
  * `ComputeTimeDerivative`).
  *
+ * Elements next to FD elements (of FD patches) exchange their data with them
+ * through the host, as DG elements do: they send their ghost variables, and
+ * the host reconstructs the neighbors' packaged data on the faces from the
+ * neighbors' ghost cells with the FD `reconstructor` (see `FdNeighborFaces`).
+ *
  * The state and the operations are split as for FD patches (see
  * `fd_patch::Patch`). Supported are the harmonic gauge, damping functions
  * that are sums of Gaussians, the product of the GH `UpwindPenalty` and the
@@ -175,6 +183,8 @@ class Patch {
         const std::vector<std::array<size_t, 3>>& initial_extents,
         Spectral::Quadrature quadrature, double time,
         const domain::FunctionsOfTimeMap& functions_of_time,
+        const fd::Reconstructor<System>& reconstructor,
+        evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method,
         const evolution::BoundaryCorrection& boundary_correction,
         const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
         const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
@@ -415,10 +425,6 @@ class Patch {
   void pup(PUP::er& p);
 
  private:
-  using HostFaces =
-      evolution::dg::dg_patch::HostFaces<BoundaryCorrectionOnDevice,
-                                         subcell::evolved_tags_on_device>;
-
   void fix_primitives_and_update_conservatives(
       const Kokkos::DefaultExecutionSpace& exec,
       gsl::not_null<EvolvedVariables*> evolved_variables,
@@ -447,6 +453,8 @@ class Patch {
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
+  // The faces with FD neighbors, whose data the host exchanges with them
+  FdNeighborFaces fd_neighbor_faces_{};
   // The exchange of faces with patches of the process in device memory, the
   // buffer of the last `prepare_send()` and the notices of the last
   // `receive()`

@@ -16,6 +16,7 @@
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Direction.hpp"
@@ -63,11 +64,45 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     const evolution::patches::PatchTable<3>& patch_table,
     const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
     const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
+    const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
     const std::vector<std::array<size_t, 3>>& initial_extents,
     const Spectral::Quadrature quadrature, const bool interpolate_on_device,
     const std::vector<bool>& local_patches)
     : mesh_(mesh) {
   const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
+  const auto in_local_patch = [&patch_table,
+                               &local_patches](const ElementId<3>& id) {
+    const auto location = patch_table.location(id);
+    return location.has_value() and location->patch < local_patches.size() and
+           local_patches[location->patch];
+  };
+  // Whether the faces of the non-conforming interface of the face of
+  // `element` in `direction` with several neighbors exchange their data in
+  // device memory: the neighbors interpolate on the device, and all faces are
+  // in DG patches of this process, the neighbors in patches other than the
+  // element's. Both sides of the interface decide the same.
+  const auto nonconforming_on_device = [&](const Element<3>& element,
+                                           const Direction<3>& direction) {
+    const auto& neighbors = element.neighbors().at(direction);
+    if (not interpolate_on_device or neighbors.size() < 2 or
+        neighbors.are_conforming() or not in_local_patch(element.id())) {
+      return false;
+    }
+    const size_t patch = patch_table.location(element.id())->patch;
+    const auto is_dg = [&patch_table](const size_t p) {
+      return patch_table.method(p) ==
+             evolution::patches::Method::DiscontinuousGalerkin;
+    };
+    return is_dg(patch) and
+           alg::all_of(neighbors, [&](const ElementId<3>& neighbor) {
+             if (not in_local_patch(neighbor)) {
+               return false;
+             }
+             const size_t neighbor_patch =
+                 patch_table.location(neighbor)->patch;
+             return neighbor_patch != patch and is_dg(neighbor_patch);
+           });
+  };
   for (const auto& [slot, direction] : host_faces) {
     const Element<3>& element = elements[slot];
     if (element.external_boundaries().contains(direction)) {
@@ -141,13 +176,20 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
             << element.id() << " has the FD neighbor " << neighbor
             << " in the direction " << direction);
       }
-      mortar.exchanged_on_device = mortar.neighbor_is_fd and
-                                   location->patch < local_patches.size() and
-                                   local_patches[location->patch];
       mortar.interpolated_on_device =
           interpolate_on_device and not face.multiple_nonconforming and
           mortar.info.interface_data_policy() ==
               InterfaceDataPolicy::NonconformingSelfInterpolates;
+      if (mortar.neighbor_is_fd) {
+        face.exchanged_on_device = in_local_patch(neighbor);
+      } else if (mortar.interpolated_on_device and neighbors.size() == 1 and
+                 in_local_patch(neighbor)) {
+        // The neighbor's face averages the data of its neighbors
+        const Element<3> neighbor_element = ::domain::create_initial_element(
+            neighbor, domain.blocks(), initial_refinement_levels);
+        face.exchanged_on_device = nonconforming_on_device(
+            neighbor_element, mortar.orientation(direction.opposite()));
+      }
       face.mortars.push_back(std::move(mortar));
     };
     if (face.multiple_nonconforming) {
@@ -158,17 +200,20 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
         face.neighbors_are_dg.push_back(
             not patch_table.location(neighbor).has_value());
       }
-      face.neighbors_received.resize(face.neighbors.size(), false);
-      number_of_messages_ += face.neighbors.size();
-      for (size_t n = 0; n < face.neighbors.size(); ++n) {
-        outgoing_.emplace_back(faces_.size(), n);
+      face.exchanged_on_device = nonconforming_on_device(element, direction);
+      if (not face.exchanged_on_device) {
+        face.neighbors_received.resize(face.neighbors.size(), false);
+        number_of_messages_ += face.neighbors.size();
+        for (size_t n = 0; n < face.neighbors.size(); ++n) {
+          outgoing_.emplace_back(faces_.size(), n);
+        }
       }
     } else {
       for (const auto& neighbor : neighbors) {
         add_mortar(neighbor, neighbor);
       }
-      for (size_t m = 0; m < face.mortars.size(); ++m) {
-        if (not face.mortars[m].exchanged_on_device) {
+      if (not face.exchanged_on_device) {
+        for (size_t m = 0; m < face.mortars.size(); ++m) {
           ++number_of_messages_;
           outgoing_.emplace_back(faces_.size(), m);
         }
@@ -313,6 +358,9 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
   std::vector<std::vector<size_t>> contributors(faces_.size());
   for (size_t f = 0; f < faces_.size(); ++f) {
     Face& face = faces_[f];
+    if (face.exchanged_on_device) {
+      continue;
+    }
     if (face.multiple_nonconforming) {
       const size_t number_of_points = face.face_mesh.number_of_grid_points();
       face.mortars.front().neighbor_data =
@@ -338,6 +386,11 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     }
     const size_t f = face_index->second;
     Face& face = faces_[f];
+    if (face.exchanged_on_device) {
+      ERROR("Got boundary data from "
+            << sender << " for " << receiver
+            << ", which exchange it in device memory");
+    }
     // As `receive_boundary_data`
     if (face.multiple_nonconforming) {
       // Summed in the order of the messages, as an element sums them
@@ -380,11 +433,6 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
                                       << " twice");
     }
     mortar.received = true;
-    if (mortar.exchanged_on_device) {
-      ERROR("Got boundary data from "
-            << sender << " for " << receiver
-            << ", which exchange it in device memory");
-    }
     if (mortar.neighbor_is_fd) {
       // The neighbor's ghost cells and RDMP data, as they arrived
       if (not data.ghost_cell_data.has_value()) {
@@ -454,6 +502,9 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
   });
   for (size_t f = 0; f < faces_.size(); ++f) {
     Face& face = faces_[f];
+    if (face.exchanged_on_device) {
+      continue;
+    }
     if (face.multiple_nonconforming) {
       DataVector& target = face.mortars.front().neighbor_data;
       const size_t number_of_points = contributors[f].size();
@@ -485,7 +536,8 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::exterior_data(
   exterior->resize(faces_.size());
   for (size_t f = 0; f < faces_.size(); ++f) {
     if (not(corrections_from_exterior(f) or corrections_on_mortar(f)) or
-        interpolated_on_device(f) or neighbor_is_fd(f)) {
+        interpolated_on_device(f) or neighbor_is_fd(f) or
+        exchanged_on_device(f)) {
       continue;
     }
     PackagedData& face_exterior = (*exterior)[f];
@@ -524,7 +576,8 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
         (corrections_from_exterior(f) or corrections_on_mortar(f))) {
       continue;
     }
-    if (interpolated_on_device(f) or neighbor_is_fd(f)) {
+    if (interpolated_on_device(f) or neighbor_is_fd(f) or
+        exchanged_on_device(f)) {
       ERROR("The neighbor's data of face "
             << f << " is interpolated or reconstructed by the caller, so its "
             << "corrections aren't computed here");

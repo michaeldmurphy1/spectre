@@ -89,14 +89,19 @@ class ReconstructorOnDevice {
    * width at least `ghost_zone_size()` (see `::fd::device::SplitVolumeView`).
    * Variables after the `reconstructed_face_tags` are ignored.
    * \param volume_extents the number of cells in each element.
+   *
+   * Besides 3D elements, this reconstructs along lines of cells (`Dim` 1),
+   * e.g. the lines through the face between a DG element and an FD neighbor
+   * (see `grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`).
    */
+  template <size_t Dim>
   void reconstruct(const Kokkos::DefaultExecutionSpace& exec,
-                   const std::array<::fd::device::StridedVolumeView, 3>&
+                   const std::array<::fd::device::StridedVolumeView, Dim>&
                        upper_side_of_face_vars,
-                   const std::array<::fd::device::StridedVolumeView, 3>&
+                   const std::array<::fd::device::StridedVolumeView, Dim>&
                        lower_side_of_face_vars,
                    const ::fd::device::SplitVolumeView& ghost_variables,
-                   const Index<3>& volume_extents);
+                   const Index<Dim>& volume_extents);
 
  private:
   size_t ghost_zone_size_ = 0;

@@ -57,9 +57,11 @@ DataVector to_host(const Kokkos::View<const double*>& device) {
   return result;
 }
 
-// Copies and matrices between buffers with offsets and variable strides
-void test_transfers(const gsl::not_null<std::mt19937*> generator) {
-  constexpr size_t number_of_variables = 3;
+// Copies and matrices between buffers with offsets and variable strides, for
+// fewer and more variables than the device interpolates at once
+void test_transfers(const gsl::not_null<std::mt19937*> generator,
+                    const size_t number_of_variables) {
+  CAPTURE(number_of_variables);
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
   // Two "elements" of 7 points each in the source, with a gap between
   // variables
@@ -291,7 +293,9 @@ void test_padding(const gsl::not_null<std::mt19937*> generator) {
 SPECTRE_TEST_CASE("Unit.FiniteDifference.Transfers.Kokkos",
                   "[Unit][NumericalAlgorithms]") {
   MAKE_GENERATOR(generator);
-  test_transfers(make_not_null(&generator));
+  for (const size_t number_of_variables : {3_st, 19_st}) {
+    test_transfers(make_not_null(&generator), number_of_variables);
+  }
   test_slicing<1>(make_not_null(&generator));
   test_slicing<2>(make_not_null(&generator));
   test_slicing<3>(make_not_null(&generator));

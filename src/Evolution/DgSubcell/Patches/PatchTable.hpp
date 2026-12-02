@@ -44,13 +44,19 @@ namespace evolution::dg::subcell::patches {
  * that never use subcell (see
  * `evolution::dg::subcell::subcell_allowed_in_element()`: those in or
  * bordering one of the `only_dg_block_ids`, or whose meshes don't support it)
- * that have no external boundaries and whose neighbors never use subcell
- * either, and whose external boundaries (if any) are among the
- * `dg_patch_external_boundaries` of their blocks (by direction in the block),
- * i.e. have boundary conditions that DG patches support. So they never border
- * FD elements, whose boundary data DG patches don't support, nor elements
- * that may switch to FD. (The other elements that never use subcell stay in
- * the `DgElementArray`.)
+ * are in DG patches (`evolution::patches::Method` is `DiscontinuousGalerkin`,
+ * see `evolution::dg::dg_patch`). The DG meshes of the elements are Legendre
+ * meshes with `i1_quadrature`, as `domain::create_initial_mesh()` creates
+ * them.
+ *
+ * Every element must be in a patch, so this ERRORs for an element that
+ * - may switch between DG and FD (neither of the above);
+ * - never uses subcell without `dg_patches`;
+ * - is in a DG patch and has an external boundary that isn't among the
+ *   `dg_patch_external_boundaries` of its block (by direction in the block),
+ *   i.e. whose boundary condition DG patches don't support;
+ * - is in a DG patch and has an FD neighbor that isn't the only neighbor in its
+ *   direction, in the same block and with the same mesh.
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(

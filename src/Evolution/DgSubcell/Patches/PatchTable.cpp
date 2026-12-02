@@ -51,29 +51,65 @@ evolution::patches::PatchTable<Dim> patch_table(
           return not subcell_allowed_in_element(
               candidate, dg_mesh_of(candidate), only_dg_block_ids);
         };
+        // Elements that use subcell for the whole evolution, which are in FD
+        // patches
+        const auto always_fd = [&](const Element<Dim>& candidate) {
+          return starts_on_subcell_grid(candidate, dg_mesh_of(candidate),
+                                        only_dg_block_ids,
+                                        subcell_enabled_at_external_boundary);
+        };
         Mesh<Dim> dg_mesh = dg_mesh_of(element);
-        if (dg_patches and never_fd(element)) {
-          const auto supported = [&](const Direction<Dim>& direction) {
-            const size_t block = element.id().block_id();
-            return block < dg_patch_external_boundaries.size() and
-                   dg_patch_external_boundaries[block].contains(direction);
-          };
-          if (not alg::all_of(element.external_boundaries(), supported) or
-              not alg::all_of(element.neighbors(), [&](const auto& neighbors) {
-                return alg::all_of(neighbors.second, [&](const auto& id) {
-                  return never_fd(domain::create_initial_element(
-                      id, blocks, initial_refinement_levels));
-                });
-              })) {
-            return std::nullopt;
+        if (always_fd(element)) {
+          return Kind{evolution::patches::Method::FiniteDifference,
+                      std::move(dg_mesh)};
+        }
+        if (not never_fd(element)) {
+          ERROR("The element "
+                << element.id()
+                << " may switch between DG and FD (it doesn't start on the "
+                   "subcell grid but may use subcell), which patches don't "
+                   "support: every element must be DG (in a DG patch) or FD "
+                   "(in an FD patch) for the whole evolution.");
+        }
+        if (not dg_patches) {
+          ERROR("The element "
+                << element.id()
+                << " never uses subcell (it is in or borders a DG-only block, "
+                   "or its mesh doesn't support subcell), but this executable "
+                   "has only FD patches, which evolve every element.");
+        }
+        const size_t block = element.id().block_id();
+        for (const auto& direction : element.external_boundaries()) {
+          if (block >= dg_patch_external_boundaries.size() or
+              not dg_patch_external_boundaries[block].contains(direction)) {
+            ERROR("The element "
+                  << element.id() << " of a DG patch has an external boundary "
+                  << "in direction " << direction
+                  << " whose boundary condition DG patches don't support.");
           }
         }
-        if (not starts_on_subcell_grid(element, dg_mesh, only_dg_block_ids,
-                                       subcell_enabled_at_external_boundary)) {
-          return std::nullopt;
+        // The neighbors that elements of DG patches support: those that never
+        // use subcell, and FD elements that are the only neighbor in their
+        // direction, in the same block (so aligned and conforming) and with the
+        // same mesh
+        for (const auto& [direction, neighbors] : element.neighbors()) {
+          for (const auto& id : neighbors) {
+            const Element<Dim> neighbor = domain::create_initial_element(
+                id, blocks, initial_refinement_levels);
+            if (not never_fd(neighbor) and
+                not(neighbors.size() == 1 and id.block_id() == block and
+                    dg_mesh_of(neighbor) == dg_mesh and always_fd(neighbor))) {
+              ERROR("The element "
+                    << element.id() << " of a DG patch has the FD neighbor "
+                    << id << " in direction " << direction
+                    << ", but DG patches support FD neighbors only if each is "
+                       "the only neighbor in its direction, in the same block "
+                       "and with the same mesh.");
+            }
+          }
         }
-        return typename evolution::patches::PatchTable<Dim>::Kind{
-            evolution::patches::Method::FiniteDifference, std::move(dg_mesh)};
+        return Kind{evolution::patches::Method::DiscontinuousGalerkin,
+                    std::move(dg_mesh)};
       },
       max_elements_per_patch,
       max_elements_per_dg_patch,

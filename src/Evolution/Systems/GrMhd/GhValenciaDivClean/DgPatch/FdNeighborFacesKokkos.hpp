@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Domain/InertialGeometryKokkos.hpp"
 #include "Evolution/DgSubcell/ReconstructionMethod.hpp"
@@ -19,6 +20,7 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphere.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -58,7 +60,10 @@ using HostFaces =
  *    neighbors' packaged data on the faces from them, as
  *    `subcell::NeighborPackagedData` does (with
  *    `subcell::neighbor_packaged_data_on_face`), on the PEs of the node that
- *    are idle.
+ *    are idle. Unlike `subcell::NeighborPackagedData`, which projects the
+ *    whole volume of the element to the subcells, only the cells next to the
+ *    face that the reconstruction reads (as many as the reconstructor's ghost
+ *    zone) are projected, so the results agree to roundoff.
  *
  * The elements of DG patches never switch to FD, and their FD neighbors never
  * switch to DG (with `AlwaysUseSubcells`) and don't use the RDMP data of
@@ -141,6 +146,10 @@ class FdNeighborFaces {
   evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method_{};
   VariableFixing::FixToAtmosphere<3> fix_to_atmosphere_{};
   std::vector<Direction<3>> face_directions_{};
+  // For each face direction, the projection to the subcells next to the face
+  // in the normal dimension, and the subcell mesh of those cells
+  std::vector<Matrix> slab_projections_{};
+  std::vector<Mesh<3>> slab_meshes_{};
   // The slots of the elements with FD neighbors (on the host and the device),
   // and for each of them its faces with FD neighbors (indices of `faces_`)
   std::vector<size_t> host_slots_{};

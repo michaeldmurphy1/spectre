@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/Block.hpp"
 #include "Domain/CoordinateMaps/Affine.hpp"
@@ -95,6 +96,19 @@ void insert_mortar_data(
   const auto& offsets = interpolator.interpolated_neighbor_data_offsets();
   const DataVector subset_of_mortar_data =
       interpolator.interpolate_to_neighbor(source_data);
+  // The matrix of the interpolation times each component
+  const Matrix& matrix = interpolator.host_to_neighbor_matrix();
+  REQUIRE(matrix.rows() == offsets.size());
+  REQUIRE(source_data.size() == 2 * matrix.columns());
+  for (size_t c = 0; c < 2; ++c) {
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      double expected = 0.0;
+      for (size_t j = 0; j < matrix.columns(); ++j) {
+        expected += matrix(i, j) * source_data[j + c * matrix.columns()];
+      }
+      CHECK(subset_of_mortar_data[i + c * offsets.size()] == approx(expected));
+    }
+  }
   for (size_t i = 0; i < offsets.size(); ++i) {
     mortar_data[offsets[i]] = subset_of_mortar_data[i];
     mortar_data[offsets[i] + target_mortar_mesh.number_of_grid_points()] =

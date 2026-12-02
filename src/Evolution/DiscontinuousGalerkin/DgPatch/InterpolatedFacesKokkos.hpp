@@ -58,6 +58,17 @@ class DeviceInterpolatedFaces {
   /// once they are written, before `apply()`
   void copy_to_device(const Kokkos::DefaultExecutionSpace& exec) const;
 
+  /// @{
+  /// The neighbors' data on the device that `apply()` interpolates, and the
+  /// offset and size of that of face `i` in it, e.g. to write the data of
+  /// faces whose neighbors' data is in device memory after `copy_to_device()`
+  const Kokkos::View<double*>& device_neighbor_data() const {
+    return device_neighbor_data_;
+  }
+  size_t data_offset(const size_t i) const { return host_data_offsets_[i]; }
+  size_t data_size(const size_t i) const { return host_data_sizes_[i]; }
+  /// @}
+
   /// Enqueue interpolating the neighbors' data of the faces in `direction`
   /// (of the last `copy_to_device()`) into `exterior` (indexed by face point,
   /// component and slot) on `exec`

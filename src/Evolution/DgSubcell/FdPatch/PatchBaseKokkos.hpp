@@ -159,10 +159,7 @@ class PatchBase {
           messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const {
-    ASSERT(device_messages.empty(),
-           "FD patches don't exchange data in device memory");
-    (void)device_messages;
-    return patch_elements_.received_all(messages);
+    return patch_elements_.received_all(messages, device_messages);
   }
 
   /// Receive the boundary data of a substep (see `FdPatchElements::receive()`)
@@ -171,18 +168,21 @@ class PatchBase {
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
           messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
-      /*device_messages*/) {
-    patch_elements_.receive(exec, messages, number_of_rdmp_values_);
+          device_messages) {
+    patch_elements_.receive(exec, messages, device_messages);
   }
 
   /// @{
-  /// FD patches exchange no data in device memory with other patches (see
-  /// `evolution::patches::Tags::DeviceDataInbox`)
+  /// The DG patches of the process with which the patch exchanges data in
+  /// device memory, and the buffer of its outbox that the last substep wrote
+  /// (see `evolution::patches::Tags::DeviceDataInbox` and
+  /// `FdPatchElements::device_neighbor_patches()`)
   const std::vector<size_t>& device_neighbor_patches() const {
-    static const std::vector<size_t> no_patches{};
-    return no_patches;
+    return patch_elements_.device_neighbor_patches();
   }
-  static size_t device_data_buffer() { return 0; }
+  size_t device_data_buffer() const {
+    return patch_elements_.device_data_buffer();
+  }
   /// @}
 
   /// The number of evolved values of each element, i.e., the number of

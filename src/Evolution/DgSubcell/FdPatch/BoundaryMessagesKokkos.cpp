@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -70,19 +71,33 @@ bool received_all_boundary_data(
     const GhostZones<Dim>& ghost_zones,
     const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
-        Dim>::messages_type& messages) {
-  if (messages.size() < ghost_zones.external_faces().size()) {
+        Dim>::messages_type& messages,
+    const std::vector<bool>& device_faces) {
+  const auto& faces = ghost_zones.external_faces();
+  const auto by_message = [&device_faces](const size_t f) {
+    return device_faces.empty() or not device_faces[f];
+  };
+  size_t number_of_messages = 0;
+  for (size_t f = 0; f < faces.size(); ++f) {
+    number_of_messages += static_cast<size_t>(by_message(f));
+  }
+  if (messages.size() < number_of_messages) {
     return false;
   }
   const auto index = index_messages<Dim>(messages);
-  return std::all_of(
-      ghost_zones.external_faces().begin(), ghost_zones.external_faces().end(),
-      [&element_ids, &messages = index](const auto& face) {
-        const auto receiver_messages = messages.find(element_ids[face.slot]);
-        return receiver_messages != messages.end() and
-               receiver_messages->second.contains(
-                   DirectionalId<Dim>{face.direction, face.neighbor});
-      });
+  for (size_t f = 0; f < faces.size(); ++f) {
+    if (not by_message(f)) {
+      continue;
+    }
+    const auto& face = faces[f];
+    const auto receiver_messages = index.find(element_ids[face.slot]);
+    if (receiver_messages == index.end() or
+        not receiver_messages->second.contains(
+            DirectionalId<Dim>{face.direction, face.neighbor})) {
+      return false;
+    }
+  }
+  return true;
 }
 
 template <size_t Dim>
@@ -93,7 +108,7 @@ void unpack_boundary_data(
     const Mesh<Dim>& dg_mesh, const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
         Dim>::messages_type& messages,
-    const size_t number_of_rdmp_values) {
+    const std::vector<bool>& device_faces) {
   if (ghost_data.size() != ghost_zones.external_data_size() or
       mortar_data.size() != packaged_data_from_dg.received_data_size()) {
     ERROR("The buffers have " << ghost_data.size() << " and "
@@ -105,9 +120,20 @@ void unpack_boundary_data(
   // Each face's data is copied independently, on the PEs of the node that are
   // idle
   const auto& external_faces = ghost_zones.external_faces();
+  // The faces of the elements whose data is exchanged in device memory
+  std::unordered_set<DirectionalId<Dim>> on_device{};
+  for (size_t f = 0; f < device_faces.size(); ++f) {
+    if (device_faces[f]) {
+      on_device.emplace(external_faces[f].direction,
+                        element_ids[external_faces[f].slot]);
+    }
+  }
   Parallel::parallel_for_on_node(external_faces.size(), [&](const size_t f) {
     const auto& face = external_faces[f];
     const ElementId<Dim>& receiver = element_ids[face.slot];
+    if (on_device.contains(DirectionalId<Dim>{face.direction, receiver})) {
+      return;
+    }
     const DirectionalId<Dim> sender{face.direction, face.neighbor};
     const auto& data = received(index, receiver, sender);
     if (not data.ghost_cell_data.has_value() or
@@ -142,6 +168,9 @@ void unpack_boundary_data(
   Parallel::parallel_for_on_node(dg_faces.size(), [&](const size_t f) {
     const auto& face = dg_faces[f];
     const ElementId<Dim>& receiver = element_ids[face.slot];
+    if (on_device.contains(DirectionalId<Dim>{face.direction, receiver})) {
+      return;
+    }
     const DirectionalId<Dim> sender{face.direction, face.neighbor};
     const auto& data = received(index, receiver, sender);
     if (not data.boundary_correction_data.has_value() or
@@ -182,10 +211,17 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
   const Mesh<Dim> subcell_mesh = fd::mesh(
       dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
   // Each message is packed independently, on the PEs of the node that are
-  // idle, into its place in the order of the faces
+  // idle, into its place in the order of the faces that send messages
   const auto& faces = ghost_zones.external_faces();
-  std::vector<OutgoingBoundaryData<Dim>> result(faces.size());
-  Parallel::parallel_for_on_node(faces.size(), [&](const size_t f) {
+  std::vector<size_t> sending{};
+  for (size_t f = 0; f < faces.size(); ++f) {
+    if (device_faces.empty() or not device_faces[f]) {
+      sending.push_back(f);
+    }
+  }
+  std::vector<OutgoingBoundaryData<Dim>> result(sending.size());
+  Parallel::parallel_for_on_node(sending.size(), [&](const size_t m) {
+    const size_t f = sending[m];
     const auto& face = faces[f];
     DataVector ghost_cell_data{face.send_size};
     const auto sent = send_data.subspan(face.send_offset, face.send_size);
@@ -215,7 +251,8 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
       const GhostZones<DIM(data)>& ghost_zones,                             \
       const std::vector<ElementId<DIM(data)>>& element_ids,                 \
       const typename evolution::patches::Tags::BoundaryDataInbox<DIM(       \
-          data)>::messages_type& messages);                                 \
+          data)>::messages_type& messages,                                  \
+      const std::vector<bool>& device_faces);                               \
   template void unpack_boundary_data(                                       \
       gsl::span<double> ghost_data, gsl::span<double> mortar_data,          \
       const GhostZones<DIM(data)>& ghost_zones,                             \
@@ -224,21 +261,14 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
       const std::vector<ElementId<DIM(data)>>& element_ids,                 \
       const typename evolution::patches::Tags::BoundaryDataInbox<DIM(       \
           data)>::messages_type& messages,                                  \
-      size_t number_of_rdmp_values);                                        \
+      const std::vector<bool>& device_faces);                               \
   template std::vector<OutgoingBoundaryData<DIM(data)>> pack_boundary_data( \
       const GhostZones<DIM(data)>& ghost_zones,                             \
       gsl::span<const double> send_data,                                    \
       const std::vector<ElementId<DIM(data)>>& element_ids,                 \
-      const Mesh<DIM(data)>& dg_mesh,                                       \
-      const std::vector<RdmpTciData>& rdmp_tci_data,                        \
-      const TimeStepId& next_time_step_id, int tci_status,                  \
-      size_t integration_order);                                            \
-  template std::vector<OutgoingInitialRdmpData<DIM(data)>>                  \
-  initial_rdmp_data_for_dg_neighbors(                                       \
-      const GhostZones<DIM(data)>& ghost_zones,                             \
-      const std::vector<ElementId<DIM(data)>>& element_ids,                 \
-      const std::vector<RdmpTciData>& rdmp_tci_data);                       \
-  template size_t number_of_dg_faces(const GhostZones<DIM(data)>& ghost_zones);
+      const Mesh<DIM(data)>& dg_mesh, const TimeStepId& next_time_step_id,  \
+      int tci_status, size_t integration_order,                             \
+      const std::vector<bool>& device_faces);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

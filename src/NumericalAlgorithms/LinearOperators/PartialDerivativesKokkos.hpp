@@ -179,7 +179,12 @@ class DevicePartialDerivatives {
  * of their divergences). The terms are summed in the order of the host. The
  * inverse Jacobian is as for `DevicePartialDerivatives`. One team of threads
  * computes one component of the divergence of one element in scratch memory
- * (see `DeviceLogicalDerivatives`).
+ * (see `DeviceLogicalDerivatives`). If the buffers of an element don't fit in
+ * shared memory (large elements, e.g. of filled cylinders or spherical
+ * shells), one team computes one of the nine terms
+ * \f$(\partial \xi^d / \partial x^i)\, \partial_d F^i\f$ of a component
+ * instead, for more teams in parallel, and a second kernel sums them in the
+ * same order.
  */
 class DeviceDivergence {
  public:
@@ -201,6 +206,9 @@ class DeviceDivergence {
   DeviceLogicalDerivatives logical_derivatives_{};
   Kokkos::View<size_t**> components_{};
   size_t number_of_source_components_ = 0;
+  // For meshes whose buffers don't fit in shared memory: the terms of the
+  // divergence, each computed by its own team
+  Kokkos::View<double***, Kokkos::LayoutLeft> terms_{};
 };
 
 /// The `components` of `DevicePartialDerivatives` that compute the

@@ -31,10 +31,10 @@ namespace TensorYlmFilter_detail {
 // mode) at `mode_offsets`, and its rows with entries (by their indices in the
 // block) at `row_offsets`, with their entries (columns in the block and
 // values) at `entry_offsets`. Each block is filtered on its own, in place,
-// by `team_size` points at a time.
+// `points_per_team` points at a time.
 struct ModeBlocks {
   size_t max_modes = 0;
-  size_t team_size = 1;
+  size_t points_per_team = 1;
   size_t number_of_blocks = 0;
   Kokkos::View<uint32_t*> mode_offsets{};
   Kokkos::View<uint32_t*> modes{};

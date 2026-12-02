@@ -154,6 +154,11 @@ void Transfers::copy_to_device(const Kokkos::DefaultExecutionSpace& exec) {
   on_device_ = true;
 }
 
+namespace {
+// The variables that the threads of `Transfers::apply` interpolate at once
+constexpr size_t variables_per_pass = 8;
+}  // namespace
+
 void Transfers::apply(const Kokkos::DefaultExecutionSpace& exec,
                       const Kokkos::View<double*>& destination,
                       const Kokkos::View<const double*>& source,
@@ -189,17 +194,36 @@ void Transfers::apply(const Kokkos::DefaultExecutionSpace& exec,
           }
         } else {
           const size_t matrix_row = transfer.matrix_offset + point_in_source;
-          for (size_t var = 0; var < number_of_variables; ++var) {
-            double value = 0.0;
+          // A few variables at a time, so that each entry of the matrix row
+          // is read once for all of them rather than once for each (the
+          // matrices are read from the L2 cache, whose bandwidth bounds the
+          // kernel). Each variable is summed in the order of the columns.
+          for (size_t first = 0; first < number_of_variables;
+               first += variables_per_pass) {
+            Kokkos::Array<double, variables_per_pass> values{};
             for (size_t column = 0; column < transfer.matrix_columns;
                  ++column) {
-              value +=
-                  matrix_values(matrix_row + column * transfer.matrix_rows) *
-                  source(source_index + column);
+              const double matrix_value =
+                  matrix_values(matrix_row + column * transfer.matrix_rows);
+              for (size_t v = 0; v < variables_per_pass; ++v) {
+                if (first + v < number_of_variables) {
+                  values[v] +=
+                      matrix_value *
+                      source(source_index +
+                             v * transfer.source_variable_stride + column);
+                }
+              }
             }
-            destination(destination_index) = value;
-            source_index += transfer.source_variable_stride;
-            destination_index += transfer.destination_variable_stride;
+            for (size_t v = 0;
+                 v < variables_per_pass and first + v < number_of_variables;
+                 ++v) {
+              destination(destination_index +
+                          v * transfer.destination_variable_stride) = values[v];
+            }
+            source_index +=
+                variables_per_pass * transfer.source_variable_stride;
+            destination_index +=
+                variables_per_pass * transfer.destination_variable_stride;
           }
         }
       });

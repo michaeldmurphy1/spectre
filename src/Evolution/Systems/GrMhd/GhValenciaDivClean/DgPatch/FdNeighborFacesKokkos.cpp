@@ -7,12 +7,16 @@
 #include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "DataStructures/ApplyMatrices.hpp"
 #include "DataStructures/DataVector.hpp"
+#include "DataStructures/Index.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/Tensor/Slice.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
@@ -22,17 +26,22 @@
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/Side.hpp"
 #include "Evolution/DgSubcell/GhostData.hpp"
+#include "Evolution/DgSubcell/Matrices.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
-#include "Evolution/DgSubcell/Projection.hpp"
 #include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/NeighborPackagedData.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/PrimitiveGhostData.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Tags.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Parity.hpp"
+#include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "Parallel/NodeLoopKokkos.hpp"
 #include "PointwiseFunctions/Hydro/EquationsOfState/EquationOfState.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/MakeArray.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
 namespace {
@@ -111,6 +120,36 @@ FdNeighborFaces::FdNeighborFaces(
         dg_mesh_.slice_away(face_directions_[face].dimension())
             .number_of_grid_points(),
         slots_in_direction[face].size());
+  }
+  // For each face direction, the projection to the subcells next to the face
+  // in the normal dimension (the rows of the projection to all subcells), and
+  // the subcell mesh of those cells
+  const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(dg_mesh_);
+  const size_t ghost_zone_size = reconstructor_->ghost_zone_size();
+  for (const Direction<3>& direction : face_directions_) {
+    const size_t dimension = direction.dimension();
+    const size_t number_of_subcells = subcell_mesh.extents(dimension);
+    if (ghost_zone_size > number_of_subcells) {
+      ERROR("The ghost zone size " << ghost_zone_size << " exceeds the "
+                                   << number_of_subcells << " subcells");
+    }
+    const Matrix& full = evolution::dg::subcell::fd::projection_matrix(
+        dg_mesh_.slice_through(dimension), number_of_subcells,
+        Spectral::Quadrature::CellCentered, Spectral::Parity::Even);
+    const size_t first_row = direction.side() == Side::Lower
+                                 ? 0
+                                 : number_of_subcells - ghost_zone_size;
+    Matrix& slab =
+        slab_projections_.emplace_back(ghost_zone_size, full.columns());
+    for (size_t row = 0; row < ghost_zone_size; ++row) {
+      for (size_t column = 0; column < full.columns(); ++column) {
+        slab(row, column) = full(first_row + row, column);
+      }
+    }
+    Index<3> slab_extents = subcell_mesh.extents();
+    slab_extents[dimension] = ghost_zone_size;
+    slab_meshes_.emplace_back(slab_extents.indices(), subcell_mesh.basis(),
+                              subcell_mesh.quadrature());
   }
   ghost_data_.resize(number_of_slots);
   ghost_data_by_slot_.resize(elements_.size());
@@ -191,7 +230,6 @@ void FdNeighborFaces::exterior_data(
                                tmpl::front<subcell::gh_tags_on_device>>);
   const Index<3> subcell_extents =
       evolution::dg::subcell::fd::mesh(dg_mesh_).extents();
-  const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(dg_mesh_);
   // Each element's faces are reconstructed independently, on the PEs of the
   // node that are idle
   Parallel::parallel_for_on_node(host_slots_.size(), [&](const size_t i) {
@@ -207,19 +245,32 @@ void FdNeighborFaces::exterior_data(
     if (mesh_is_moving_) {
       set_data_ref_to_element(make_not_null(&geometry), geometry_, i);
     }
-    // As `NeighborPackagedData`, projecting the whole volume
-    const Variables<Tags::spacetime_reconstruction_tags>
-        subcell_volume_spacetime_vars = evolution::dg::subcell::fd::project(
-            Variables<Tags::spacetime_reconstruction_tags>{
-                evolved.data(), Variables<Tags::spacetime_reconstruction_tags>::
-                                        number_of_independent_components *
-                                    evolved.number_of_grid_points()},
-            dg_mesh_, subcell_extents);
-    const auto subcell_volume_prims = evolution::dg::subcell::fd::project(
-        primitives, dg_mesh_, subcell_extents);
+    const Variables<Tags::spacetime_reconstruction_tags> spacetime_vars{
+        evolved.data(), Variables<Tags::spacetime_reconstruction_tags>::
+                                number_of_independent_components *
+                            evolved.number_of_grid_points()};
     for (const size_t index : faces_of_slot_[i]) {
       const Face& face = faces_[index];
       const Direction<3>& direction = face_directions_[face.face];
+      // Only the cells next to the face, which the reconstruction reads, are
+      // projected to the subcells (`NeighborPackagedData` projects the whole
+      // volume): the rows of the projection in the normal dimension for these
+      // cells
+      const Matrix empty{};
+      auto projection = make_array<3>(std::cref(empty));
+      for (size_t d = 0; d < 3; ++d) {
+        gsl::at(projection, d) =
+            d == direction.dimension()
+                ? std::cref(slab_projections_[face.face])
+                : std::cref(evolution::dg::subcell::fd::projection_matrix(
+                      dg_mesh_.slice_through(d), subcell_extents[d],
+                      Spectral::Quadrature::CellCentered,
+                      Spectral::Parity::Even));
+      }
+      const auto subcell_volume_spacetime_vars =
+          apply_matrices(projection, spacetime_vars, dg_mesh_.extents());
+      const auto subcell_volume_prims =
+          apply_matrices(projection, primitives, dg_mesh_.extents());
       if (not host_faces.neighbor_is_fd(face.host_face)) {
         ERROR("The host face " << face.host_face << " of element "
                                << element.id() << " has no FD neighbor");
@@ -264,9 +315,9 @@ void FdNeighborFaces::exterior_data(
       const DataVector packaged_data =
           subcell::neighbor_packaged_data_on_face<fd_patch::System>(
               boundary_correction, *reconstructor_, equation_of_state,
-              fix_to_atmosphere_, element, ghost_data, dg_mesh_, subcell_mesh,
-              reconstruction_method_, subcell_volume_prims,
-              subcell_volume_spacetime_vars, direction,
+              fix_to_atmosphere_, element, ghost_data, dg_mesh_,
+              slab_meshes_[face.face], reconstruction_method_,
+              subcell_volume_prims, subcell_volume_spacetime_vars, direction,
               mesh_velocity_on_dg_face,
               data_on_slice(get<gh::Tags::ConstraintGamma1>(gammas),
                             dg_mesh_.extents(), direction.dimension(),

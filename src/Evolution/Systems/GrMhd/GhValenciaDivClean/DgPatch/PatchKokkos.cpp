@@ -210,11 +210,18 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
   // The neighbors' data of the faces with non-conforming neighbors that the
   // faces interpolate to their points is interpolated on the device
-  // The faces with FD neighbors in patches of this process exchange their
-  // data with them in device memory
-  host_faces_ = HostFaces{domain,     patch_table, patch_elements_.elements(),
-                          mesh,       host_faces,  initial_extents,
-                          quadrature, true,        local_patches};
+  // The faces with FD neighbors, or of non-conforming interfaces, in patches of
+  // this process exchange their data with them in device memory
+  host_faces_ = HostFaces{domain,
+                          patch_table,
+                          patch_elements_.elements(),
+                          mesh,
+                          host_faces,
+                          initial_refinement_levels,
+                          initial_extents,
+                          quadrature,
+                          true,
+                          local_patches};
   // The faces with FD neighbors
   {
     std::vector<FdNeighborFaces::Face> fd_neighbor_faces{};
@@ -266,6 +273,68 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           exec, interpolated, patch_elements_.face_directions().size(),
           HostFaces::PackagedData::number_of_independent_components};
     }
+  }
+  // The faces of non-conforming interfaces exchanged in device memory
+  {
+    using NonconformingFaces =
+        evolution::dg::dg_patch::DeviceNonconformingFaces;
+    std::vector<NonconformingFaces::InterpolatingFace> interpolating{};
+    std::vector<NonconformingFaces::AveragingFace> averaging{};
+    for (size_t f = 0; f < host_faces_.size(); ++f) {
+      if (not host_faces_.exchanged_on_device(f) or
+          host_faces_.neighbor_is_fd(f)) {
+        continue;
+      }
+      const auto [slot, face] = patch_elements_.host_faces()[f];
+      const Element<3>& element = patch_elements_.elements()[slot];
+      const Direction<3>& direction = patch_elements_.face_directions()[face];
+      const auto& neighbors = element.neighbors().at(direction);
+      // The neighbor's face, by its direction and element
+      const auto neighbor_face = [&](const ElementId<3>& neighbor) {
+        return std::pair{patch_table.location(neighbor)->patch,
+                         DirectionalId<3>{neighbors.orientation(neighbor)(
+                                              direction.opposite()),
+                                          neighbor}};
+      };
+      if (host_faces_.averages_neighbors(f)) {
+        auto& averaging_face =
+            averaging.emplace_back(NonconformingFaces::AveragingFace{
+                .face = face,
+                .slot = slot,
+                .id = DirectionalId<3>{direction, element.id()},
+                .neighbors = {}});
+        for (const auto& neighbor : neighbors) {
+          averaging_face.neighbors.push_back(neighbor_face(neighbor));
+        }
+      } else {
+        const auto [neighbor_patch, neighbor_id] =
+            neighbor_face(*neighbors.begin());
+        interpolating.push_back(NonconformingFaces::InterpolatingFace{
+            .face = face,
+            .slot = slot,
+            .id = DirectionalId<3>{direction, element.id()},
+            .neighbor_patch = neighbor_patch,
+            .neighbor = neighbor_id,
+            .interpolated = static_cast<size_t>(
+                std::distance(interpolated_host_faces_.begin(),
+                              std::ranges::find(interpolated_host_faces_, f))),
+            .to_neighbor = host_faces_.matrix_to_neighbor(f),
+            .neighbor_points = host_faces_.neighbor_points(f)});
+      }
+    }
+    std::vector<size_t> face_points{};
+    for (const auto& direction : patch_elements_.face_directions()) {
+      face_points.push_back(
+          mesh.slice_away(direction.dimension()).number_of_grid_points());
+    }
+    nonconforming_faces_ = NonconformingFaces{
+        exec,
+        patch,
+        face_points,
+        HostFaces::PackagedData::number_of_independent_components,
+        std::move(interpolating),
+        std::move(averaging),
+        interpolated_faces_};
   }
   // The faces on external boundaries and their boundary conditions
   {
@@ -452,8 +521,13 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       exchange_batches,
       exchange_batches};
   // The patches that exchange data with this one in device memory: DG patches
-  // (`face_exchange_`) and FD patches (`fd_neighbor_faces_`)
+  // (`face_exchange_` and `nonconforming_faces_`) and FD patches
+  // (`fd_neighbor_faces_`)
+  std::vector<size_t> dg_neighbor_patches{};
   std::ranges::set_union(face_exchange_.neighbor_patches(),
+                         nonconforming_faces_.neighbor_patches(),
+                         std::back_inserter(dg_neighbor_patches));
+  std::ranges::set_union(dg_neighbor_patches,
                          fd_neighbor_faces_.device_neighbor_patches(),
                          std::back_inserter(device_neighbor_patches_));
 }
@@ -831,6 +905,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The faces that other patches of the process read in device memory,
   // complete after the wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
+  // The faces of non-conforming interfaces exchanged in device memory, in the
+  // same buffer
+  nonconforming_faces_.write(exec, exchange_batches(), device_data_buffer_);
   // The data of the elements with FD neighbors: for their ghost data, which
   // the host computes after the wait below for the neighbors outside this
   // process, the outboxes for the FD patches of this process (in the same
@@ -960,8 +1037,12 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
         device_notices_, boundary_correction_->valencia_correction(),
         fixing_.equation_of_state());
     // The neighbors' data that the device interpolates, through pinned memory
+    // unless it is in device memory (copied after the pinned memory)
     Parallel::parallel_for_on_node(
         interpolated_host_faces_.size(), [this](const size_t i) {
+          if (host_faces_.exchanged_on_device(interpolated_host_faces_[i])) {
+            return;
+          }
           const DataVector& data =
               host_faces_.neighbor_data(interpolated_host_faces_[i]);
           const gsl::span<double> destination =
@@ -975,6 +1056,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           }
         });
     interpolated_faces_.copy_to_device(exec);
+    nonconforming_faces_.read(exec, device_notices_);
     host_faces_.boundary_corrections(make_not_null(&host_face_corrections_),
                                      host_face_packaged_data_,
                                      *boundary_correction_, false);
@@ -1012,6 +1094,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       // Those whose FD neighbor's data is reconstructed on the device
       fd_neighbor_faces_.scatter_exterior(exec, face,
                                           exterior_data_[face].view());
+      // Those whose non-conforming neighbors' data is averaged on the device
+      nonconforming_faces_.apply(exec, face, exterior_data_[face].view());
     }
     // The neighbors' data of the faces exchanged in device memory
     face_exchange_.gather(exec, exterior_data_[face].view(), face,

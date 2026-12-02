@@ -25,6 +25,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
@@ -120,6 +121,13 @@ using System = fd_patch::System;
  * the neighbors' packaged data on the faces is reconstructed on the device
  * from the neighbors' ghost cells with the FD `reconstructor` (see
  * `FdNeighborFaces`).
+ *
+ * The faces with neighbors in other patches of this process exchange their
+ * data with them in device memory instead of through the host: conforming
+ * faces between DG patches (`evolution::dg::dg_patch::DeviceFaceExchange`),
+ * faces with FD neighbors (`FdNeighborFaces`), and the faces of
+ * non-conforming interfaces
+ * (`evolution::dg::dg_patch::DeviceNonconformingFaces`).
  *
  * The state and the operations are split as for FD patches (see
  * `fd_patch::Patch`). Supported are the harmonic gauge, damping functions
@@ -453,6 +461,9 @@ class Patch {
   // points, and that interpolation
   std::vector<size_t> interpolated_host_faces_{};
   evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
+  // The faces of non-conforming interfaces whose data is exchanged with
+  // patches of the process in device memory
+  evolution::dg::dg_patch::DeviceNonconformingFaces nonconforming_faces_{};
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};

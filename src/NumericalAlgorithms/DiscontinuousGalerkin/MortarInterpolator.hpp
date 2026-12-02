@@ -105,6 +105,17 @@ class MortarInterpolator {
     return neighbor_to_host_interpolant_.matrix();
   }
 
+  /// \brief The matrix of `interpolate_to_neighbor`: the data of each
+  /// component at the `interpolated_neighbor_data_offsets()` of the neighbor
+  /// mortar is this matrix times the data of the component on the host mortar
+  ///
+  /// \details It has a row for each of these points and a column for each grid
+  /// point of the host mortar mesh, e.g. to apply it elsewhere (such as on a
+  /// GPU).
+  const Matrix& host_to_neighbor_matrix() const {
+    return host_to_neighbor_interpolant_.matrix();
+  }
+
   /// \brief The neighbor mortar mesh that is used to compute the target points
   /// and offsets when interpolating to the neighbor
   const Mesh<Dim - 1>& neighbor_mortar_mesh() const {

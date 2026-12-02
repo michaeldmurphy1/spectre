@@ -429,10 +429,12 @@ sends its neighbor patches only a notice with the buffer to read
 with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
 with FD patches (the ghost cells of the FD elements, and the ghost variables
 and packaged data of the DG elements, see
-`grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`). Only the data on faces
-with the elements of the `DgElementArray` and of patches in other processes
-(and, for now, with non-conforming neighbors) is copied to the host and sent as
-Charm++ messages.
+`grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`), as well as across
+non-conforming interfaces, e.g. between cubes and filled cylinders (the data
+interpolated to the points of the neighbors' faces, see
+`evolution::dg::dg_patch::DeviceNonconformingFaces`). Only the data on faces
+with the elements of the `DgElementArray` and of patches in other processes is
+copied to the host and sent as Charm++ messages.
 
 To the rest of the executable, the elements of a patch look like elements of
 the `DgElementArray`: their neighbors there send them their boundary data (see

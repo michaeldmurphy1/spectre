@@ -76,6 +76,13 @@ namespace evolution::dg::dg_patch {
  * caller interpolates it (`neighbor_data()` and `interpolation_matrix()`),
  * e.g. on the device, instead of `exterior_data()`.
  *
+ * The faces whose neighbors are all in patches of this process can exchange
+ * their data with them in device memory instead of messages (see
+ * `exchanged_on_device()`): faces with FD neighbors, and with
+ * `interpolate_on_device` the non-conforming interfaces whose faces are all in
+ * DG patches of this process (the face with several neighbors in a patch other
+ * than theirs).
+ *
  * Each face's data is copied once per substep, into the messages; the
  * packaged data and the neighbors' data are used in place otherwise. The
  * messages are packed, and the received data of each mortar stored, on the
@@ -108,15 +115,17 @@ class HostFaces {
    *
    * \details The meshes of the neighbors are their initial meshes (with
    * `initial_extents` and `quadrature`), as an element's
-   * `Initialization::Domain` sets them up. The FD neighbors in the
+   * `Initialization::Domain` sets them up (and the neighbors' elements with
+   * `initial_refinement_levels`). The faces whose neighbors are in the
    * `local_patches` (the patches of this process, indexed by patch, or empty
-   * for none) exchange their data with the patch in device memory, so their
-   * faces have no messages (see `exchanged_on_device()`).
+   * for none) can exchange their data with them in device memory, so they
+   * have no messages (see `exchanged_on_device()`).
    */
   HostFaces(const Domain<3>& domain,
             const evolution::patches::PatchTable<3>& patch_table,
             const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
             const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
+            const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
             const std::vector<std::array<size_t, 3>>& initial_extents,
             Spectral::Quadrature quadrature, bool interpolate_on_device = false,
             const std::vector<bool>& local_patches = {});
@@ -176,11 +185,25 @@ class HostFaces {
            faces_[f].mortars.front().neighbor_is_fd;
   }
 
-  /// Whether the face `f` has an FD neighbor in a patch of this process, with
-  /// which the caller exchanges the data in device memory: the face sends no
-  /// messages and receives none, and has no `neighbor_data()`
+  /// Whether the caller exchanges the data of the face `f` with its neighbors
+  /// in device memory: the face sends no messages and receives none, and has
+  /// no `neighbor_data()`. These are the faces with an FD neighbor in a patch
+  /// of this process (`neighbor_is_fd()`), and, if the constructor's
+  /// `interpolate_on_device`, the faces of non-conforming interfaces whose
+  /// faces are all in DG patches of this process: the faces with one
+  /// neighbor (`interpolated_on_device()`), which send their data
+  /// interpolated to the points of the neighbor's face that they cover (see
+  /// `matrix_to_neighbor()`), and the faces with several neighbors in other
+  /// patches (`averages_neighbors()`).
   bool exchanged_on_device(const size_t f) const {
-    return neighbor_is_fd(f) and faces_[f].mortars.front().exchanged_on_device;
+    return faces_[f].exchanged_on_device;
+  }
+
+  /// Whether the face `f` has several non-conforming neighbors, which each
+  /// interpolate their data to some of the face's points, and whose values at
+  /// each point are averaged
+  bool averages_neighbors(const size_t f) const {
+    return faces_[f].multiple_nonconforming;
   }
 
   /// Whether the neighbor's data of the face `f` is interpolated to the
@@ -210,6 +233,25 @@ class HostFaces {
   /// @}
 
   /// @{
+  /// For a face `f` with `interpolated_on_device()`: the matrix that
+  /// interpolates each component of the face's data to some points of the
+  /// neighbor's face (see `dg::MortarInterpolator::host_to_neighbor_matrix`),
+  /// and those points
+  const Matrix& matrix_to_neighbor(const size_t f) const {
+    return faces_[f]
+        .mortars.front()
+        .info.interpolator()
+        ->host_to_neighbor_matrix();
+  }
+  const std::vector<size_t>& neighbor_points(const size_t f) const {
+    return faces_[f]
+        .mortars.front()
+        .info.interpolator()
+        ->interpolated_neighbor_data_offsets();
+  }
+  /// @}
+
+  /// @{
   /// The mesh and size of the mortar of the face `f` with
   /// `corrections_from_exterior()` or `corrections_on_mortar()`, and the mesh
   /// of the face
@@ -226,7 +268,8 @@ class HostFaces {
   /// Copy the neighbors' data of the last `receive()` on the mortars of the
   /// faces with `corrections_from_exterior()` or `corrections_on_mortar()`
   /// into their `exterior` (in the order of the faces; the others and those
-  /// with `interpolated_on_device()` or `neighbor_is_fd()` are left alone).
+  /// with `interpolated_on_device()`, `neighbor_is_fd()` or
+  /// `exchanged_on_device()` are left alone).
   /// The `exterior` may refer to memory owned elsewhere if it has the sizes of
   /// the mortars.
   void exterior_data(gsl::not_null<std::vector<PackagedData>*> exterior) const;
@@ -260,8 +303,6 @@ class HostFaces {
     // Whether the neighbor is an FD element (of an FD patch), which gets our
     // ghost data and sends its own instead of its packaged data
     bool neighbor_is_fd = false;
-    // Whether the data is exchanged with the FD neighbor in device memory
-    bool exchanged_on_device = false;
     // Whether the neighbor's data is kept as it arrived, for the caller to
     // interpolate it (see `interpolated_on_device()`)
     bool interpolated_on_device = false;
@@ -278,6 +319,8 @@ class HostFaces {
     Direction<3> direction{};
     Mesh<2> face_mesh{};
     bool multiple_nonconforming = false;
+    // Whether the data is exchanged with the neighbors in device memory
+    bool exchanged_on_device = false;
     // One mortar for each neighbor, or one for all neighbors with
     // `multiple_nonconforming`
     std::vector<Mortar> mortars{};

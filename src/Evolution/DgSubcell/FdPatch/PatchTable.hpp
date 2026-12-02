@@ -49,13 +49,14 @@ namespace evolution::dg::subcell::fd_patch {
  * `DiscontinuousGalerkin`) are the elements that never use subcell (see
  * `evolution::dg::subcell::subcell_allowed_in_element()`: those in or
  * bordering one of the `only_dg_block_ids`, or whose meshes don't support it)
- * that have no external boundaries and whose neighbors never use subcell
- * either, and whose external boundaries (if any) are among the
+ * whose external boundaries (if any) are among the
  * `dg_patch_external_boundaries` of their blocks (by direction in the block),
- * i.e. have boundary conditions that DG patches support. So they never border
- * FD elements, whose boundary data DG patches don't support, nor elements
- * that may switch to FD. (The other elements that never use subcell stay in
- * the `DgElementArray`.)
+ * i.e. have boundary conditions that DG patches support, and whose neighbors
+ * either never use subcell either or are FD elements (in FD patches) that DG
+ * patches support: the only neighbor in their direction, in the same block
+ * and with the same mesh. So they never border elements that may switch
+ * between DG and FD. (The other elements that never use subcell stay in the
+ * `DgElementArray`.)
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(

@@ -14,6 +14,7 @@ spectre_target_headers(
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
   DeviceObservationsKokkos.hpp
+  DeviceOutboxesKokkos.hpp
   ElementBoxesKokkos.hpp
   EventActionsKokkos.hpp
   EventsOnElements.hpp
@@ -41,6 +42,7 @@ spectre_target_sources(
   PRIVATE
   DeviceComputeTagsKokkos.cpp
   DeviceObservationsKokkos.cpp
+  DeviceOutboxesKokkos.cpp
   GridToInertial.cpp
   PatchElementsKokkos.cpp
   PatchTable.cpp

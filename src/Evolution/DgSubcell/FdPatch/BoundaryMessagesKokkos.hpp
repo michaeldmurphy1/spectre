@@ -39,14 +39,18 @@ using OutgoingBoundaryData = evolution::patches::OutgoingBoundaryData<Dim>;
  * faces of the patch whose neighbor is outside the patch (see
  * `GhostZones::external_faces()`).
  *
- * `element_ids` are the elements of the patch in slot order.
+ * `element_ids` are the elements of the patch in slot order. The external
+ * faces for which `device_faces` (indexed like
+ * `GhostZones::external_faces()`, or empty for none) is true exchange their
+ * data in device memory, so they get no messages.
  */
 template <size_t Dim>
 bool received_all_boundary_data(
     const GhostZones<Dim>& ghost_zones,
     const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
-        Dim>::messages_type& messages);
+        Dim>::messages_type& messages,
+    const std::vector<bool>& device_faces = {});
 
 /*!
  * \brief Copy the received `messages` of a time step into the buffers of
@@ -59,7 +63,9 @@ bool received_all_boundary_data(
  * size or isn't on the mesh that it is projected or copied from: the
  * `dg_mesh` for the volume data of DG neighbors, its subcell mesh for the
  * ghost data of the FD elements of other patches, and its faces for the
- * mortar data.
+ * mortar data. The data of the `device_faces` (see
+ * `received_all_boundary_data`) and of the faces of `packaged_data_from_dg`
+ * with the same element and direction is left alone.
  */
 template <size_t Dim>
 void unpack_boundary_data(
@@ -69,7 +75,7 @@ void unpack_boundary_data(
     const Mesh<Dim>& dg_mesh, const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
         Dim>::messages_type& messages,
-    size_t number_of_rdmp_values);
+    size_t number_of_rdmp_values, const std::vector<bool>& device_faces = {});
 
 /*!
  * \brief The boundary data that the elements of a patch send to their
@@ -80,7 +86,8 @@ void unpack_boundary_data(
  * `evolution::dg::subcell::Actions::SendDataForReconstruction`): the sliced
  * ghost data followed by the maximum and then the minimum RDMP values of the
  * sending element, with the DG mesh `dg_mesh` and the subcell mesh of the
- * sender.
+ * sender. No messages are sent for the `device_faces` (see
+ * `received_all_boundary_data`).
  */
 template <size_t Dim>
 std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
@@ -88,7 +95,7 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
     const std::vector<ElementId<Dim>>& element_ids, const Mesh<Dim>& dg_mesh,
     const std::vector<RdmpTciData>& rdmp_tci_data,
     const TimeStepId& next_time_step_id, int tci_status,
-    size_t integration_order);
+    size_t integration_order, const std::vector<bool>& device_faces = {});
 
 /// The initial RDMP data that an element of a patch sends to a DG neighbor
 template <size_t Dim>

@@ -15,6 +15,7 @@ if (SPECTRE_KOKKOS)
   list(APPEND LIBRARY_SOURCES
     Test_ActionsKokkos.cpp
     Test_DeviceObservationsKokkos.cpp
+    Test_DeviceOutboxesKokkos.cpp
     Test_HostCopyKokkos.cpp
     Test_PatchVariantKokkos.cpp
     Test_SavedBatchesKokkos.cpp

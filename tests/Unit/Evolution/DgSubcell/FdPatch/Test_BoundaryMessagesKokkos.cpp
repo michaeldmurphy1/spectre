@@ -244,6 +244,43 @@ void test_exchange_between_patches() {
           gsl::span<double>{}, ghost_zones[1], packaged_data_from_dg[1],
           dg_mesh, patches.element_ids(1), messages, 4),
       Catch::Matchers::ContainsSubstring("didn't receive data from"));
+
+  // The face of the element without messages exchanges its data in device
+  // memory: the patch has all messages, leaves the face's data alone, and
+  // sends no message for it
+  const auto& external_faces = ghost_zones[1].external_faces();
+  REQUIRE(external_faces.size() == 2);
+  std::vector<bool> device_faces(external_faces.size(), false);
+  size_t device_face = 0;
+  for (size_t f = 0; f < external_faces.size(); ++f) {
+    if (external_faces[f].slot == 0) {
+      device_faces[f] = true;
+      device_face = f;
+    }
+  }
+  CHECK(fd_patch::received_all_boundary_data(
+      ghost_zones[1], patches.element_ids(1), messages, device_faces));
+  std::ranges::fill(host_external_data, -7.0);
+  fd_patch::unpack_boundary_data(
+      gsl::span<double>{host_external_data.data(), host_external_data.size()},
+      gsl::span<double>{}, ghost_zones[1], packaged_data_from_dg[1], dg_mesh,
+      patches.element_ids(1), messages, 4, device_faces);
+  for (size_t f = 0; f < external_faces.size(); ++f) {
+    const auto& face = external_faces[f];
+    for (size_t i = 0; i < face.data_size; ++i) {
+      CHECK((host_external_data[face.data_offset + i] == -7.0) ==
+            (f == device_face));
+    }
+  }
+  const std::vector<double> send_data(ghost_zones[1].send_data_size(), 0.0);
+  const auto outgoing = fd_patch::pack_boundary_data(
+      ghost_zones[1],
+      gsl::span<const double>{send_data.data(), send_data.size()},
+      patches.element_ids(1), dg_mesh,
+      std::vector<RdmpTciData>{make_rdmp(0), make_rdmp(1)}, next_time_step_id,
+      3, 2, device_faces);
+  REQUIRE(outgoing.size() == 1);
+  CHECK(outgoing[0].receiver == external_faces[1 - device_face].neighbor);
 }
 
 // The central block of 3x3 blocks with DG-only outer blocks, so the FD

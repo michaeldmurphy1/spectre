@@ -275,7 +275,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
       db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
       damping_functions,
-      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation}};
+      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation,
+      local_patches(procs, cache)}};
 }
 
 // The points at which the host sets the initial data of the elements of a

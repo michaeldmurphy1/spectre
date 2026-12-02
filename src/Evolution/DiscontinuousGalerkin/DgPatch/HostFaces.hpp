@@ -108,15 +108,18 @@ class HostFaces {
    *
    * \details The meshes of the neighbors are their initial meshes (with
    * `initial_extents` and `quadrature`), as an element's
-   * `Initialization::Domain` sets them up.
+   * `Initialization::Domain` sets them up. The FD neighbors in the
+   * `local_patches` (the patches of this process, indexed by patch, or empty
+   * for none) exchange their data with the patch in device memory, so their
+   * faces have no messages (see `exchanged_on_device()`).
    */
   HostFaces(const Domain<3>& domain,
             const evolution::patches::PatchTable<3>& patch_table,
             const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
             const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
             const std::vector<std::array<size_t, 3>>& initial_extents,
-            Spectral::Quadrature quadrature,
-            bool interpolate_on_device = false);
+            Spectral::Quadrature quadrature, bool interpolate_on_device = false,
+            const std::vector<bool>& local_patches = {});
 
   /// The number of faces
   size_t size() const { return faces_.size(); }
@@ -171,6 +174,13 @@ class HostFaces {
   bool neighbor_is_fd(const size_t f) const {
     return faces_[f].mortars.size() == 1 and
            faces_[f].mortars.front().neighbor_is_fd;
+  }
+
+  /// Whether the face `f` has an FD neighbor in a patch of this process, with
+  /// which the caller exchanges the data in device memory: the face sends no
+  /// messages and receives none, and has no `neighbor_data()`
+  bool exchanged_on_device(const size_t f) const {
+    return neighbor_is_fd(f) and faces_[f].mortars.front().exchanged_on_device;
   }
 
   /// Whether the neighbor's data of the face `f` is interpolated to the
@@ -250,6 +260,8 @@ class HostFaces {
     // Whether the neighbor is an FD element (of an FD patch), which gets our
     // ghost data and sends its own instead of its packaged data
     bool neighbor_is_fd = false;
+    // Whether the data is exchanged with the FD neighbor in device memory
+    bool exchanged_on_device = false;
     // Whether the neighbor's data is kept as it arrived, for the caller to
     // interpolate it (see `interpolated_on_device()`)
     bool interpolated_on_device = false;

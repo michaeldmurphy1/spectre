@@ -94,7 +94,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const double constraint_damping_parameter,
     const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*,
                      3>& damping_functions,
-    std::optional<double> spacetime_dissipation)
+    std::optional<double> spacetime_dissipation,
+    const std::vector<bool>& local_patches)
     : fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
@@ -205,7 +206,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           number_of_packaged_variables,
           number_of_dg_packaged_variables,
           dg_packaged_variables_offset,
-          true},
+          true,
+          local_patches},
       number_of_rdmp_values);
 
   const size_t number_of_cells =

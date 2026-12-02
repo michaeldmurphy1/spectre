@@ -227,10 +227,15 @@ GhostZones<Dim>::GhostZones(
       const auto ghost_zone_points = ::fd::device::padded_ghost_zone_points(
           subcell_extents_, ghost_width, dimension, upper);
       if (not location.has_value() or location->patch != patch) {
-        add_external_face(element, slot, number_of_padded_cells, direction,
-                          neighbor_id, not location.has_value(),
-                          ghost_zone_points, dg_mesh,
-                          fd_to_neighbor_fd_interpolants[slot]);
+        // DG neighbors of the `DgElementArray` or of DG patches send their
+        // volume data
+        add_external_face(
+            element, slot, number_of_padded_cells, direction, neighbor_id,
+            not location.has_value() or
+                patch_table.method(location->patch) ==
+                    evolution::patches::Method::DiscontinuousGalerkin,
+            location.has_value(), ghost_zone_points, dg_mesh,
+            fd_to_neighbor_fd_interpolants[slot]);
         continue;
       }
       // The cells of the neighbor next to the shared face, in the order of the
@@ -294,7 +299,8 @@ void GhostZones<Dim>::add_external_face(
     const Element<Dim>& element, const size_t slot,
     const size_t number_of_padded_cells, const Direction<Dim>& direction,
     const ElementId<Dim>& neighbor_id, const bool neighbor_is_dg,
-    const std::vector<size_t>& ghost_zone_points, const Mesh<Dim>& dg_mesh,
+    const bool neighbor_in_patch, const std::vector<size_t>& ghost_zone_points,
+    const Mesh<Dim>& dg_mesh,
     const DirectionalIdMap<Dim, std::optional<intrp::Irregular<Dim>>>&
         fd_to_neighbor_fd_interpolants) {
   const size_t number_of_ghost_points = ghost_zone_points.size();
@@ -307,6 +313,7 @@ void GhostZones<Dim>::add_external_face(
       .direction_from_neighbor = element.neighbors().at(direction).orientation(
           neighbor_id)(direction.opposite()),
       .neighbor_is_dg = neighbor_is_dg,
+      .neighbor_in_patch = neighbor_in_patch,
       .data_offset = external_data_size_,
       .data_size = number_of_variables_ * (neighbor_is_dg
                                                ? dg_mesh.number_of_grid_points()

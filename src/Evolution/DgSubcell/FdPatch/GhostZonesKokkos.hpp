@@ -126,9 +126,13 @@ class GhostZones {
     ElementId<Dim> neighbor;
     /// The direction from the neighbor to the element in the neighbor's frame
     Direction<Dim> direction_from_neighbor;
-    /// Whether the neighbor is a DG element, so it sends its volume data,
-    /// or an FD element of another patch, so it sends the ghost zone.
+    /// Whether the neighbor is a DG element (of the `DgElementArray` or of a
+    /// DG patch), so it sends its volume data, or an FD element of another
+    /// patch, so it sends the ghost zone.
     bool neighbor_is_dg;
+    /// Whether the neighbor is an element of a patch, which receives its data
+    /// as a patch does, rather than an element of the `DgElementArray`
+    bool neighbor_in_patch;
     /// Where the ghost data received from the neighbor (without the RDMP
     /// data) starts in the buffer passed to `fill_from_external()`. The
     /// data takes `data_size` values, variable by variable.
@@ -239,8 +243,8 @@ class GhostZones {
   void add_external_face(
       const Element<Dim>& element, size_t slot, size_t number_of_padded_cells,
       const Direction<Dim>& direction, const ElementId<Dim>& neighbor_id,
-      bool neighbor_is_dg, const std::vector<size_t>& ghost_zone_points,
-      const Mesh<Dim>& dg_mesh,
+      bool neighbor_is_dg, bool neighbor_in_patch,
+      const std::vector<size_t>& ghost_zone_points, const Mesh<Dim>& dg_mesh,
       const DirectionalIdMap<Dim, std::optional<intrp::Irregular<Dim>>>&
           fd_to_neighbor_fd_interpolants);
 

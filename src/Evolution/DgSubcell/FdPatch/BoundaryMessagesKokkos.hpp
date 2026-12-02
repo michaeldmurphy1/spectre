@@ -110,8 +110,9 @@ std::vector<OutgoingInitialRdmpData<Dim>> initial_rdmp_data_for_dg_neighbors(
     const std::vector<ElementId<Dim>>& element_ids,
     const std::vector<RdmpTciData>& rdmp_tci_data);
 
-/// The number of faces of a patch with a DG neighbor, i.e. the number of
-/// messages that the patch receives for each temporal id of the initial TCI
+/// The number of faces of a patch with a DG neighbor of the `DgElementArray`,
+/// i.e. the number of messages that the patch receives for each temporal id of
+/// the initial TCI (the elements of DG patches don't take part in it)
 template <size_t Dim>
 size_t number_of_dg_faces(const GhostZones<Dim>& ghost_zones);
 }  // namespace evolution::dg::subcell::fd_patch

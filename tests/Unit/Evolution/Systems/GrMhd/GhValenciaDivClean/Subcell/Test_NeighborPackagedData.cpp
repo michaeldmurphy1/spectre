@@ -36,6 +36,7 @@
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/BoundaryCorrectionTags.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
+#include "Evolution/DgSubcell/Projection.hpp"
 #include "Evolution/DgSubcell/SliceData.hpp"
 #include "Evolution/DgSubcell/SubcellOptions.hpp"
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
@@ -341,6 +342,53 @@ double test(const size_t num_dg_pts) {
 
   const auto all_packaged_data = subcell::NeighborPackagedData<System>::apply(
       box, mortars_to_reconstruct_to);
+
+  // The data of each face from the data of the element outside a DataBox is
+  // the same
+  {
+    Variables<Tags::spacetime_reconstruction_tags> volume_spacetime_vars{
+        dg_mesh.number_of_grid_points()};
+    volume_spacetime_vars.assign_subset(db::get<variables_tag>(box));
+    const auto subcell_volume_spacetime_vars =
+        evolution::dg::subcell::fd::project(volume_spacetime_vars, dg_mesh,
+                                            subcell_mesh.extents());
+    const auto subcell_volume_prims = evolution::dg::subcell::fd::project(
+        db::get<typename System::primitive_variables_tag>(box), dg_mesh,
+        subcell_mesh.extents());
+    for (const auto& mortar_id : mortars_to_reconstruct_to) {
+      const Direction<3>& direction = mortar_id.direction();
+      const size_t slice_index =
+          direction.side() == Side::Lower
+              ? 0
+              : dg_mesh.extents(direction.dimension()) - 1;
+      CHECK(
+          subcell::neighbor_packaged_data_on_face<System>(
+              db::get<evolution::Tags::BoundaryCorrection>(box),
+              db::get<fd::Tags::Reconstructor<System>>(box),
+              db::get<hydro::Tags::GrmhdEquationOfState>(box),
+              db::get<
+                  ::Tags::VariableFixer<::VariableFixing::FixToAtmosphere<3>>>(
+                  box),
+              element,
+              db::get<
+                  evolution::dg::subcell::Tags::GhostDataForReconstruction<3>>(
+                  box),
+              dg_mesh, subcell_mesh,
+              evolution::dg::subcell::fd::ReconstructionMethod::DimByDim,
+              subcell_volume_prims, subcell_volume_spacetime_vars, direction,
+              std::nullopt,
+              data_on_slice(db::get<gh::Tags::ConstraintGamma1>(box),
+                            dg_mesh.extents(), direction.dimension(),
+                            slice_index),
+              data_on_slice(db::get<gh::Tags::ConstraintGamma2>(box),
+                            dg_mesh.extents(), direction.dimension(),
+                            slice_index),
+              get<evolution::dg::Tags::NormalCovector<3>>(
+                  *db::get<evolution::dg::Tags::NormalCovectorAndMagnitude<3>>(
+                       box)
+                       .at(direction))) == all_packaged_data.at(mortar_id));
+    }
+  }
 
   // Parse out evolved vars, since those are easiest to check for correctness,
   // then return absolute difference between analytic and reconstructed values.

@@ -363,9 +363,10 @@ void transform(const Kokkos::DefaultExecutionSpace& exec,
 
 // c -> c + M c at each radius in place, for the `blocks` of M, as
 // `SimpleSparseMatrix::increment_multiply_on_right_all_offsets` with the rows
-// and columns indexed by component * modes + mode. Each thread filters a block
-// at one point (radius and element), with the block's modes at the point in
-// scratch memory. Blocks of one mode are only scaled, without scratch memory.
+// and columns indexed by component * modes + mode. A team filters a block at
+// some points (radii and elements), with the block's modes at the points in
+// scratch memory, and each thread computes one row at one point. Blocks of one
+// mode are only scaled, without scratch memory.
 void filter_mode_blocks(const Kokkos::DefaultExecutionSpace& exec,
                         const Buffer& modes, const size_t number_of_radii,
                         const size_t number_of_modes,
@@ -407,47 +408,60 @@ void filter_mode_blocks(const Kokkos::DefaultExecutionSpace& exec,
   using Scratch =
       Kokkos::View<double*, Kokkos::DefaultExecutionSpace::scratch_memory_space,
                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-  const size_t team_size = blocks.team_size;
-  const size_t scratch_size = blocks.max_modes * team_size;
-  const size_t chunks = (number_of_points + team_size - 1) / team_size;
+  // A team per block and chunk of points, with the block's modes at the
+  // chunk's points in scratch memory, and a thread per row and point
+  const size_t points_per_team = blocks.points_per_team;
+  const size_t scratch_size = blocks.max_modes * points_per_team;
+  const size_t chunks =
+      (number_of_points + points_per_team - 1) / points_per_team;
   Kokkos::parallel_for(
       "evolution::dg::dg_patch::DeviceTensorYlmFilter::filter_mode_blocks",
-      Policy(exec, static_cast<int>(number_of_blocks * chunks),
-             static_cast<int>(team_size))
+      Policy(exec, static_cast<int>(number_of_blocks * chunks), Kokkos::AUTO)
           .set_scratch_size(0,
                             Kokkos::PerTeam(Scratch::shmem_size(scratch_size))),
       KOKKOS_LAMBDA(const Policy::member_type& team) {
         const auto league_rank = static_cast<size_t>(team.league_rank());
-        const auto t = static_cast<size_t>(team.team_rank());
         const size_t block = league_rank / chunks;
-        const size_t k = (league_rank % chunks) * team_size + t;
-        if (k >= number_of_points) {
-          return;
-        }
+        const size_t first_point = (league_rank % chunks) * points_per_team;
+        const size_t points =
+            Kokkos::min(points_per_team, number_of_points - first_point);
         const Scratch scratch(team.team_scratch(0), scratch_size);
-        const size_t r = k % number_of_radii;
-        const size_t e = k / number_of_radii;
         const uint32_t first = mode_offsets(block);
-        // This thread's column of the scratch memory: the block's modes
-        for (uint32_t m = 0; m < mode_offsets(block + 1) - first; ++m) {
-          const uint32_t mode = block_modes(first + m);
-          scratch(m * team_size + t) =
-              modes(r + number_of_radii * (mode % number_of_modes),
-                    mode / number_of_modes, e);
-        }
-        for (uint32_t row = row_offsets(block); row < row_offsets(block + 1);
-             ++row) {
-          const uint32_t local = rows(row);
-          double sum = 0.0;
-          for (uint32_t j = entry_offsets(row); j < entry_offsets(row + 1);
-               ++j) {
-            sum += entry_values(j) * scratch(entry_columns(j) * team_size + t);
-          }
-          const uint32_t mode = block_modes(first + local);
-          modes(r + number_of_radii * (mode % number_of_modes),
-                mode / number_of_modes, e) =
-              scratch(local * team_size + t) + sum;
-        }
+        const uint32_t number_of_block_modes = mode_offsets(block + 1) - first;
+        const auto value = [&](const uint32_t mode, const size_t k) -> double& {
+          return modes(
+              k % number_of_radii + number_of_radii * (mode % number_of_modes),
+              mode / number_of_modes, k / number_of_radii);
+        };
+        // The block's modes at the chunk's points, with the points varying
+        // fastest
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, number_of_block_modes * points),
+            [&](const size_t i) {
+              const size_t m = i / points;
+              const size_t q = i % points;
+              scratch(m * points_per_team + q) =
+                  value(block_modes(first + m), first_point + q);
+            });
+        team.team_barrier();
+        const uint32_t first_row = row_offsets(block);
+        const uint32_t number_of_rows = row_offsets(block + 1) - first_row;
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, number_of_rows * points),
+            [&](const size_t i) {
+              const uint32_t row =
+                  first_row + static_cast<uint32_t>(i / points);
+              const size_t q = i % points;
+              const uint32_t local = rows(row);
+              double sum = 0.0;
+              for (uint32_t j = entry_offsets(row); j < entry_offsets(row + 1);
+                   ++j) {
+                sum += entry_values(j) *
+                       scratch(entry_columns(j) * points_per_team + q);
+              }
+              value(block_modes(first + local), first_point + q) =
+                  scratch(local * points_per_team + q) + sum;
+            });
       });
 }
 }  // namespace
@@ -573,8 +587,7 @@ DeviceTensorYlmFilter::DeviceTensorYlmFilter(
     }
   }
   // Grouped by the smallest power of two of modes that holds them, so that
-  // each group needs little scratch memory. A thread per point of a block on
-  // devices, and one point per team on the host.
+  // each group needs little scratch memory.
   struct HostBlocks {
     std::vector<uint32_t> mode_offsets{0};
     std::vector<uint32_t> modes{};
@@ -608,17 +621,22 @@ DeviceTensorYlmFilter::DeviceTensorYlmFilter(
     group.mode_offsets.push_back(static_cast<uint32_t>(group.modes.size()));
     group.row_offsets.push_back(static_cast<uint32_t>(group.rows.size()));
   }
-  constexpr bool on_host = std::is_same_v<Kokkos::DefaultExecutionSpace,
-                                          Kokkos::DefaultHostExecutionSpace>;
   for (const auto& [max_modes, group] : groups) {
-    // At most 48 KB of scratch memory per team, which all devices have
-    size_t team_size = on_host ? 1 : 32;
-    while (team_size > 1 and max_modes * team_size * sizeof(double) > 49152) {
-      team_size /= 2;
-    }
+    // At most 48 KB of scratch memory per team (which all devices have, but
+    // less on the host backends), with room for alignment, and at most 64
+    // points
+    const size_t scratch_bytes =
+        std::min(size_t{49152},
+                 static_cast<size_t>(std::max(
+                     Kokkos::TeamPolicy<
+                         Kokkos::DefaultExecutionSpace>::scratch_size_max(0),
+                     0))) -
+        64;
+    const size_t points_per_team = std::clamp(
+        scratch_bytes / (max_modes * sizeof(double)), size_t{1}, size_t{64});
     mode_blocks_.push_back(TensorYlmFilter_detail::ModeBlocks{
         .max_modes = max_modes,
-        .team_size = team_size,
+        .points_per_team = points_per_team,
         .number_of_blocks = group.mode_offsets.size() - 1,
         .mode_offsets =
             to_device(group.mode_offsets, "DeviceTensorYlmFilter blocks"),

@@ -38,27 +38,30 @@ using OutgoingBoundaryData = evolution::patches::OutgoingBoundaryData<Dim>;
  * faces of the patch whose neighbor is outside the patch (see
  * `GhostZones::external_faces()`).
  *
- * `element_ids` are the elements of the patch in slot order.
+ * `element_ids` are the elements of the patch in slot order. The external
+ * faces for which `device_faces` (indexed like
+ * `GhostZones::external_faces()`, or empty for none) is true exchange their
+ * data in device memory, so they get no messages.
  */
 template <size_t Dim>
 bool received_all_boundary_data(
     const GhostZones<Dim>& ghost_zones,
     const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
-        Dim>::messages_type& messages);
+        Dim>::messages_type& messages,
+    const std::vector<bool>& device_faces = {});
 
 /*!
  * \brief Copy the received `messages` of a time step into the buffers of
  * `GhostZones::fill_from_external()` and `PackagedDataFromDg::apply()`.
  *
- * \details The ghost data sent by each neighbor ends with
- * `number_of_rdmp_values` values for the RDMP TCI, which FD patches don't use
- * since their elements never switch to DG. DG neighbors also send their
- * packaged data on the mortar. Errors if data is missing, has an unexpected
- * size or isn't on the mesh that it is projected or copied from: the
- * `dg_mesh` for the volume data of DG neighbors, its subcell mesh for the
- * ghost data of the FD elements of other patches, and its faces for the
- * mortar data.
+ * \details DG neighbors also send their packaged data on the mortar. Errors if
+ * data is missing, has an unexpected size or isn't on the mesh that it is
+ * projected or copied from: the `dg_mesh` for the volume data of DG neighbors,
+ * its subcell mesh for the ghost data of the FD elements of other patches, and
+ * its faces for the mortar data. The data of the `device_faces` (see
+ * `received_all_boundary_data`) and of the faces of `packaged_data_from_dg`
+ * with the same element and direction is left alone.
  */
 template <size_t Dim>
 void unpack_boundary_data(
@@ -68,7 +71,7 @@ void unpack_boundary_data(
     const Mesh<Dim>& dg_mesh, const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
         Dim>::messages_type& messages,
-    size_t number_of_rdmp_values);
+    const std::vector<bool>& device_faces = {});
 
 /*!
  * \brief The boundary data that the elements of a patch send to their
@@ -76,10 +79,10 @@ void unpack_boundary_data(
  * `GhostZones::slice_for_external()`.
  *
  * \details The data has the layout that an FD element sends on the host (see
- * `evolution::dg::subcell::Actions::SendDataForReconstruction`): the sliced
- * ghost data followed by the maximum and then the minimum RDMP values of the
- * sending element, with the DG mesh `dg_mesh` and the subcell mesh of the
- * sender.
+ * `evolution::dg::subcell::Actions::SendDataForReconstruction`) but without
+ * the RDMP values, which no element of a patch uses: the sliced ghost data,
+ * with the DG mesh `dg_mesh` and the subcell mesh of the sender. No messages
+ * are sent for the `device_faces` (see `received_all_boundary_data`).
  */
 template <size_t Dim>
 std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(

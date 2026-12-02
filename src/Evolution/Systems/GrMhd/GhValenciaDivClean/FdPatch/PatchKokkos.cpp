@@ -94,7 +94,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const double constraint_damping_parameter,
     const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*,
                      3>& damping_functions,
-    std::optional<double> spacetime_dissipation)
+    std::optional<double> spacetime_dissipation,
+    const std::vector<bool>& local_patches)
     : fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
@@ -184,29 +185,28 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                tmpl::front<subcell::gh_tags_on_device>>);
   // The cell geometry includes the inverse Jacobian of the FD derivatives of
   // the GH variables and the grid coordinates of the damping functions
-  this->set_patch_elements(
-      patch_ns::FdPatchElements{
-          exec,
-          domain,
-          patch_table,
-          patch,
-          initial_refinement_levels,
-          time,
-          functions_of_time,
-          hydro_reconstructor.ghost_zone_size(),
-          {patch_ns::GhostVariablesPart{
-               .number_of_variables = number_of_hydro_ghost_variables,
-               .variables_per_element = number_of_hydro_ghost_variables,
-               .fill_interior = false},
-           patch_ns::GhostVariablesPart{
-               .number_of_variables = number_of_gh_variables,
-               .variables_per_element =
-                   EvolvedVariables::number_of_independent_components}},
-          number_of_packaged_variables,
-          number_of_dg_packaged_variables,
-          dg_packaged_variables_offset,
-          true},
-      number_of_rdmp_values);
+  this->set_patch_elements(patch_ns::FdPatchElements{
+      exec,
+      domain,
+      patch_table,
+      patch,
+      initial_refinement_levels,
+      time,
+      functions_of_time,
+      hydro_reconstructor.ghost_zone_size(),
+      {patch_ns::GhostVariablesPart{
+           .number_of_variables = number_of_hydro_ghost_variables,
+           .variables_per_element = number_of_hydro_ghost_variables,
+           .fill_interior = false},
+       patch_ns::GhostVariablesPart{
+           .number_of_variables = number_of_gh_variables,
+           .variables_per_element =
+               EvolvedVariables::number_of_independent_components}},
+      number_of_packaged_variables,
+      number_of_dg_packaged_variables,
+      dg_packaged_variables_offset,
+      true,
+      local_patches});
 
   const size_t number_of_cells =
       patch_elements().subcell_mesh().number_of_grid_points();

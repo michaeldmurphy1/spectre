@@ -230,11 +230,13 @@ GhostZones<Dim>::GhostZones(
       const bool upper = direction.side() == Side::Upper;
       const auto ghost_zone_points = ::fd::device::padded_ghost_zone_points(
           subcell_extents_, ghost_width, dimension, upper);
-      if (not location.has_value() or location->patch != patch) {
-        add_external_face(element, slot, number_of_padded_cells, direction,
-                          neighbor_id, not location.has_value(),
-                          ghost_zone_points, dg_mesh,
-                          fd_to_neighbor_fd_interpolants[slot]);
+      if (location.patch != patch) {
+        // DG neighbors (of DG patches) send their volume data
+        add_external_face(
+            element, slot, number_of_padded_cells, direction, neighbor_id,
+            patch_table.method(location.patch) ==
+                evolution::patches::Method::DiscontinuousGalerkin,
+            ghost_zone_points, dg_mesh, fd_to_neighbor_fd_interpolants[slot]);
         continue;
       }
       // The cells of the neighbor next to the shared face, in the order of the

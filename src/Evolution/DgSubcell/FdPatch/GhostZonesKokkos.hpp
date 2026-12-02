@@ -126,12 +126,13 @@ class GhostZones {
     ElementId<Dim> neighbor;
     /// The direction from the neighbor to the element in the neighbor's frame
     Direction<Dim> direction_from_neighbor;
-    /// Whether the neighbor is a DG element, so it sends its volume data,
-    /// or an FD element of another patch, so it sends the ghost zone.
+    /// Whether the neighbor is a DG element (of a DG patch), so it sends its
+    /// volume data, or an FD element of another patch, so it sends the ghost
+    /// zone.
     bool neighbor_is_dg;
-    /// Where the ghost data received from the neighbor (without the RDMP
-    /// data) starts in the buffer passed to `fill_from_external()`. The
-    /// data takes `data_size` values, variable by variable.
+    /// Where the ghost data received from the neighbor starts in the buffer
+    /// passed to `fill_from_external()`. The data takes `data_size` values,
+    /// variable by variable.
     size_t data_offset;
     size_t data_size;
     /// Where the ghost data to send to the neighbor starts in the buffer

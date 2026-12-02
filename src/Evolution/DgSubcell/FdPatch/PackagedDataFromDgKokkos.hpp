@@ -24,7 +24,7 @@ class PatchTable;
 namespace evolution::dg::subcell::fd_patch {
 /*!
  * \brief Replaces the packaged data on the faces of a patch that border DG
- * elements with the data the DG elements send, as
+ * elements (of DG patches) with the data the DG elements send, as
  * `evolution::dg::subcell::correct_package_data` does on the host.
  *
  * \details A DG neighbor sends its packaged data on the shared face (its

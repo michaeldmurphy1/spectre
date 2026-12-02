@@ -127,7 +127,9 @@ PackagedDataFromDg<Dim>::PackagedDataFromDg(
               << " neighbors in direction " << direction);
       }
       const ElementId<Dim>& neighbor_id = *neighbors.ids().begin();
-      if (patch_table.location(neighbor_id).has_value()) {
+      // The DG neighbors (of DG patches)
+      if (patch_table.method(patch_table.location(neighbor_id).patch) !=
+          evolution::patches::Method::DiscontinuousGalerkin) {
         continue;
       }
       if (neighbor_id.block_id() != element.id().block_id()) {

@@ -82,9 +82,14 @@ namespace evolution::dg::dg_patch {
  * PEs of the node that are idle (`Parallel::parallel_for_on_node`), since a
  * patch holds the faces of many elements.
  *
- * The elements of DG patches can't use FD: they send no ghost data, and their
- * TCI status is 0, as elements in DG-only blocks. External boundaries aren't
- * supported yet (an error).
+ * The elements of DG patches can't use FD: their TCI status is 0, as for
+ * elements in or next to DG-only blocks. Their FD neighbors (elements of FD
+ * patches, which never switch to DG with `AlwaysUseSubcells`) get their ghost
+ * variables with their packaged data, and send their ghost cells instead of
+ * packaged data, which the caller reconstructs on the interface (see
+ * `neighbor_is_fd()`). FD neighbors must be the only neighbor of their face,
+ * aligned and with the same mesh. External boundaries aren't supported yet (an
+ * error).
  */
 template <typename BoundaryCorrection, typename EvolvedTags>
 class HostFaces {
@@ -118,10 +123,15 @@ class HostFaces {
 
   /// The boundary data for the neighbors from the packaged data on each face
   /// (in the order of the faces), valid until `next_time_step_id`, with the
-  /// `integration_order` of the time stepper history
+  /// `integration_order` of the time stepper history. FD neighbors (see
+  /// `neighbor_is_fd()`) also get the `ghost_data` of the face's element
+  /// (indexed by slot), as a DG element sends them its ghost variables on its
+  /// DG grid followed by its RDMP data (see
+  /// `evolution::dg::subcell::prepare_neighbor_data`).
   std::vector<evolution::patches::OutgoingBoundaryData<3>> messages(
       const std::vector<PackagedData>& packaged_data,
-      const TimeStepId& next_time_step_id, size_t integration_order) const;
+      const TimeStepId& next_time_step_id, size_t integration_order,
+      const std::vector<gsl::span<const double>>& ghost_data = {}) const;
 
   /// Whether the `messages` hold the data of all neighbors of the faces. Since
   /// each neighbor sends its data once per substep, this only counts the
@@ -152,6 +162,17 @@ class HostFaces {
            faces_[f].mortars.front().needs_projection;
   }
 
+  /// Whether the neighbor of the face `f` is an FD element, whose ghost data
+  /// (`neighbor_data()`, the neighbor's ghost cells of the interface followed
+  /// by its RDMP data) the caller reconstructs on the interface, as
+  /// `evolution::dg::subcell::neighbor_reconstructed_face_solution` does on
+  /// the host. Such faces have `corrections_from_exterior()`, but
+  /// `exterior_data()` leaves them alone.
+  bool neighbor_is_fd(const size_t f) const {
+    return faces_[f].mortars.size() == 1 and
+           faces_[f].mortars.front().neighbor_is_fd;
+  }
+
   /// Whether the neighbor's data of the face `f` is interpolated to the
   /// face's points by the caller (see the `interpolate_on_device` argument
   /// of the constructor). Such faces have `corrections_from_exterior()`, but
@@ -162,10 +183,10 @@ class HostFaces {
   }
 
   /// @{
-  /// For a face `f` with `interpolated_on_device()`: the neighbor's data of
-  /// the last `receive()` as it arrived (on the neighbor's mortar, indexed by
-  /// point and then component), and the matrix that interpolates each of its
-  /// components to the face's points (see
+  /// For a face `f` with `interpolated_on_device()` or `neighbor_is_fd()`: the
+  /// neighbor's data of the last `receive()` as it arrived (on the neighbor's
+  /// mortar, indexed by point and then component), and the matrix that
+  /// interpolates each of its components to the face's points (see
   /// `dg::MortarInterpolator::neighbor_to_host_matrix`)
   const DataVector& neighbor_data(const size_t f) const {
     return faces_[f].mortars.front().neighbor_data;
@@ -195,8 +216,9 @@ class HostFaces {
   /// Copy the neighbors' data of the last `receive()` on the mortars of the
   /// faces with `corrections_from_exterior()` or `corrections_on_mortar()`
   /// into their `exterior` (in the order of the faces; the others and those
-  /// with `interpolated_on_device()` are left alone). The `exterior` may refer
-  /// to memory owned elsewhere if it has the sizes of the mortars.
+  /// with `interpolated_on_device()` or `neighbor_is_fd()` are left alone).
+  /// The `exterior` may refer to memory owned elsewhere if it has the sizes of
+  /// the mortars.
   void exterior_data(gsl::not_null<std::vector<PackagedData>*> exterior) const;
 
   /// The boundary corrections of the `boundary_correction` on each face (in
@@ -225,6 +247,9 @@ class HostFaces {
     bool needs_projection = false;
     // Whether the neighbor is an element of the `DgElementArray`
     bool neighbor_is_dg = true;
+    // Whether the neighbor is an FD element (of an FD patch), which gets our
+    // ghost data and sends its own instead of its packaged data
+    bool neighbor_is_fd = false;
     // Whether the neighbor's data is kept as it arrived, for the caller to
     // interpolate it (see `interpolated_on_device()`)
     bool interpolated_on_device = false;

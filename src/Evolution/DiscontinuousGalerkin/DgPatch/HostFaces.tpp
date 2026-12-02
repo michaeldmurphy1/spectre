@@ -125,6 +125,21 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
                                      mortar.info.mortar_size());
       const auto location = patch_table.location(neighbor);
       mortar.neighbor_is_dg = not location.has_value();
+      mortar.neighbor_is_fd = location.has_value() and
+                              patch_table.method(location->patch) ==
+                                  evolution::patches::Method::FiniteDifference;
+      if (mortar.neighbor_is_fd and
+          (neighbors.size() != 1 or
+           mortar.info.interface_data_policy() !=
+               InterfaceDataPolicy::CopyProject or
+           Spectral::needs_projection(face.face_mesh, mortar.mortar_mesh,
+                                      mortar.info.mortar_size()))) {
+        ERROR(
+            "DG patches only support FD neighbors that are the only neighbor"
+            " of a face, aligned and with the same mesh, but the element "
+            << element.id() << " has the FD neighbor " << neighbor
+            << " in the direction " << direction);
+      }
       mortar.interpolated_on_device =
           interpolate_on_device and not face.multiple_nonconforming and
           mortar.info.interface_data_policy() ==
@@ -170,7 +185,8 @@ template <typename BoundaryCorrection, typename EvolvedTags>
 std::vector<evolution::patches::OutgoingBoundaryData<3>>
 HostFaces<BoundaryCorrection, EvolvedTags>::messages(
     const std::vector<PackagedData>& packaged_data,
-    const TimeStepId& next_time_step_id, const size_t integration_order) const {
+    const TimeStepId& next_time_step_id, const size_t integration_order,
+    const std::vector<gsl::span<const double>>& ghost_data) const {
   ASSERT(packaged_data.size() == faces_.size(),
          "Got the packaged data of " << packaged_data.size()
                                      << " faces instead of " << faces_.size());
@@ -252,12 +268,26 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
               << mortar.info.interface_data_policy() << " of the mortar "
               << mortar.id);
     }
-    result[m] = message(
-        mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
-        evolution::dg::BoundaryData<3>{
-            volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
-            std::nullopt, std::move(data), next_time_step_id, tci_status,
-            integration_order, std::move(interpolated_boundary_data)});
+    // FD neighbors get the ghost variables of the element on its DG grid
+    // and its RDMP data, as `prepare_neighbor_data` sends them
+    std::optional<DataVector> ghost_cell_data{};
+    if (mortar.neighbor_is_fd) {
+      if (face.slot >= ghost_data.size() or ghost_data[face.slot].empty()) {
+        ERROR("No ghost data for the FD neighbor "
+              << mortar.neighbor << " of the element " << face.element_id);
+      }
+      const auto& element_ghost_data = ghost_data[face.slot];
+      ghost_cell_data = DataVector(element_ghost_data.size());
+      std::copy(element_ghost_data.begin(), element_ghost_data.end(),
+                ghost_cell_data->begin());
+    }
+    result[m] =
+        message(mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
+                evolution::dg::BoundaryData<3>{
+                    volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
+                    std::move(ghost_cell_data), std::move(data),
+                    next_time_step_id, tci_status, integration_order,
+                    std::move(interpolated_boundary_data)});
   });
   return result;
 }
@@ -344,6 +374,15 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
                                       << " twice");
     }
     mortar.received = true;
+    if (mortar.neighbor_is_fd) {
+      // The neighbor's ghost cells and RDMP data, as they arrived
+      if (not data.ghost_cell_data.has_value()) {
+        ERROR("Got no ghost data from the FD neighbor " << sender << " of "
+                                                        << receiver);
+      }
+      mortar.neighbor_data = std::move(*data.ghost_cell_data);
+      continue;
+    }
     if (not data.boundary_correction_data.has_value()) {
       ERROR("Got no boundary correction data from " << sender << " for "
                                                     << receiver);
@@ -421,7 +460,7 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     // The data as `Variables`, without copying it (the data that the caller
     // interpolates isn't at the face's points)
     for (Mortar& mortar : face.mortars) {
-      if (not mortar.interpolated_on_device) {
+      if (not(mortar.interpolated_on_device or mortar.neighbor_is_fd)) {
         mortar.neighbor_variables.set_data_ref(mortar.neighbor_data.data(),
                                                mortar.neighbor_data.size());
       }
@@ -435,7 +474,7 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::exterior_data(
   exterior->resize(faces_.size());
   for (size_t f = 0; f < faces_.size(); ++f) {
     if (not(corrections_from_exterior(f) or corrections_on_mortar(f)) or
-        interpolated_on_device(f)) {
+        interpolated_on_device(f) or neighbor_is_fd(f)) {
       continue;
     }
     PackagedData& face_exterior = (*exterior)[f];
@@ -474,10 +513,10 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::boundary_corrections(
         (corrections_from_exterior(f) or corrections_on_mortar(f))) {
       continue;
     }
-    if (interpolated_on_device(f)) {
+    if (interpolated_on_device(f) or neighbor_is_fd(f)) {
       ERROR("The neighbor's data of face "
-            << f << " is interpolated by the caller, so its corrections "
-            << "aren't computed here");
+            << f << " is interpolated or reconstructed by the caller, so its "
+            << "corrections aren't computed here");
     }
     const Face& face = faces_[f];
     Corrections& face_corrections = (*corrections)[f];

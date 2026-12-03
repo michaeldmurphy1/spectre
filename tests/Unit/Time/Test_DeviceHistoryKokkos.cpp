@@ -323,6 +323,16 @@ void test_bookkeeping() {
   }
   CHECK(device_history.capacity() == capacity);
 
+  // More slots leave the data of the slots in use where it is
+  const double* const derivative_data =
+      device_history.device_view().steps[0].derivative.data();
+  device_history.reserve(exec, capacity + 2);
+  CHECK(device_history.capacity() == capacity + 2);
+  CHECK(device_history.device_view().steps[0].derivative.data() ==
+        derivative_data);
+  CHECK(to_host(device_history.device_view().steps[0].derivative) ==
+        DataVector(number_of_points, 3.0));
+
   // The bookkeeping has the same times and can be modified.
   CHECK(device_history.bookkeeping().size() == 1);
   CHECK(device_history.bookkeeping().back().time_step_id == second);

@@ -31,6 +31,13 @@ template <typename ExceptionTypeToThrow, typename F>
   abort_with_error_message<ExceptionTypeToThrow>(file, line, pretty_function,
                                                  message());
 }
+
+/// As `abort_without_fpes` with the exception type `SpectreError` and the
+/// message `message`. This is not a template, so error checks with a fixed
+/// message (`ERROR_NO_FORMAT`) don't instantiate any message formatting.
+[[noreturn]] void abort_without_fpes(const char* file, int line,
+                                     const char* pretty_function,
+                                     const char* message);
 }  // namespace Error_detail
 
 /*!
@@ -103,6 +110,36 @@ template <typename ExceptionTypeToThrow, typename F>
  * \note Any exception types used must have an associated explicit
  * instantiation in `Utilities/ErrorHandling/AbortWithErrorMessage.cpp`
  */
+/*!
+ * \ingroup ErrorHandlingGroup
+ * \brief Same as ERROR, but the message `m` must be a string literal, which
+ * is not formatted
+ *
+ * \details This is cheaper to compile than `ERROR` because it doesn't
+ * instantiate any message formatting at each call site, which matters for
+ * checks in templates that are instantiated many times (e.g. `Expects`).
+ */
+#define SPECTRE_ERROR_NO_FORMAT_ON_HOST(m)                                   \
+  do {                                                                       \
+    if (__builtin_is_constant_evaluated()) {                                 \
+      throw std::runtime_error("Failed");                                    \
+    } else {                                                                 \
+      Error_detail::abort_without_fpes(                                      \
+          __FILE__, __LINE__, static_cast<const char*>(__PRETTY_FUNCTION__), \
+          m);                                                                \
+    }                                                                        \
+  } while (false)
+
+#ifdef SPECTRE_KOKKOS
+#define ERROR_NO_FORMAT(m)                                                 \
+  do {                                                                     \
+    KOKKOS_IF_ON_HOST((SPECTRE_ERROR_NO_FORMAT_ON_HOST(m);))               \
+    KOKKOS_IF_ON_DEVICE((SPECTRE_ABORT_ON_DEVICE("DEVICE ERROR", "", m);)) \
+  } while (false)
+#else
+#define ERROR_NO_FORMAT(m) SPECTRE_ERROR_NO_FORMAT_ON_HOST(m)
+#endif
+
 #ifdef SPECTRE_KOKKOS
 #define ERROR_AS(m, EXCEPTION_TYPE)                                        \
   do {                                                                     \

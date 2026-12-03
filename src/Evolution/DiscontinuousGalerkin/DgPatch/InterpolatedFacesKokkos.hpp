@@ -24,7 +24,8 @@ namespace evolution::dg::dg_patch {
  * (`copy_to_device()`), and `apply()` enqueues multiplying each component by
  * the face's matrix into the exterior data of the faces in a direction, as
  * `dg::MortarInterpolator::interpolate_to_host` does on the host (up to the
- * order of the sums), with a thread for each value of the result.
+ * order of the sums), as matrix products in tiles in shared memory (see
+ * `apply_matrix_products`).
  */
 class DeviceInterpolatedFaces {
  public:

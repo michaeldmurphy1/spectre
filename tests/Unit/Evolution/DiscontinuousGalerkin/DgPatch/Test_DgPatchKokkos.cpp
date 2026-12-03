@@ -1082,21 +1082,29 @@ void test_mortar_projections() {
                 {{Quadrature::Equiangular, Quadrature::GaussLobatto}}});
 }
 // The device interpolation of the neighbors' data of faces gives the matrix
-// times each component, into the faces' slots of their direction
-void test_interpolated_faces() {
+// times each component, into the faces' slots of their direction: two faces
+// in direction 1 (in slots 2 and 0) and one in direction 0, from neighbors with
+// the `columns` points, e.g. more than fit in one tile of the matrix products
+// (see `apply_matrix_products`), as do the face points and components. The
+// last face's matrix has rows for only half of the face points (the others are
+// left alone).
+void test_interpolated_faces(const size_t number_of_components,
+                             const size_t number_of_face_points,
+                             const std::array<size_t, 3>& columns_of_faces) {
+  CAPTURE(number_of_components);
+  CAPTURE(number_of_face_points);
   const Kokkos::DefaultExecutionSpace exec{};
-  constexpr size_t number_of_components = 3;
   constexpr size_t number_of_directions = 2;
   constexpr size_t number_of_slots = 3;
-  constexpr size_t number_of_face_points = 4;
-  // Two faces in direction 1 (in slots 2 and 0) and one in direction 0, from
-  // neighbors with 5, 3 and 6 points
   std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face> faces{};
-  for (const auto& [direction, slot, columns] : std::array{
-           std::array<size_t, 3>{1, 2, 5}, std::array<size_t, 3>{0, 1, 3},
-           std::array<size_t, 3>{1, 0, 6}}) {
-    Matrix matrix(number_of_face_points, columns);
-    for (size_t i = 0; i < number_of_face_points; ++i) {
+  for (const auto& [direction, slot, columns] :
+       std::array{std::array<size_t, 3>{1, 2, columns_of_faces[0]},
+                  std::array<size_t, 3>{0, 1, columns_of_faces[1]},
+                  std::array<size_t, 3>{1, 0, columns_of_faces[2]}}) {
+    const size_t rows =
+        slot == 0 ? number_of_face_points / 2 : number_of_face_points;
+    Matrix matrix(rows, columns);
+    for (size_t i = 0; i < rows; ++i) {
       for (size_t j = 0; j < columns; ++j) {
         matrix(i, j) = 0.1 * static_cast<double>(i + 1) -
                        0.03 * static_cast<double>(j * j) +
@@ -1131,7 +1139,7 @@ void test_interpolated_faces() {
       });
       for (size_t c = 0; c < number_of_components; ++c) {
         for (size_t i = 0; i < number_of_face_points; ++i) {
-          if (face == faces.end()) {
+          if (face == faces.end() or i >= face->matrix.rows()) {
             CHECK(host_exterior(i, c, slot) == -1.0);
             continue;
           }
@@ -1462,6 +1470,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
   test_gather_and_scatter();
   test_device_filters();
   test_mortar_projections();
-  test_interpolated_faces();
+  test_interpolated_faces(3, 4, {{5, 3, 6}});
+  test_interpolated_faces(40, 70, {{45, 3, 97}});
   test_nonconforming_faces();
 }

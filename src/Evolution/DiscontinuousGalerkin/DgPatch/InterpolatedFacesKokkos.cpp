@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "DataStructures/Matrix.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/MatrixProductsKokkos.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -28,6 +29,41 @@ Kokkos::View<size_t*> to_device(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::deep_copy(exec, result, host);
   return result;
 }
+
+// The interpolations of the neighbors' data of the faces in a direction, as
+// matrix products (see `apply_matrix_products`)
+struct Interpolations {
+  Kokkos::View<size_t*> faces{};
+  Kokkos::View<size_t*> slots{};
+  Kokkos::View<size_t*> face_rows{};
+  Kokkos::View<size_t*> face_columns{};
+  Kokkos::View<size_t*> matrix_offsets{};
+  Kokkos::View<size_t*> data_offsets{};
+  Kokkos::View<double*> matrices{};
+  Kokkos::View<double*> neighbor_data{};
+  Kokkos::View<double***, Kokkos::LayoutStride> exterior{};
+
+  KOKKOS_FUNCTION size_t rows(const size_t p) const {
+    return face_rows(faces(p));
+  }
+  KOKKOS_FUNCTION size_t columns(const size_t p) const {
+    return face_columns(faces(p));
+  }
+  KOKKOS_FUNCTION double matrix(const size_t p, const size_t i,
+                                const size_t k) const {
+    const size_t f = faces(p);
+    return matrices(matrix_offsets(f) + i + k * face_rows(f));
+  }
+  KOKKOS_FUNCTION double x(const size_t p, const size_t k,
+                           const size_t c) const {
+    const size_t f = faces(p);
+    return neighbor_data(data_offsets(f) + c * face_columns(f) + k);
+  }
+  KOKKOS_FUNCTION void store(const size_t p, const size_t i, const size_t c,
+                             const double value) const {
+    exterior(i, c, slots(faces(p))) = value;
+  }
+};
 }  // namespace
 
 DeviceInterpolatedFaces::DeviceInterpolatedFaces(
@@ -122,41 +158,20 @@ void DeviceInterpolatedFaces::apply(
   }
   const Kokkos::Profiling::ScopedRegion region{
       "dg_patch::DeviceInterpolatedFaces::apply"};
-  const auto faces = faces_in_direction_[direction];
-  const auto slots = slots_;
-  const auto rows = rows_;
-  const auto columns = columns_;
-  const auto matrix_offsets = matrix_offsets_;
-  const auto data_offsets = data_offsets_;
-  const auto matrices = matrices_;
-  const auto neighbor_data = device_neighbor_data_;
-  const size_t number_of_components = number_of_components_;
-  const size_t max_rows = max_rows_[direction];
-  // A thread for each row, component and face, consecutive threads with
-  // consecutive rows (which read consecutive entries of the column-major
-  // matrices, and the same neighbor's value)
-  Kokkos::parallel_for(
-      "dg_patch::DeviceInterpolatedFaces::apply",
-      Kokkos::RangePolicy<>(exec, 0,
-                            faces.extent(0) * number_of_components * max_rows),
-      KOKKOS_LAMBDA(const size_t index) {
-        const size_t i = index % max_rows;
-        const size_t c = (index / max_rows) % number_of_components;
-        const size_t f = faces(index / (max_rows * number_of_components));
-        const size_t number_of_rows = rows(f);
-        if (i >= number_of_rows) {
-          return;
-        }
-        const size_t number_of_columns = columns(f);
-        const size_t matrix_offset = matrix_offsets(f) + i;
-        const size_t data_offset = data_offsets(f) + c * number_of_columns;
-        double sum = 0.0;
-        for (size_t j = 0; j < number_of_columns; ++j) {
-          sum += matrices(matrix_offset + j * number_of_rows) *
-                 neighbor_data(data_offset + j);
-        }
-        exterior(i, c, slots(f)) = sum;
-      });
+  // The matrix of each face times each component of its neighbor's data, as
+  // `dg::MortarInterpolator::interpolate_to_host` does on the host
+  apply_matrix_products(exec, "dg_patch::DeviceInterpolatedFaces::apply",
+                        faces_in_direction_[direction].extent(0),
+                        max_rows_[direction], number_of_components_,
+                        Interpolations{.faces = faces_in_direction_[direction],
+                                       .slots = slots_,
+                                       .face_rows = rows_,
+                                       .face_columns = columns_,
+                                       .matrix_offsets = matrix_offsets_,
+                                       .data_offsets = data_offsets_,
+                                       .matrices = matrices_,
+                                       .neighbor_data = device_neighbor_data_,
+                                       .exterior = exterior});
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

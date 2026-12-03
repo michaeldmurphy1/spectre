@@ -366,6 +366,10 @@ struct ContractedType<UncontractedTensorExpression, DataType,
   using type = TensorExpression<UncontractedTensorExpression, DataType,
                                 symmetry, index_list, tensorindex_list>;
 };
+
+/// Whether the expression `T` is an `OuterProduct`
+template <typename T>
+concept OuterProductExpression = T::is_outer_product;
 }  // namespace detail
 
 /*!
@@ -905,16 +909,16 @@ struct TensorContract
   }
 
   /// \brief The uncontracted multi-indices of the terms that are summed to
-  /// get the component at the contracted multi-index `MultiIndex`, in the
-  /// order `compute_contraction` visits them
-  template <std::array<size_t, num_tensor_indices> MultiIndex>
+  /// get the component at the contracted multi-index
+  /// `contracted_multi_index`, in the order `compute_contraction` visits them
   static constexpr std::array<
       std::array<size_t, num_uncontracted_tensor_indices>, num_terms_summed>
-  multi_indices_to_sum() {
+  multi_indices_to_sum(
+      const std::array<size_t, num_tensor_indices>& contracted_multi_index) {
     std::array<std::array<size_t, num_uncontracted_tensor_indices>,
                num_terms_summed>
         result{};
-    result[0] = get_highest_multi_index_to_sum(MultiIndex);
+    result[0] = get_highest_multi_index_to_sum(contracted_multi_index);
     for (size_t i = 1; i < num_terms_summed; ++i) {
       result[i] = get_next_highest_multi_index_to_sum(result[i - 1]);
     }
@@ -931,19 +935,34 @@ struct TensorContract
   /// The terms are summed in the same order as in `compute_contraction`.
   template <std::array<size_t, num_tensor_indices> MultiIndex>
   SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION decltype(auto) get() const {
-    constexpr auto terms = multi_indices_to_sum<MultiIndex>();
-    return sum_terms<terms>(std::make_index_sequence<num_terms_summed>{});
+    return sum_terms<MultiIndex>(std::make_index_sequence<num_terms_summed>{});
   }
 
  private:
+  // The uncontracted multi-indices of the terms to sum for the component at
+  // the contracted multi-index `MultiIndex`
+  template <std::array<size_t, num_tensor_indices> MultiIndex>
+  static constexpr std::array<
+      std::array<size_t, num_uncontracted_tensor_indices>, num_terms_summed>
+      terms = multi_indices_to_sum(MultiIndex);
+
   // (((t_{n-1} + t_{n-2}) + ...) + t_0) with t_k the k-th term to sum
-  template <std::array<std::array<size_t, num_uncontracted_tensor_indices>,
-                       num_terms_summed>
-                Terms,
-            size_t... Ks>
+  template <std::array<size_t, num_tensor_indices> MultiIndex, size_t... Ks>
   SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION decltype(auto) sum_terms(
       std::index_sequence<Ks...> /*meta*/) const {
-    return (... + t_.template get<Terms[num_terms_summed - 1 - Ks]>());
+    if constexpr (detail::OuterProductExpression<T>) {
+      // Multiply the operands of the product here (as `T::get` does), so that
+      // the compiler doesn't instantiate `T::get` for every term
+      return (... + (t_.left()
+                         .template get<T::get_op1_multi_index(
+                             terms<MultiIndex>[num_terms_summed - 1 - Ks])>() *
+                     t_.right()
+                         .template get<T::get_op2_multi_index(
+                             terms<MultiIndex>[num_terms_summed - 1 - Ks])>()));
+    } else {
+      return (... +
+              t_.template get<terms<MultiIndex>[num_terms_summed - 1 - Ks]>());
+    }
   }
 
  public:

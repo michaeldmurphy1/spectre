@@ -176,8 +176,20 @@ struct OuterProduct<T1, T2, IndexList1<Indices1...>, IndexList2<Indices2...>,
   static constexpr bool primary_subtree_contains_primary_start =
       is_primary_start or primary_child_subtree_contains_primary_start;
 
+  /// Marks this as an `OuterProduct` (see `detail::OuterProductExpression`)
+  static constexpr bool is_outer_product = true;
+
   constexpr OuterProduct(T1 t1, T2 t2)
       : t1_(std::move(t1)), t2_(std::move(t2)) {}
+
+  /// The left operand
+  SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION constexpr const T1& left() const {
+    return t1_;
+  }
+  /// The right operand
+  SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION constexpr const T2& right() const {
+    return t2_;
+  }
 
   /// \brief Assert that the LHS tensor of the equation does not also appear in
   /// this expression's subtree

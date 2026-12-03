@@ -158,14 +158,21 @@ template <class T, std::size_t N, typename Size>
   requires tt::is_device_capable_v<T>
 KOKKOS_FUNCTION SPECTRE_ALWAYS_INLINE constexpr T& at(std::array<T, N>& arr,
                                                       Size index) {
-  gsl_detail::kokkos_check_bounds(index, N);
+  // See the overload for host types
+  if (not __builtin_is_constant_evaluated()) {
+    gsl_detail::kokkos_check_bounds(index, N);
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 
 template <class T, std::size_t N, typename Size>
   requires(not tt::is_device_capable_v<T>)
 SPECTRE_ALWAYS_INLINE constexpr T& at(std::array<T, N>& arr, Size index) {
-  Expects(index >= 0 and index < narrow_cast<Size>(N));
+  // A constant evaluation diagnoses out-of-bounds access itself, so skip
+  // the check there, which makes compile-time computations cheaper
+  if (not __builtin_is_constant_evaluated()) {
+    Expects(index >= 0 and index < narrow_cast<Size>(N));
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 
@@ -173,7 +180,10 @@ template <class T, std::size_t N, typename Size>
   requires tt::is_device_capable_v<T>
 KOKKOS_FUNCTION SPECTRE_ALWAYS_INLINE constexpr const T& at(
     const std::array<T, N>& arr, Size index) {
-  gsl_detail::kokkos_check_bounds(index, N);
+  // See the overload for host types
+  if (not __builtin_is_constant_evaluated()) {
+    gsl_detail::kokkos_check_bounds(index, N);
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 
@@ -181,20 +191,32 @@ template <class T, std::size_t N, typename Size>
   requires(not tt::is_device_capable_v<T>)
 SPECTRE_ALWAYS_INLINE constexpr const T& at(const std::array<T, N>& arr,
                                             Size index) {
-  Expects(index >= 0 and index < narrow_cast<Size>(N));
+  // A constant evaluation diagnoses out-of-bounds access itself, so skip
+  // the check there, which makes compile-time computations cheaper
+  if (not __builtin_is_constant_evaluated()) {
+    Expects(index >= 0 and index < narrow_cast<Size>(N));
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 
 template <class T, std::size_t N, typename Size>
 SPECTRE_ALWAYS_INLINE constexpr T& at(cpp20::array<T, N>& arr, Size index) {
-  Expects(index >= 0 and index < narrow_cast<Size>(N));
+  // A constant evaluation diagnoses out-of-bounds access itself, so skip
+  // the check there, which makes compile-time computations cheaper
+  if (not __builtin_is_constant_evaluated()) {
+    Expects(index >= 0 and index < narrow_cast<Size>(N));
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 
 template <class T, std::size_t N, typename Size>
 SPECTRE_ALWAYS_INLINE constexpr const T& at(const cpp20::array<T, N>& arr,
                                             Size index) {
-  Expects(index >= 0 and index < narrow_cast<Size>(N));
+  // A constant evaluation diagnoses out-of-bounds access itself, so skip
+  // the check there, which makes compile-time computations cheaper
+  if (not __builtin_is_constant_evaluated()) {
+    Expects(index >= 0 and index < narrow_cast<Size>(N));
+  }
   return arr[static_cast<std::size_t>(index)];
 }
 

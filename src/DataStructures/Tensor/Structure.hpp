@@ -289,9 +289,18 @@ constexpr auto compute_storage_to_tensor(
     cpp20::array<cpp20::array<size_t, rank>, NumIndComps> storage_to_tensor{};
     cpp20::array<size_t, rank> tensor_index =
         convert_to_cpp20_array(make_array<rank>(size_t{0}));
+    // `compute_collapsed_to_storage` assigns the storage indices in
+    // increasing order at the canonical tensor indices, which come first in
+    // the collapsed order, so the canonical tensor index of a storage index is
+    // the tensor index where it first appears. (This saves canonicalizing all
+    // tensor indices again, which is a large part of the cost of compiling a
+    // tensor type.)
+    size_t next_storage_index = 0;
     for (const auto& current_storage_index : collapsed_to_storage) {
-      storage_to_tensor[current_storage_index] =
-          canonicalize_tensor_index<Symm>(tensor_index);
+      if (current_storage_index == next_storage_index) {
+        storage_to_tensor[current_storage_index] = tensor_index;
+        ++next_storage_index;
+      }
       increment_tensor_index(tensor_index, index_dimensions);
     }
     return storage_to_tensor;

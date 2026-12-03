@@ -13,7 +13,9 @@
 
 #include "Utilities/ErrorHandling/Breakpoint.hpp"
 #include "Utilities/ErrorHandling/CaptureForError.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/ErrorHandling/Exceptions.hpp"
+#include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/ErrorHandling/FormatStacktrace.hpp"
 #include "Utilities/GenerateInstantiations.hpp"
 #include "Utilities/System/ParallelInfo.hpp"
@@ -75,6 +77,15 @@ void abort_with_error_message(const char* file, const int line,
   abort_with_error_message_impl<true, ExceptionTypeToThrow>(
       file, line, pretty_function, message);
 }
+
+namespace Error_detail {
+void abort_without_fpes(const char* file, const int line,
+                        const char* pretty_function, const char* message) {
+  const ScopedFpeState disable_fpes(false);
+  abort_with_error_message<SpectreError>(file, line, pretty_function,
+                                         std::string{message});
+}
+}  // namespace Error_detail
 
 void abort_with_error_message_no_trace(const char* file, const int line,
                                        const char* pretty_function,

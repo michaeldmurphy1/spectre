@@ -4,6 +4,7 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
 
 #ifdef SPECTRE_KOKKOS
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -23,6 +24,7 @@
 #include "Evolution/Systems/GeneralizedHarmonic/Constraints.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
+#include "Parallel/NodeLoopKokkos.hpp"
 #include "PointwiseFunctions/GeneralRelativity/InverseSpacetimeMetric.hpp"
 #include "PointwiseFunctions/GeneralRelativity/SpacetimeNormalVector.hpp"
 #include "PointwiseFunctions/Hydro/EquationsOfState/EquationOfState.hpp"
@@ -59,6 +61,44 @@ constexpr bool contiguous(tmpl::list<Copied...> /*meta*/, AllTags all_tags) {
 template <typename... Copied>
 constexpr size_t number_of_components(tmpl::list<Copied...> /*meta*/) {
   return (Copied::type::size() + ...);
+}
+
+// The points of a face that `BoundaryFaces::apply()` processes at once: the
+// face's direction, its index among the faces in that direction, and the first
+// point and number of points
+struct PointsChunk {
+  size_t face = 0;
+  size_t k = 0;
+  size_t first = 0;
+  size_t size = 0;
+};
+// The most points of a face that `BoundaryFaces::apply()` processes at once,
+// on one PE
+constexpr size_t points_per_chunk = 32;
+
+// Copies `size` points of each component of `source`, starting at the point
+// `source_first`, into `destination`, starting at its point
+// `destination_first`
+template <typename Tags>
+void copy_points(const gsl::not_null<Variables<Tags>*> destination,
+                 const size_t destination_first, const Variables<Tags>& source,
+                 const size_t source_first, const size_t size) {
+  const size_t destination_points = destination->number_of_grid_points();
+  const size_t source_points = source.number_of_grid_points();
+  ASSERT(destination_first + size <= destination_points and
+             source_first + size <= source_points,
+         "Can't copy " << size << " points from the point " << source_first
+                       << " of " << source_points << " to the point "
+                       << destination_first << " of " << destination_points);
+  const gsl::span<const double> from{source.data(), source.size()};
+  const gsl::span<double> to{destination->data(), destination->size()};
+  for (size_t c = 0; c < Variables<Tags>::number_of_independent_components;
+       ++c) {
+    for (size_t i = 0; i < size; ++i) {
+      to[c * destination_points + destination_first + i] =
+          from[c * source_points + source_first + i];
+    }
+  }
 }
 
 // Enqueue copying the components of the `CopiedTags` (contiguous in the
@@ -297,172 +337,192 @@ void BoundaryFaces::apply(const BoundaryCorrectionOnDevice& boundary_correction,
       tmpl::append<variables_tags, fluxes_tags, correction_temp_tags,
                    correction_prim_tags>;
 
+  // The boundary conditions are pointwise, so the points of the faces are
+  // processed in chunks, independently, on the PEs of the node that are idle
+  // (a patch can have few faces on external boundaries, e.g. that of the
+  // outermost spherical shell)
+  std::vector<PointsChunk> chunks{};
   for (size_t face = 0; face < face_directions_.size(); ++face) {
-    const auto& conditions = conditions_in_direction_[face];
-    if (conditions.empty()) {
-      continue;
-    }
-    const Direction<3>& direction = face_directions_[face];
     const size_t number_of_points = inputs_[face].number_of_grid_points();
-    Variables<input_tags> inputs{};
+    for (size_t k = 0; k < conditions_in_direction_[face].size(); ++k) {
+      for (size_t first = 0; first < number_of_points;
+           first += points_per_chunk) {
+        chunks.push_back(
+            {.face = face,
+             .k = k,
+             .first = first,
+             .size = std::min(points_per_chunk, number_of_points - first)});
+      }
+    }
+  }
+  Parallel::parallel_for_on_node(chunks.size(), [&](const size_t c) {
+    const size_t face = chunks[c].face;
+    const size_t k = chunks[c].k;
+    const size_t first = chunks[c].first;
+    const size_t number_of_points = chunks[c].size;
+    const BoundaryCondition& condition = *conditions_in_direction_[face][k];
+    const Direction<3>& direction = face_directions_[face];
+    Variables<input_tags> face_inputs{};
+    Variables<subcell::dt_tags_on_device> face_dt_correction{};
+    Variables<packaged_data_tags> face_exterior_packaged_data{};
+    set_data_ref_to_element(make_not_null(&face_inputs), inputs_[face], k);
+    set_data_ref_to_element(make_not_null(&face_dt_correction),
+                            dt_corrections_[face], k);
+    set_data_ref_to_element(make_not_null(&face_exterior_packaged_data),
+                            exterior_[face], k);
+    // The chunk's points
+    Variables<input_tags> inputs{number_of_points};
+    copy_points(make_not_null(&inputs), 0, face_inputs, first,
+                number_of_points);
     Variables<interior_tags> interior{number_of_points};
     Variables<exterior_tags> exterior{number_of_points};
-    Variables<subcell::dt_tags_on_device> dt_correction{};
-    Variables<packaged_data_tags> exterior_packaged_data{};
+    Variables<subcell::dt_tags_on_device> dt_correction{number_of_points};
+    Variables<packaged_data_tags> exterior_packaged_data{number_of_points};
     Scalar<DataVector> magnitude_of_normal{number_of_points};
     tnsr::i<DataVector, 3> unnormalized_normal_covector{number_of_points};
     tnsr::i<DataVector, 3> normal_covector{number_of_points};
-    for (size_t k = 0; k < conditions.size(); ++k) {
-      const BoundaryCondition& condition = *conditions[k];
-      set_data_ref_to_element(make_not_null(&inputs), inputs_[face], k);
-      set_data_ref_to_element(make_not_null(&dt_correction),
-                              dt_corrections_[face], k);
-      set_data_ref_to_element(make_not_null(&exterior_packaged_data),
-                              exterior_[face], k);
-
-      // The interior data on the face, and the temporaries that the device
-      // doesn't keep, as the host computes them in the volume
-      tmpl::for_each<interior_tags>(
-          [&inputs, &interior]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-            if constexpr (tmpl::list_contains_v<input_tags, Tag>) {
-              get<Tag>(interior) = get<Tag>(inputs);
-            }
-          });
-      const auto& lapse = get<gr::Tags::Lapse<DataVector>>(inputs);
-      const auto& shift = get<gr::Tags::Shift<DataVector, 3>>(inputs);
-      gr::inverse_spacetime_metric(
-          make_not_null(
-              &get<gr::Tags::InverseSpacetimeMetric<DataVector, 3>>(interior)),
-          lapse, shift,
-          get<gr::Tags::InverseSpatialMetric<DataVector, 3>>(inputs));
-      gr::spacetime_normal_vector(
-          make_not_null(
-              &get<gr::Tags::SpacetimeNormalVector<DataVector, 3>>(interior)),
-          lapse, shift);
-      gh::three_index_constraint(
-          make_not_null(
-              &get<gh::Tags::ThreeIndexConstraint<DataVector, 3>>(interior)),
-          get<::Tags::deriv<gr::Tags::SpacetimeMetric<DataVector, 3>,
-                            tmpl::size_t<3>, Frame::Inertial>>(inputs),
-          get<gh::Tags::Phi<DataVector, 3>>(inputs));
-      // The harmonic gauge
-      for (auto& component : get<gh::Tags::GaugeH<DataVector, 3>>(interior)) {
-        component = 0.0;
-      }
-      for (auto& component :
-           get<gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>(interior)) {
-        component = 0.0;
-      }
-
-      // The unit normal covector and normal vector, as the host normalizes
-      // them
-      const auto& inverse_jacobian =
-          get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
-                                            Frame::Inertial>>(inputs);
-      for (size_t i = 0; i < 3; ++i) {
-        unnormalized_normal_covector.get(i) =
-            inverse_jacobian.get(direction.dimension(), i);
-        if (const double sign = direction.sign(); sign != 1.0) {
-          unnormalized_normal_covector.get(i) *= sign;
-        }
-      }
-      detail::unit_normal_vector_and_covector_and_magnitude_impl<System>(
-          make_not_null(&magnitude_of_normal), make_not_null(&normal_covector),
-          make_not_null(&interior), unnormalized_normal_covector);
-      std::optional<tnsr::I<DataVector, 3>> face_mesh_velocity{};
-      if (mesh_is_moving) {
-        face_mesh_velocity = get<domain::Tags::MeshVelocityTensor<3>>(inputs);
-      }
-
-      // The corrections of the time derivatives
-      const auto report = [this, &direction, face,
-                           k](const std::optional<std::string>& message) {
-        if (message.has_value()) {
-          ERROR(*message << "\n\nIn element:" << element_ids_[face][k]
-                         << "\nIn direction: " << direction);
-        }
-      };
-      tmpl::as_pack<variables_tags>(
-          [&]<typename... EvolvedTags>(tmpl::type_<EvolvedTags>... /*meta*/) {
-            const auto apply_bc =
-                [&](const auto&... interior_face_and_volume_args) {
-                  return condition.dg_time_derivative(
-                      make_not_null(
-                          &get<::Tags::dt<EvolvedTags>>(dt_correction))...,
-                      face_mesh_velocity, normal_covector,
-                      interior_face_and_volume_args...);
-                };
-            report(detail::apply_boundary_condition_impl(
-                apply_bc, interior, bcondition_interior_tags{}));
-          });
-
-      // The ghost state
-      tmpl::as_pack<package_input_tags>(
-          [&]<typename... InputTags>(tmpl::type_<InputTags>... /*meta*/) {
-            const auto apply_bc =
-                [&](const auto&... interior_face_and_volume_args) {
-                  return condition.dg_ghost(
-                      make_not_null(&get<InputTags>(exterior))...,
-                      make_not_null(&get<inverse_spatial_metric_tag>(exterior)),
-                      face_mesh_velocity, normal_covector,
-                      interior_face_and_volume_args...);
-                };
-            report(detail::apply_boundary_condition_impl(
-                apply_bc, interior, bcondition_interior_tags{}));
-          });
-      // The mesh velocity is subtracted from the exterior fluxes
-      if (face_mesh_velocity.has_value()) {
-        tmpl::for_each<flux_variables>([&face_mesh_velocity,
-                                        &exterior]<typename VarTag>(
-                                           tmpl::type_<VarTag> /*meta*/) {
-          using flux_tag = db::add_tag_prefix<::Tags::Flux, VarTag,
-                                              tmpl::size_t<3>, Frame::Inertial>;
-          auto& flux = get<flux_tag>(exterior);
-          const auto& var = get<VarTag>(exterior);
-          for (size_t storage_index = 0; storage_index < flux.size();
-               ++storage_index) {
-            const auto flux_index = flux.get_tensor_index(storage_index);
-            flux[storage_index] -=
-                var.get(all_but_specified_element_of(flux_index, 0)) *
-                face_mesh_velocity->get(gsl::at(flux_index, 0));
+    // The interior data on the face, and the temporaries that the device
+    // doesn't keep, as the host computes them in the volume
+    tmpl::for_each<interior_tags>(
+        [&inputs, &interior]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+          if constexpr (tmpl::list_contains_v<input_tags, Tag>) {
+            get<Tag>(interior) = get<Tag>(inputs);
           }
         });
-      }
-      // The reversed normal, normalized with the exterior inverse spatial
-      // metric
-      auto& exterior_normal_covector =
-          get<evolution::dg::Tags::NormalCovector<3>>(exterior);
-      auto& exterior_normal_vector = get<detail::NormalVector<3>>(exterior);
-      const auto& exterior_inverse_spatial_metric =
-          get<inverse_spatial_metric_tag>(exterior);
-      for (size_t i = 0; i < 3; ++i) {
-        exterior_normal_covector.get(i) = -normal_covector.get(i);
-      }
-      for (size_t i = 0; i < 3; ++i) {
-        exterior_normal_vector.get(i) =
-            get<0>(exterior_normal_covector) *
-            exterior_inverse_spatial_metric.get(i, 0);
-        for (size_t j = 1; j < 3; ++j) {
-          exterior_normal_vector.get(i) +=
-              exterior_normal_covector.get(j) *
-              exterior_inverse_spatial_metric.get(i, j);
-        }
-      }
-      Scalar<DataVector>& magnitude =
-          get<detail::OneOverNormalVectorMagnitude>(exterior);
-      dot_product(make_not_null(&magnitude), exterior_normal_covector,
-                  exterior_normal_vector);
-      get(magnitude) = sqrt(get(magnitude));
-      for (size_t i = 0; i < 3; ++i) {
-        exterior_normal_covector.get(i) /= get(magnitude);
-        exterior_normal_vector.get(i) /= get(magnitude);
-      }
-      detail::dg_package_data<System>(
-          make_not_null(&exterior_packaged_data), boundary_correction, exterior,
-          exterior_normal_covector, face_mesh_velocity,
-          dg_package_data_projected_tags{}, equation_of_state);
+    const auto& lapse = get<gr::Tags::Lapse<DataVector>>(inputs);
+    const auto& shift = get<gr::Tags::Shift<DataVector, 3>>(inputs);
+    gr::inverse_spacetime_metric(
+        make_not_null(
+            &get<gr::Tags::InverseSpacetimeMetric<DataVector, 3>>(interior)),
+        lapse, shift,
+        get<gr::Tags::InverseSpatialMetric<DataVector, 3>>(inputs));
+    gr::spacetime_normal_vector(
+        make_not_null(
+            &get<gr::Tags::SpacetimeNormalVector<DataVector, 3>>(interior)),
+        lapse, shift);
+    gh::three_index_constraint(
+        make_not_null(
+            &get<gh::Tags::ThreeIndexConstraint<DataVector, 3>>(interior)),
+        get<::Tags::deriv<gr::Tags::SpacetimeMetric<DataVector, 3>,
+                          tmpl::size_t<3>, Frame::Inertial>>(inputs),
+        get<gh::Tags::Phi<DataVector, 3>>(inputs));
+    // The harmonic gauge
+    for (auto& component : get<gh::Tags::GaugeH<DataVector, 3>>(interior)) {
+      component = 0.0;
     }
-  }
+    for (auto& component :
+         get<gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>(interior)) {
+      component = 0.0;
+    }
+
+    // The unit normal covector and normal vector, as the host normalizes
+    // them
+    const auto& inverse_jacobian =
+        get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                          Frame::Inertial>>(inputs);
+    for (size_t i = 0; i < 3; ++i) {
+      unnormalized_normal_covector.get(i) =
+          inverse_jacobian.get(direction.dimension(), i);
+      if (const double sign = direction.sign(); sign != 1.0) {
+        unnormalized_normal_covector.get(i) *= sign;
+      }
+    }
+    detail::unit_normal_vector_and_covector_and_magnitude_impl<System>(
+        make_not_null(&magnitude_of_normal), make_not_null(&normal_covector),
+        make_not_null(&interior), unnormalized_normal_covector);
+    std::optional<tnsr::I<DataVector, 3>> face_mesh_velocity{};
+    if (mesh_is_moving) {
+      face_mesh_velocity = get<domain::Tags::MeshVelocityTensor<3>>(inputs);
+    }
+
+    // The corrections of the time derivatives
+    const auto report = [this, &direction, face,
+                         k](const std::optional<std::string>& message) {
+      if (message.has_value()) {
+        ERROR(*message << "\n\nIn element:" << element_ids_[face][k]
+                       << "\nIn direction: " << direction);
+      }
+    };
+    tmpl::as_pack<variables_tags>([&]<typename... EvolvedTags>(
+                                      tmpl::type_<EvolvedTags>... /*meta*/) {
+      const auto apply_bc = [&](const auto&... interior_face_and_volume_args) {
+        return condition.dg_time_derivative(
+            make_not_null(&get<::Tags::dt<EvolvedTags>>(dt_correction))...,
+            face_mesh_velocity, normal_covector,
+            interior_face_and_volume_args...);
+      };
+      report(detail::apply_boundary_condition_impl(apply_bc, interior,
+                                                   bcondition_interior_tags{}));
+    });
+
+    // The ghost state
+    tmpl::as_pack<package_input_tags>([&]<typename... InputTags>(
+                                          tmpl::type_<InputTags>... /*meta*/) {
+      const auto apply_bc = [&](const auto&... interior_face_and_volume_args) {
+        return condition.dg_ghost(
+            make_not_null(&get<InputTags>(exterior))...,
+            make_not_null(&get<inverse_spatial_metric_tag>(exterior)),
+            face_mesh_velocity, normal_covector,
+            interior_face_and_volume_args...);
+      };
+      report(detail::apply_boundary_condition_impl(apply_bc, interior,
+                                                   bcondition_interior_tags{}));
+    });
+    // The mesh velocity is subtracted from the exterior fluxes
+    if (face_mesh_velocity.has_value()) {
+      tmpl::for_each<flux_variables>([&face_mesh_velocity,
+                                      &exterior]<typename VarTag>(
+                                         tmpl::type_<VarTag> /*meta*/) {
+        using flux_tag = db::add_tag_prefix<::Tags::Flux, VarTag,
+                                            tmpl::size_t<3>, Frame::Inertial>;
+        auto& flux = get<flux_tag>(exterior);
+        const auto& var = get<VarTag>(exterior);
+        for (size_t storage_index = 0; storage_index < flux.size();
+             ++storage_index) {
+          const auto flux_index = flux.get_tensor_index(storage_index);
+          flux[storage_index] -=
+              var.get(all_but_specified_element_of(flux_index, 0)) *
+              face_mesh_velocity->get(gsl::at(flux_index, 0));
+        }
+      });
+    }
+    // The reversed normal, normalized with the exterior inverse spatial
+    // metric
+    auto& exterior_normal_covector =
+        get<evolution::dg::Tags::NormalCovector<3>>(exterior);
+    auto& exterior_normal_vector = get<detail::NormalVector<3>>(exterior);
+    const auto& exterior_inverse_spatial_metric =
+        get<inverse_spatial_metric_tag>(exterior);
+    for (size_t i = 0; i < 3; ++i) {
+      exterior_normal_covector.get(i) = -normal_covector.get(i);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      exterior_normal_vector.get(i) = get<0>(exterior_normal_covector) *
+                                      exterior_inverse_spatial_metric.get(i, 0);
+      for (size_t j = 1; j < 3; ++j) {
+        exterior_normal_vector.get(i) +=
+            exterior_normal_covector.get(j) *
+            exterior_inverse_spatial_metric.get(i, j);
+      }
+    }
+    Scalar<DataVector>& magnitude =
+        get<detail::OneOverNormalVectorMagnitude>(exterior);
+    dot_product(make_not_null(&magnitude), exterior_normal_covector,
+                exterior_normal_vector);
+    get(magnitude) = sqrt(get(magnitude));
+    for (size_t i = 0; i < 3; ++i) {
+      exterior_normal_covector.get(i) /= get(magnitude);
+      exterior_normal_vector.get(i) /= get(magnitude);
+    }
+    detail::dg_package_data<System>(
+        make_not_null(&exterior_packaged_data), boundary_correction, exterior,
+        exterior_normal_covector, face_mesh_velocity,
+        dg_package_data_projected_tags{}, equation_of_state);
+    copy_points(make_not_null(&face_dt_correction), first, dt_correction, 0,
+                number_of_points);
+    copy_points(make_not_null(&face_exterior_packaged_data), first,
+                exterior_packaged_data, 0, number_of_points);
+  });
 }
 }  // namespace grmhd::GhValenciaDivClean::dg_patch
 #endif  // SPECTRE_KOKKOS

@@ -111,7 +111,9 @@ class BoundaryFaces {
 
   /// Apply the boundary conditions on the host to the data of the last
   /// `gather()`, after the device finished it. With `mesh_is_moving`, the mesh
-  /// velocity is passed to them.
+  /// velocity is passed to them. Since they are pointwise, the points of the
+  /// faces are processed in chunks on the PEs of the node that are idle
+  /// (`Parallel::parallel_for_on_node`).
   void apply(const BoundaryCorrectionOnDevice& boundary_correction,
              const EquationOfState& equation_of_state, bool mesh_is_moving);
 

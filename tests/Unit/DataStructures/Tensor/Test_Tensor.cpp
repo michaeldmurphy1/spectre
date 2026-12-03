@@ -1262,6 +1262,17 @@ void check_tensor_index_canonicalization(const S& structure) {
   }
 
   CHECK(num_unique_canon_indices == num_ind_components);
+
+  // The tensor indices of the storage indices are canonical
+  for (size_t storage_index = 0; storage_index < num_ind_components;
+       ++storage_index) {
+    const auto tensor_index = convert_to_cpp20_array(
+        structure.get_canonical_tensor_index(storage_index));
+    CHECK(Tensor_detail::canonicalize_tensor_index<symmetry>(tensor_index) ==
+          tensor_index);
+    CHECK(structure.get_storage_index(structure.get_canonical_tensor_index(
+              storage_index)) == storage_index);
+  }
 }
 }  // namespace
 

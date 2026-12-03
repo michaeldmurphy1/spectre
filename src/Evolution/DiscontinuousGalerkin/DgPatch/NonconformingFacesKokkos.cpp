@@ -14,6 +14,7 @@
 #include "DataStructures/Matrix.hpp"
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/MatrixProductsKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
@@ -34,6 +35,37 @@ Kokkos::View<size_t*> to_device(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::deep_copy(exec, result, host);
   return result;
 }
+
+// The data of the interpolating faces in a direction interpolated to the
+// points of their neighbors' faces, as matrix products (see
+// `apply_matrix_products`), into the outbox
+struct InterpolationsToNeighbors {
+  Kokkos::View<size_t*> slots{};
+  Kokkos::View<size_t*> offsets{};
+  Kokkos::View<size_t*> face_rows{};
+  Kokkos::View<size_t*> matrix_offsets{};
+  size_t number_of_points = 0;
+  Kokkos::View<double*> matrices{};
+  DeviceNonconformingFaces::ConstView batch{};
+  Kokkos::View<double*> outbox{};
+
+  KOKKOS_FUNCTION size_t rows(const size_t p) const { return face_rows(p); }
+  KOKKOS_FUNCTION size_t columns(const size_t /*p*/) const {
+    return number_of_points;
+  }
+  KOKKOS_FUNCTION double matrix(const size_t p, const size_t i,
+                                const size_t k) const {
+    return matrices(matrix_offsets(p) + i + k * face_rows(p));
+  }
+  KOKKOS_FUNCTION double x(const size_t p, const size_t k,
+                           const size_t c) const {
+    return batch(k, c, slots(p));
+  }
+  KOKKOS_FUNCTION void store(const size_t p, const size_t i, const size_t c,
+                             const double value) const {
+    outbox(offsets(p) + i + c * face_rows(p)) = value;
+  }
+};
 }  // namespace
 
 DeviceNonconformingFaces::DeviceNonconformingFaces(
@@ -198,37 +230,22 @@ void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
     }
     // The faces with one neighbor: their data interpolated to the points of
     // the neighbor's face, as `dg::MortarInterpolator::interpolate_to_neighbor`
-    // does on the host (up to the order of the sums), with a thread for each
-    // value
+    // does on the host (up to the order of the sums)
     if (const InDirection& interpolating = interpolating_in_direction_[face];
         interpolating.slots.extent(0) > 0) {
-      const auto slots = interpolating.slots;
-      const auto offsets = interpolating.offsets;
-      const auto rows = interpolating.rows;
-      const auto matrix_offsets = interpolating.matrix_offsets;
-      const auto matrices = matrices_;
-      const size_t max_rows = interpolating.max_rows;
-      Kokkos::parallel_for(
-          "dg_patch::DeviceNonconformingFaces::write_interpolating",
-          Kokkos::RangePolicy<>(
-              exec, 0, slots.extent(0) * number_of_components * max_rows),
-          KOKKOS_LAMBDA(const size_t index) {
-            const size_t i = index % max_rows;
-            const size_t c = (index / max_rows) % number_of_components;
-            const size_t j = index / (max_rows * number_of_components);
-            const size_t number_of_rows = rows(j);
-            if (i >= number_of_rows) {
-              return;
-            }
-            const size_t matrix_offset = matrix_offsets(j) + i;
-            const size_t slot = slots(j);
-            double sum = 0.0;
-            for (size_t k = 0; k < number_of_points; ++k) {
-              sum += matrices(matrix_offset + k * number_of_rows) *
-                     batch(k, c, slot);
-            }
-            outbox(offsets(j) + i + c * number_of_rows) = sum;
-          });
+      apply_matrix_products(
+          exec, "dg_patch::DeviceNonconformingFaces::write_interpolating",
+          interpolating.slots.extent(0), interpolating.max_rows,
+          number_of_components,
+          InterpolationsToNeighbors{
+              .slots = interpolating.slots,
+              .offsets = interpolating.offsets,
+              .face_rows = interpolating.rows,
+              .matrix_offsets = interpolating.matrix_offsets,
+              .number_of_points = number_of_points,
+              .matrices = matrices_,
+              .batch = batch,
+              .outbox = outbox});
     }
   }
 }

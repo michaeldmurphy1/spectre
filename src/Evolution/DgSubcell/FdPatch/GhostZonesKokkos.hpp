@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -268,8 +270,40 @@ class GhostZones {
   std::vector<ExternalFace> external_faces_{};
   size_t external_data_size_ = 0;
   ::fd::device::Transfers from_external_{};
-  // The matrix ids in `from_external_` of the projections from DG neighbors
-  DirectionMap<Dim, size_t> dg_projections_{};
+  // The projections of the data of DG neighbors (their volume data) onto the
+  // ghost zones, applied one dimension at a time in `fill_from_external`: for
+  // each face with a DG neighbor, the index of its direction (`2 * dimension`,
+  // plus 1 on the upper side) and the offsets of its data in the external data
+  // and of its element in the padded view; for each direction, the matrices of
+  // the three dimensions (row-major, one after the other, a 1x1 identity in
+  // the dimensions beyond `Dim`) and their rows, and the points of its ghost
+  // zone in the padded element, in the order of the rows (the first dimension
+  // varying fastest).
+  struct DgProjections {
+    std::array<size_t, 3> source_extents{{1, 1, 1}};
+    size_t number_of_padded_cells = 0;
+    size_t max_ghost_points = 0;
+    std::vector<uint32_t> face_directions{};
+    std::vector<size_t> data_offsets{};
+    std::vector<size_t> padded_offsets{};
+    std::vector<size_t> matrix_offsets = std::vector<size_t>(3 * 6, 0);
+    std::vector<size_t> matrix_rows = std::vector<size_t>(3 * 6, 0);
+    std::vector<double> matrices{};
+    std::vector<std::vector<uint32_t>> ghost_points =
+        std::vector<std::vector<uint32_t>>(6);
+    Kokkos::View<uint32_t*> device_face_directions{};
+    Kokkos::View<size_t*> device_data_offsets{};
+    Kokkos::View<size_t*> device_padded_offsets{};
+    Kokkos::View<size_t*> device_matrix_offsets{};
+    Kokkos::View<size_t*> device_matrix_rows{};
+    Kokkos::View<double*> device_matrices{};
+    Kokkos::View<uint32_t*> device_ghost_points{};
+  };
+  void add_dg_projection(const Mesh<Dim>& dg_mesh,
+                         const Direction<Dim>& direction,
+                         const std::vector<size_t>& ghost_zone_points);
+  void copy_dg_projections_to_device(const Kokkos::DefaultExecutionSpace& exec);
+  DgProjections dg_projections_{};
   size_t send_data_size_ = 0;
   // For each part
   std::vector<::fd::device::Transfers> to_external_{};

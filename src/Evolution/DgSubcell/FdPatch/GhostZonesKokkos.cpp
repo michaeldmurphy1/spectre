@@ -4,11 +4,13 @@
 #include "Evolution/DgSubcell/FdPatch/GhostZonesKokkos.hpp"
 
 #ifdef SPECTRE_KOKKOS
+#include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -52,43 +54,6 @@ namespace {
 // The projection of the volume data of a DG neighbor in `direction` onto the
 // ghost zone, as a dense matrix. The same dimension-by-dimension projection as
 // in `insert_or_update_neighbor_volume_data_impl`.
-template <size_t Dim>
-Matrix dg_to_ghost_zone_projection(const Mesh<Dim>& dg_mesh,
-                                   const Index<Dim>& subcell_extents,
-                                   const size_t ghost_width,
-                                   const Direction<Dim>& direction) {
-  std::array<const Matrix*, Dim> matrices{};
-  size_t rows = 1;
-  for (size_t d = 0; d < Dim; ++d) {
-    gsl::at(matrices, d) =
-        d == direction.dimension()
-            ? &fd::projection_matrix(
-                  dg_mesh.slice_through(d), subcell_extents[d], ghost_width,
-                  direction.opposite().side(), Spectral::Parity::Uninitialized)
-            : &fd::projection_matrix(dg_mesh.slice_through(d),
-                                     subcell_extents[d],
-                                     Spectral::Quadrature::CellCentered,
-                                     Spectral::Parity::Uninitialized);
-    rows *= gsl::at(matrices, d)->rows();
-  }
-  Matrix result(rows, dg_mesh.number_of_grid_points());
-  for (size_t row = 0; row < result.rows(); ++row) {
-    for (size_t column = 0; column < result.columns(); ++column) {
-      double value = 1.0;
-      size_t row_remainder = row;
-      size_t column_remainder = column;
-      for (size_t d = 0; d < Dim; ++d) {
-        const Matrix& matrix = *gsl::at(matrices, d);
-        value *= matrix(row_remainder % matrix.rows(),
-                        column_remainder % dg_mesh.extents(d));
-        row_remainder /= matrix.rows();
-        column_remainder /= dg_mesh.extents(d);
-      }
-      result(row, column) = value;
-    }
-  }
-  return result;
-}
 }  // namespace
 
 template <size_t Dim>
@@ -261,6 +226,102 @@ GhostZones<Dim>::GhostZones(
     to_external_[part].copy_to_device(exec);
   }
   from_external_.copy_to_device(exec);
+  copy_dg_projections_to_device(exec);
+}
+
+template <size_t Dim>
+void GhostZones<Dim>::add_dg_projection(
+    const Mesh<Dim>& dg_mesh, const Direction<Dim>& direction,
+    const std::vector<size_t>& ghost_zone_points) {
+  DgProjections& projections = dg_projections_;
+  const size_t index =
+      2 * direction.dimension() + (direction.side() == Side::Upper ? 1 : 0);
+  projections.face_directions.push_back(static_cast<uint32_t>(index));
+  for (size_t d = 0; d < Dim; ++d) {
+    if (not projections.data_offsets.empty() and
+        gsl::at(projections.source_extents, d) != dg_mesh.extents(d)) {
+      ERROR("The DG neighbors of an FD patch must have the same mesh, but got "
+            << dg_mesh << " after a mesh with "
+            << gsl::at(projections.source_extents, d) << " points in dimension "
+            << d);
+    }
+    gsl::at(projections.source_extents, d) = dg_mesh.extents(d);
+  }
+  if (not projections.ghost_points[index].empty()) {
+    return;
+  }
+  // The projection onto the cells next to the face in the dimension of the
+  // direction, and onto all cells in the others, as the dense projection of
+  // the volume onto the subcells sliced to the ghost zone
+  size_t ghost_points = 1;
+  for (size_t d = 0; d < 3; ++d) {
+    Matrix matrix{1, 1, 1.0};
+    if (d < Dim) {
+      matrix = d == direction.dimension()
+                   ? fd::projection_matrix(dg_mesh.slice_through(d),
+                                           subcell_extents_[d], ghost_width_,
+                                           direction.opposite().side(),
+                                           Spectral::Parity::Uninitialized)
+                   : fd::projection_matrix(dg_mesh.slice_through(d),
+                                           subcell_extents_[d],
+                                           Spectral::Quadrature::CellCentered,
+                                           Spectral::Parity::Uninitialized);
+    }
+    projections.matrix_offsets[3 * index + d] = projections.matrices.size();
+    projections.matrix_rows[3 * index + d] = matrix.rows();
+    for (size_t row = 0; row < matrix.rows(); ++row) {
+      for (size_t column = 0; column < matrix.columns(); ++column) {
+        projections.matrices.push_back(matrix(row, column));
+      }
+    }
+    ghost_points *= matrix.rows();
+  }
+  if (ghost_points != ghost_zone_points.size()) {
+    ERROR("The projection onto the ghost zone in direction "
+          << direction << " has " << ghost_points << " points instead of "
+          << ghost_zone_points.size());
+  }
+  projections.max_ghost_points =
+      std::max(projections.max_ghost_points, ghost_points);
+  for (const size_t point : ghost_zone_points) {
+    projections.ghost_points[index].push_back(static_cast<uint32_t>(point));
+  }
+}
+
+template <size_t Dim>
+void GhostZones<Dim>::copy_dg_projections_to_device(
+    const Kokkos::DefaultExecutionSpace& exec) {
+  DgProjections& projections = dg_projections_;
+  const std::string label{"GhostZones DG projections"};
+  const auto to_device = [&exec,
+                          &label]<typename T>(const std::vector<T>& values) {
+    Kokkos::View<T*> result{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, label),
+        values.size()};
+    Kokkos::deep_copy(
+        exec, result,
+        Kokkos::View<const T*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>{
+            values.data(), values.size()});
+    return result;
+  };
+
+  // The ghost points of each direction at `index * max_ghost_points`
+  std::vector<uint32_t> ghost_points(6 * projections.max_ghost_points, 0);
+  for (size_t index = 0; index < 6; ++index) {
+    std::copy(projections.ghost_points[index].begin(),
+              projections.ghost_points[index].end(),
+              ghost_points.begin() + static_cast<std::ptrdiff_t>(
+                                         index * projections.max_ghost_points));
+  }
+  projections.device_face_directions = to_device(projections.face_directions);
+  projections.device_data_offsets = to_device(projections.data_offsets);
+  projections.device_padded_offsets = to_device(projections.padded_offsets);
+  projections.device_matrix_offsets = to_device(projections.matrix_offsets);
+  projections.device_matrix_rows = to_device(projections.matrix_rows);
+  projections.device_matrices = to_device(projections.matrices);
+  projections.device_ghost_points = to_device(ghost_points);
+  // The host vectors must stay valid until the copies are done
+  exec.fence("GhostZones DG projections");
 }
 
 template <size_t Dim>
@@ -332,14 +393,11 @@ void GhostZones<Dim>::add_external_face(
       ERROR("FD patches don't support projecting DG data with the basis "
             << dg_mesh.basis(0) << " onto ghost zones");
     }
-    if (not dg_projections_.contains(direction)) {
-      dg_projections_[direction] =
-          from_external_.store_matrix(dg_to_ghost_zone_projection(
-              dg_mesh, subcell_extents_, ghost_width_, direction));
-    }
-    from_external_.add_matrix(face.data_offset, dg_mesh.number_of_grid_points(),
-                              padded_element_offset, number_of_padded_cells,
-                              dg_projections_.at(direction), ghost_zone_points);
+    // Projected in `fill_from_external`
+    add_dg_projection(dg_mesh, direction, ghost_zone_points);
+    dg_projections_.data_offsets.push_back(face.data_offset);
+    dg_projections_.padded_offsets.push_back(padded_element_offset);
+    dg_projections_.number_of_padded_cells = number_of_padded_cells;
   } else {
     std::vector<size_t> received_points(number_of_ghost_points);
     std::iota(received_points.begin(), received_points.end(), 0_st);
@@ -430,9 +488,114 @@ void GhostZones<Dim>::fill_from_external(
          "The external data has " << external_data.extent(0)
                                   << " values but expected "
                                   << external_data_size_);
-  from_external_.apply(
-      exec, Kokkos::View<double*>(padded_vars.data(), padded_vars.span()),
-      external_data, number_of_variables_);
+  const Kokkos::View<double*> padded_data(padded_vars.data(),
+                                          padded_vars.span());
+  from_external_.apply(exec, padded_data, external_data, number_of_variables_);
+
+  // The volume data of the DG neighbors projected onto the ghost zones, one
+  // dimension at a time (as `fd::project` does on the host), with a team for
+  // each variable of each face and the stages in scratch memory
+  const DgProjections& projections = dg_projections_;
+  const size_t number_of_faces = projections.device_data_offsets.extent(0);
+  if (number_of_faces == 0) {
+    return;
+  }
+  const Kokkos::Profiling::ScopedRegion region{
+      "fd_patch::GhostZones::project_dg_neighbors"};
+  const size_t n0 = projections.source_extents[0];
+  const size_t n1 = projections.source_extents[1];
+  const size_t n2 = projections.source_extents[2];
+  const size_t source_points = n0 * n1 * n2;
+  size_t max_rows_0 = 1;
+  size_t max_rows_1 = 1;
+  for (size_t index = 0; index < 6; ++index) {
+    max_rows_0 = std::max(max_rows_0, projections.matrix_rows[3 * index]);
+    max_rows_1 = std::max(max_rows_1, projections.matrix_rows[3 * index + 1]);
+  }
+  // The source, then the results of the first and of the second dimension
+  const size_t first_stage = source_points;
+  const size_t second_stage = first_stage + max_rows_0 * n1 * n2;
+  const size_t scratch_points = second_stage + max_rows_0 * max_rows_1 * n2;
+  using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+  using ScratchView =
+      Kokkos::View<double*, Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+  TeamPolicy policy{exec,
+                    static_cast<int>(number_of_faces * number_of_variables_),
+                    Kokkos::AUTO};
+  policy.set_scratch_size(
+      0, Kokkos::PerTeam(ScratchView::shmem_size(scratch_points)));
+  const size_t number_of_variables = number_of_variables_;
+  const size_t number_of_padded_cells = projections.number_of_padded_cells;
+  const size_t max_ghost_points = projections.max_ghost_points;
+  const auto face_directions = projections.device_face_directions;
+  const auto data_offsets = projections.device_data_offsets;
+  const auto padded_offsets = projections.device_padded_offsets;
+  const auto matrix_offsets = projections.device_matrix_offsets;
+  const auto matrix_rows = projections.device_matrix_rows;
+  const auto matrices = projections.device_matrices;
+  const auto ghost_points = projections.device_ghost_points;
+  Kokkos::parallel_for(
+      "fd_patch::GhostZones::project_dg_neighbors", policy,
+      KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const auto league_rank = static_cast<size_t>(team.league_rank());
+        const size_t face = league_rank / number_of_variables;
+        const size_t variable = league_rank % number_of_variables;
+        const size_t index = face_directions(face);
+        const size_t r0 = matrix_rows(3 * index);
+        const size_t r1 = matrix_rows(3 * index + 1);
+        const size_t r2 = matrix_rows(3 * index + 2);
+        const size_t m0 = matrix_offsets(3 * index);
+        const size_t m1 = matrix_offsets(3 * index + 1);
+        const size_t m2 = matrix_offsets(3 * index + 2);
+        const ScratchView scratch{team.team_scratch(0), scratch_points};
+        const size_t source = data_offsets(face) + variable * source_points;
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, source_points),
+            [&](const size_t p) { scratch(p) = external_data(source + p); });
+        team.team_barrier();
+        // The first dimension: (i0, j1, j2) from (j0, j1, j2)
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, r0 * n1 * n2), [&](const size_t i) {
+              const size_t i0 = i % r0;
+              const size_t j12 = i / r0;
+              double sum = 0.0;
+              for (size_t j0 = 0; j0 < n0; ++j0) {
+                sum += matrices(m0 + i0 * n0 + j0) * scratch(j0 + n0 * j12);
+              }
+              scratch(first_stage + i) = sum;
+            });
+        team.team_barrier();
+        // The second dimension: (i0, i1, j2) from (i0, j1, j2)
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, r0 * r1 * n2), [&](const size_t i) {
+              const size_t i0 = i % r0;
+              const size_t i1 = (i / r0) % r1;
+              const size_t j2 = i / (r0 * r1);
+              double sum = 0.0;
+              for (size_t j1 = 0; j1 < n1; ++j1) {
+                sum += matrices(m1 + i1 * n1 + j1) *
+                       scratch(first_stage + i0 + r0 * (j1 + n1 * j2));
+              }
+              scratch(second_stage + i) = sum;
+            });
+        team.team_barrier();
+        // The third dimension, into the ghost zone
+        const size_t destination =
+            padded_offsets(face) + variable * number_of_padded_cells;
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, r0 * r1 * r2), [&](const size_t i) {
+              const size_t i01 = i % (r0 * r1);
+              const size_t i2 = i / (r0 * r1);
+              double sum = 0.0;
+              for (size_t j2 = 0; j2 < n2; ++j2) {
+                sum += matrices(m2 + i2 * n2 + j2) *
+                       scratch(second_stage + i01 + r0 * r1 * j2);
+              }
+              padded_data(destination +
+                          ghost_points(index * max_ghost_points + i)) = sum;
+            });
+      });
 }
 
 template <size_t Dim>

@@ -289,8 +289,7 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate(
   detail::evaluate_components<
       detail::LhsComponentMap<BatchTensor, rhs_expression_type,
                               std::decay_t<decltype(LhsTensorIndices)>...>>(
-      detail::AssignToPoint<BatchTensor>{lhs}, ~rhs_tensorexpression,
-      std::make_index_sequence<BatchTensor::size()>{});
+      detail::AssignToPoint<BatchTensor>{lhs}, ~rhs_tensorexpression);
 }
 }  // namespace tenex
 #endif  // SPECTRE_KOKKOS

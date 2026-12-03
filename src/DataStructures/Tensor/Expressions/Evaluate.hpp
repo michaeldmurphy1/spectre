@@ -439,6 +439,37 @@ struct LhsComponentMap {
     }
     return result;
   }
+
+  /// The number of evaluated LHS components
+  static constexpr size_t num_evaluated = []() {
+    size_t result = 0;
+    for (size_t i = 0; i < LhsTensorType::size(); ++i) {
+      result +=
+          is_evaluated_lhs_multi_index(
+              LhsTensorType::structure::get_canonical_tensor_index(i),
+              lhs_spatial_spacetime_index_positions, lhs_time_index_positions)
+              ? 1
+              : 0;
+    }
+    return result;
+  }();
+
+  /// The storage indices of the evaluated LHS components
+  static constexpr std::array<size_t, num_evaluated> evaluated_storage_indices =
+      []() {
+        std::array<size_t, num_evaluated> result{};
+        size_t j = 0;
+        for (size_t i = 0; i < LhsTensorType::size(); ++i) {
+          if (is_evaluated_lhs_multi_index(
+                  LhsTensorType::structure::get_canonical_tensor_index(i),
+                  lhs_spatial_spacetime_index_positions,
+                  lhs_time_index_positions)) {
+            result[j] = i;
+            ++j;
+          }
+        }
+        return result;
+      }();
 };
 
 /*!
@@ -559,15 +590,15 @@ struct AssignToTensor {
 };
 
 /// \cond
-template <typename ComponentMap, size_t StorageIndex, typename Assigner,
-          typename RhsExpression>
-SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate_component(
-    const Assigner& assigner, const RhsExpression& rhs_expression) {
-  if constexpr (ComponentMap::is_evaluated(StorageIndex)) {
-    assigner.template assign<StorageIndex>(
-        rhs_expression
-            .template get<ComponentMap::rhs_multi_index(StorageIndex)>());
-  }
+template <typename ComponentMap, typename Assigner, typename RhsExpression,
+          size_t... Is>
+SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate_components_impl(
+    const Assigner& assigner, const RhsExpression& rhs_expression,
+    const std::index_sequence<Is...>& /*meta*/) {
+  (assigner.template assign<ComponentMap::evaluated_storage_indices[Is]>(
+       rhs_expression.template get<ComponentMap::rhs_multi_index(
+           ComponentMap::evaluated_storage_indices[Is])>()),
+   ...);
 }
 /// \endcond
 
@@ -587,13 +618,12 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate_component(
  *
  * This is for internal use only. See `tenex::evaluate` and use it, instead.
  */
-template <typename ComponentMap, typename Assigner, typename RhsExpression,
-          size_t... StorageIndices>
+template <typename ComponentMap, typename Assigner, typename RhsExpression>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate_components(
-    const Assigner& assigner, const RhsExpression& rhs_expression,
-    const std::index_sequence<StorageIndices...>& /*storage_indices*/) {
-  (evaluate_component<ComponentMap, StorageIndices>(assigner, rhs_expression),
-   ...);
+    const Assigner& assigner, const RhsExpression& rhs_expression) {
+  evaluate_components_impl<ComponentMap>(
+      assigner, rhs_expression,
+      std::make_index_sequence<ComponentMap::num_evaluated>{});
 }
 
 /*!
@@ -881,8 +911,7 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void evaluate(
       detail::LhsComponentMap<lhs_tensor_type, rhs_expression_type,
                               std::decay_t<decltype(LhsTensorIndices)>...>>(
       detail::AssignToTensor<lhs_tensor_type>{&*lhs_tensor},
-      ~rhs_tensorexpression,
-      std::make_index_sequence<lhs_tensor_type::size()>{});
+      ~rhs_tensorexpression);
 }
 /// \endcond
 

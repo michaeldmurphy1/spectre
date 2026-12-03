@@ -480,8 +480,14 @@ template <typename X, typename Symm, template <typename...> class IndexList,
 __attribute__((noinline)) __attribute__((used)) std::string
 Tensor<X, Symm, IndexList<Indices...>>::component_suffix(
     const size_t storage_index) {
-  return component_suffix(get_tensor_index(storage_index),
-                          make_array<rank()>(std::string("")));
+  // Equivalent to `component_suffix(get_tensor_index(storage_index), ...)`
+  // with the default axis labels, but without string code for every tensor
+  // type
+  constexpr auto index_dims = structure::dims();
+  constexpr auto index_types = structure::index_types();
+  return Tensor_detail::component_suffix(
+      structure::get_canonical_tensor_index(storage_index), index_dims,
+      index_types);
 }
 
 template <typename X, typename Symm, template <typename...> class IndexList,

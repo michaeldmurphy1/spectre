@@ -85,6 +85,16 @@ using abcd = Tensor<
         Tensor_detail::TensorIndexType<SpatialDim, UpLo::Lo, Fr, Index>,
         Tensor_detail::TensorIndexType<SpatialDim, UpLo::Lo, Fr, Index>>>;
 
+// The suffix from a storage index (compiled once for all tensor types) must
+// match the suffix from the corresponding tensor index
+template <typename TensorType>
+void check_component_suffixes() {
+  for (size_t i = 0; i < TensorType::size(); ++i) {
+    CHECK(TensorType::component_suffix(i) ==
+          TensorType::component_suffix(TensorType::get_tensor_index(i)));
+  }
+}
+
 // Test construction of high-rank, high-dim tensors
 constexpr abcd<double, 7> check_construction{};
 // Silence unused variable warning
@@ -305,6 +315,13 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.ComponentNames",
   CHECK(scalar.component_suffix(0).empty());
   CHECK(tensor_2.component_suffix(3) == "_tyx");
   CHECK(tensor_3.component_suffix(12) == "_xzy");
+  check_component_suffixes<Scalar<double>>();
+  check_component_suffixes<tnsr::a<double, 1>>();
+  check_component_suffixes<tnsr::aa<double, 3>>();
+  check_component_suffixes<tnsr::Ij<double, 2>>();
+  check_component_suffixes<tnsr::iaa<double, 3>>();
+  check_component_suffixes<tnsr::abcc<double, 3>>();
+  check_component_suffixes<tnsr::ijkk<double, 3>>();
 
   CHECK_THROWS_WITH(
       (Tensor<double, Symmetry<1>,

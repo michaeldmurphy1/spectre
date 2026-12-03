@@ -7,7 +7,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <limits>
+#include <span>
+#include <string>
 
 #include "DataStructures/Tensor/IndexType.hpp"
 #include "DataStructures/Tensor/Metafunctions.hpp"
@@ -312,6 +315,26 @@ constexpr cpp20::array<size_t, NumIndComps> compute_multiplicity(
   return multiplicity;
 }
 
+/// \brief The label of a tensor component, e.g. "txy"
+///
+/// \details `canonical_tensor_index` is the canonical tensor index of the
+/// component, `index_dims` and `index_types` are the dimensions and types of
+/// the tensor's indices, and `axis_labels` are the labels of the axes of each
+/// index (default labels are used for empty strings, or for all indices if
+/// `axis_labels` is empty). This is the part of
+/// `ComponentNameImpl` that doesn't depend on the tensor type, so it is
+/// compiled once instead of for every tensor type.
+std::string component_name(std::span<const size_t> canonical_tensor_index,
+                           std::span<const size_t> index_dims,
+                           std::span<const IndexType> index_types,
+                           std::span<const std::string> axis_labels);
+
+/// \brief The suffix of a tensor component with the default labels, e.g.
+/// "_txy", or "" for a scalar (see `component_name`)
+std::string component_suffix(std::span<const size_t> canonical_tensor_index,
+                             std::span<const size_t> index_dims,
+                             std::span<const IndexType> index_types);
+
 template <size_t NumIndices>
 struct ComponentNameImpl {
   template <typename Structure, typename T>
@@ -319,62 +342,10 @@ struct ComponentNameImpl {
       const std::array<T, NumIndices>& tensor_index,
       const std::array<std::string, NumIndices>& axis_labels) {
     const size_t storage_index = Structure::get_storage_index(tensor_index);
-    std::array<std::string, Structure::rank()> labels = axis_labels;
-    constexpr auto index_dim = Structure::dims();
-    for (size_t i = 0; i < Structure::rank(); ++i) {
-      if (gsl::at(labels, i).length() == 0) {
-        if (gsl::at(Structure::index_types(), i) == IndexType::Spacetime) {
-          switch (gsl::at(index_dim, i)) {
-            case 2:
-              gsl::at(labels, i) = "tx";
-              break;
-            case 3:
-              gsl::at(labels, i) = "txy";
-              break;
-            case 4:
-              gsl::at(labels, i) = "txyz";
-              break;
-            default:
-              ERROR("Tensor dim["
-                    << i
-                    << "] must be 1,2,3, or 4 for default axis_labels. "
-                       "Either pass a string or extend the function.");
-          }
-        } else {
-          switch (gsl::at(index_dim, i)) {
-            case 1:
-              gsl::at(labels, i) = "x";
-              break;
-            case 2:
-              gsl::at(labels, i) = "xy";
-              break;
-            case 3:
-              gsl::at(labels, i) = "xyz";
-              break;
-            default:
-              ERROR("Tensor dim["
-                    << i
-                    << "] must be 1,2, or 3 for default axis_labels. "
-                       "Either pass a string or extend the function.");
-          }
-        }
-      } else {
-        if (gsl::at(axis_labels, i).length() != gsl::at(index_dim, i)) {
-          ERROR("Dimension mismatch: Tensor has dim = "
-                << gsl::at(index_dim, i) << ", but you specified "
-                << gsl::at(axis_labels, i).length() << " different labels in "
-                << gsl::at(axis_labels, i));
-        }
-      }
-    }
-    // Create string labeling get_tensor_index
-    std::stringstream ss;
-    const auto canonical_tensor_index =
-        Structure::get_canonical_tensor_index(storage_index);
-    for (size_t r = 0; r < Structure::rank(); ++r) {
-      ss << gsl::at(labels, r)[gsl::at(canonical_tensor_index, r)];
-    }
-    return ss.str();
+    constexpr auto index_dims = Structure::dims();
+    constexpr auto index_types = Structure::index_types();
+    return component_name(Structure::get_canonical_tensor_index(storage_index),
+                          index_dims, index_types, axis_labels);
   }
 };
 

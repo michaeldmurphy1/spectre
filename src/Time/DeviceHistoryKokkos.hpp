@@ -33,14 +33,15 @@ namespace TimeSteppers {
  * and possibly a value, each a `HistoryBatchView` of
  * `number_of_values()` doubles per element (e.g., the storage of a
  * `PatchVariables`), with the data of each element contiguous.  The
- * data is stored in a single allocation of "slots", each holding the
- * data of one record for all elements, that is reused as records are
- * added and removed, so that a steady-state evolution performs no
- * device allocations.  The allocation grows when more slots are needed
- * (or by calling `reserve`), which invalidates any views obtained
- * before.  Allocations and the copies of a growing allocation are
- * done in the execution space instance passed to the function that
- * allocates.
+ * data is stored in "slots", each holding the data of one record for
+ * all elements, that are reused as records are added and removed, so
+ * that a steady-state evolution performs no device allocations.  Each
+ * slot is its own allocation, so adding slots when more are needed (or
+ * by calling `reserve`) copies no data and leaves the views of the
+ * other slots valid, and the device memory never holds more than the
+ * slots in use (a single allocation would hold its old and new storage
+ * while growing).  Allocations are done in the execution space instance
+ * passed to the function that allocates.
  *
  * The bookkeeping (the record times and which slots hold their data)
  * is done on the host, so the `TimeStepper` methods that only depend
@@ -89,7 +90,7 @@ class DeviceHistory {
 
   /// The number of doubles in each value and derivative of each
   /// element.  This can only be changed while the history is empty,
-  /// and frees the allocation if it changes.
+  /// and frees the slots if it changes.
   /// @{
   size_t number_of_values() const { return number_of_values_; }
   void set_number_of_values(const size_t number_of_values) {
@@ -103,7 +104,7 @@ class DeviceHistory {
           << number_of_values_ << " to " << number_of_values);
     }
     number_of_values_ = number_of_values;
-    storage_ = StorageView{};
+    slots_.clear();
   }
   /// @}
 
@@ -254,27 +255,18 @@ class DeviceHistory {
   /// @}
 
   /// The number of slots allocated.
-  size_t capacity() const { return storage_.extent(1); }
+  size_t capacity() const { return slots_.size(); }
 
   /// Allocate at least \p number_of_slots slots, in \p exec.
   template <typename ExecutionSpace>
   void reserve(const ExecutionSpace& exec, const size_t number_of_slots) {
     static_assert(
         Kokkos::SpaceAccessibility<ExecutionSpace, MemorySpace>::accessible);
-    if (number_of_slots <= capacity()) {
-      return;
+    while (capacity() < number_of_slots) {
+      slots_.emplace_back(Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                                             "DeviceHistory"),
+                          slot_size());
     }
-    StorageView new_storage(
-        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "DeviceHistory"),
-        slot_size(), number_of_slots);
-    if (capacity() > 0) {
-      Kokkos::deep_copy(
-          exec,
-          Kokkos::subview(new_storage, Kokkos::ALL(),
-                          Kokkos::make_pair(size_t{0}, capacity())),
-          storage_);
-    }
-    storage_ = std::move(new_storage);
   }
 
   /// Serialization copies the device data through the host.
@@ -286,26 +278,26 @@ class DeviceHistory {
     size_t number_of_slots = capacity();
     p | number_of_slots;
     if (p.isUnpacking()) {
-      storage_ = StorageView{};
+      slots_.clear();
       const typename MemorySpace::execution_space exec{};
       reserve(exec, number_of_slots);
       exec.fence();
     }
-    if (number_of_slots > 0) {
+    for (auto& slot : slots_) {
       if (p.isUnpacking()) {
-        const auto host_storage = Kokkos::create_mirror_view(storage_);
-        PUParray(p, host_storage.data(), host_storage.size());
-        Kokkos::deep_copy(storage_, host_storage);
+        const auto host_slot = Kokkos::create_mirror_view(slot);
+        PUParray(p, host_slot.data(), host_slot.size());
+        Kokkos::deep_copy(slot, host_slot);
       } else {
-        const auto host_storage =
-            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, storage_);
-        PUParray(p, host_storage.data(), host_storage.size());
+        const auto host_slot =
+            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, slot);
+        PUParray(p, host_slot.data(), host_slot.size());
       }
     }
   }
 
  private:
-  using StorageView = Kokkos::View<double**, Kokkos::LayoutLeft, MemorySpace>;
+  using SlotView = Kokkos::View<double*, MemorySpace>;
 
   static size_t slot_index(const double slot) {
     return static_cast<size_t>(slot);
@@ -326,9 +318,7 @@ class DeviceHistory {
   HistoryBatchView<MemorySpace> slot_view(const size_t slot) const {
     ASSERT(slot < capacity(),
            "Slot " << slot << " out of range " << capacity());
-    // The data of a slot is contiguous, and the pointer arithmetic
-    // doesn't access device memory from the host.
-    return batch_view(storage_.data() + slot * storage_.stride(1));
+    return batch_view(slots_[slot].data());
   }
 
   // The lowest slot that no record uses, excluding \p reserved_slot.
@@ -367,9 +357,9 @@ class DeviceHistory {
   History<double> bookkeeping_{};
   size_t number_of_values_ = 0;
   size_t number_of_elements_ = 1;
-  // The data of slot `s` is `storage_(:, s)`, holding the data of
-  // element `e` at `e * number_of_values_`.
-  StorageView storage_{};
+  // The data of each slot, holding the data of element `e` at
+  // `e * number_of_values_`.
+  std::vector<SlotView> slots_{};
   // Not serialized: they are set before each use
   StepCoefficientsParameters<MemorySpace> step_coefficients_parameters_{
       "DeviceHistory step coefficients"};

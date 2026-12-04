@@ -16,6 +16,7 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
+#include "Helpers/DataStructures/Tensor/Expressions/CompileTimeEvaluation.hpp"
 #include "Helpers/DataStructures/Tensor/Expressions/ComponentPlaceholder.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/MakeWithValue.hpp"
@@ -333,6 +334,24 @@ void test_addsub(const gsl::not_null<Generator*> generator,
   test_addsub_double(generator, used_for_size);
   test_addsub_tensor(generator, used_for_size);
 }
+
+// Checks the compile-time multi-index access of the expressions against the
+// runtime one
+template <typename Generator>
+void test_compile_time_get(const gsl::not_null<Generator*> generator) {
+  using TestHelpers::tenex::check_compile_time_get;
+  using TestHelpers::tenex::make_compile_time_test_tensor;
+  const auto s = make_compile_time_test_tensor<Scalar<double>>(generator);
+  const auto r = make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto t = make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto q = make_compile_time_test_tensor<tnsr::ij<double, 2>>(generator);
+
+  check_compile_time_get(r(ti::a, ti::b) + t(ti::a, ti::b));
+  check_compile_time_get(r(ti::a, ti::b) - t(ti::b, ti::a));
+  check_compile_time_get(q(ti::i, ti::j) + q(ti::j, ti::i));
+  check_compile_time_get(s() + 1.5);
+  check_compile_time_get(2.0 - s());
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.AddSubtract",
@@ -351,4 +370,5 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.AddSubtract",
   test_addsub(
       make_not_null(&generator),
       ComplexDataVector(5, std::numeric_limits<double>::signaling_NaN()));
+  test_compile_time_get(make_not_null(&generator));
 }

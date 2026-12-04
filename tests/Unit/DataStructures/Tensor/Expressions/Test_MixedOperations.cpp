@@ -17,6 +17,7 @@
 #include "DataStructures/VectorImpl.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
+#include "Helpers/DataStructures/Tensor/Expressions/CompileTimeEvaluation.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/MakeWithValue.hpp"
 #include "Utilities/TMPL.hpp"
@@ -955,6 +956,22 @@ void test_mixed_operations(const gsl::not_null<Generator*> generator,
   test_large_equation(generator, used_for_size);
   test_assign_double(used_for_size);
 }
+
+// Checks the compile-time multi-index access of the expressions against the
+// runtime one
+template <typename Generator>
+void test_compile_time_get(const gsl::not_null<Generator*> generator) {
+  using TestHelpers::tenex::check_compile_time_get;
+  using TestHelpers::tenex::make_compile_time_test_tensor;
+  const auto v = make_compile_time_test_tensor<tnsr::A<double, 3>>(generator);
+  const auto r = make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto t = make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto w = make_compile_time_test_tensor<tnsr::AA<double, 3>>(generator);
+
+  check_compile_time_get(-(t(ti::a, ti::b) * v(ti::B)) /
+                             sqrt(r(ti::c, ti::d) * w(ti::C, ti::D)) +
+                         0.5 * r(ti::a, ti::b) * v(ti::B));
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.MixedOperations",
@@ -973,4 +990,5 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.MixedOperations",
   test_mixed_operations(
       make_not_null(&generator),
       ComplexDataVector(5, std::numeric_limits<double>::signaling_NaN()));
+  test_compile_time_get(make_not_null(&generator));
 }

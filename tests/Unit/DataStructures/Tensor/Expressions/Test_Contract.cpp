@@ -16,6 +16,7 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
+#include "Helpers/DataStructures/Tensor/Expressions/CompileTimeEvaluation.hpp"
 #include "Helpers/DataStructures/Tensor/Expressions/ComponentPlaceholder.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/MakeWithValue.hpp"
@@ -829,6 +830,31 @@ void test_contractions(const gsl::not_null<Generator*> generator,
   test_spatial_spacetime_index(generator, used_for_size);
   test_time_index(generator, used_for_size);
 }
+
+// Checks the compile-time multi-index access of the expressions against the
+// runtime one
+template <typename Generator>
+void test_compile_time_get(const gsl::not_null<Generator*> generator) {
+  using TestHelpers::tenex::check_compile_time_get;
+  using TestHelpers::tenex::make_compile_time_test_tensor;
+  const auto v = make_compile_time_test_tensor<tnsr::A<double, 3>>(generator);
+  const auto spatial_v =
+      make_compile_time_test_tensor<tnsr::I<double, 3>>(generator);
+  const auto r = make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto t = make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto u = make_compile_time_test_tensor<tnsr::aB<double, 3>>(generator);
+  const auto w = make_compile_time_test_tensor<tnsr::AA<double, 3>>(generator);
+
+  check_compile_time_get(u(ti::a, ti::A));
+  check_compile_time_get(t(ti::a, ti::b) * v(ti::B));
+  check_compile_time_get(r(ti::a, ti::b) * w(ti::A, ti::B));
+  check_compile_time_get(w(ti::A, ti::B) * t(ti::b, ti::c) * v(ti::C));
+  check_compile_time_get(u(ti::a, ti::B) * u(ti::b, ti::C) * u(ti::c, ti::A));
+  // Contractions of generic spatial indices used for spacetime indices
+  check_compile_time_get(t(ti::a, ti::i) * spatial_v(ti::I));
+  check_compile_time_get(t(ti::i, ti::a) * v(ti::I));
+  check_compile_time_get(u(ti::i, ti::I));
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.Contract",
@@ -849,4 +875,5 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.Contract",
   test_contractions(
       make_not_null(&generator),
       ComplexDataVector(5, std::numeric_limits<double>::signaling_NaN()));
+  test_compile_time_get(make_not_null(&generator));
 }

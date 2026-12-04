@@ -972,6 +972,25 @@ void test_compile_time_get(const gsl::not_null<Generator*> generator) {
                              sqrt(r(ti::c, ti::d) * w(ti::C, ti::D)) +
                          0.5 * r(ti::a, ti::b) * v(ti::B));
 }
+
+// Checks the evaluation of expressions of doubles, which uses compile-time
+// multi-indices, against the runtime evaluation
+template <typename Generator>
+void test_compile_time_evaluate(const gsl::not_null<Generator*> generator) {
+  using TestHelpers::tenex::check_compile_time_evaluate;
+  using TestHelpers::tenex::make_compile_time_test_tensor;
+  const auto v = make_compile_time_test_tensor<tnsr::A<double, 3>>(generator);
+  const auto r = make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto t = make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto w = make_compile_time_test_tensor<tnsr::AA<double, 3>>(generator);
+  const auto a_lhs =
+      make_compile_time_test_tensor<tnsr::a<double, 3>>(generator);
+
+  check_compile_time_evaluate<ti::a>(
+      a_lhs,
+      -(t(ti::a, ti::b) * v(ti::B)) / sqrt(r(ti::c, ti::d) * w(ti::C, ti::D)) +
+          0.5 * r(ti::a, ti::b) * v(ti::B));
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.MixedOperations",
@@ -991,4 +1010,5 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.MixedOperations",
       make_not_null(&generator),
       ComplexDataVector(5, std::numeric_limits<double>::signaling_NaN()));
   test_compile_time_get(make_not_null(&generator));
+  test_compile_time_evaluate(make_not_null(&generator));
 }

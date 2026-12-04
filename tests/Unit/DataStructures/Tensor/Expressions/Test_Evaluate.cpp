@@ -301,6 +301,59 @@ void test_compile_time_get(const gsl::not_null<Generator*> generator) {
   check_compile_time_get(t(ti::b, ti::a));
   check_compile_time_get(tenex::NumberAsExpression(2.5));
 }
+
+// Checks the evaluation of expressions of doubles, which uses compile-time
+// multi-indices, against the runtime evaluation
+template <typename Generator>
+void test_compile_time_evaluate(const gsl::not_null<Generator*> generator) {
+  using TestHelpers::tenex::check_compile_time_evaluate;
+  using TestHelpers::tenex::make_compile_time_test_tensor;
+  const auto s = make_compile_time_test_tensor<Scalar<double>>(generator);
+  const auto r = make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto t = make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto w = make_compile_time_test_tensor<tnsr::AA<double, 3>>(generator);
+  const auto d = make_compile_time_test_tensor<tnsr::abb<double, 3>>(generator);
+  const auto ab_lhs =
+      make_compile_time_test_tensor<tnsr::ab<double, 3>>(generator);
+  const auto aa_lhs =
+      make_compile_time_test_tensor<tnsr::aa<double, 3>>(generator);
+  const auto abb_lhs =
+      make_compile_time_test_tensor<tnsr::abb<double, 3>>(generator);
+
+  // Same and different index orders, symmetric and non-symmetric LHS
+  check_compile_time_evaluate<ti::a, ti::b>(aa_lhs, r(ti::a, ti::b));
+  check_compile_time_evaluate<ti::b, ti::a>(ab_lhs, t(ti::a, ti::b));
+  check_compile_time_evaluate<ti::a, ti::b>(aa_lhs,
+                                            t(ti::a, ti::b) + t(ti::b, ti::a));
+  check_compile_time_evaluate<ti::c, ti::a, ti::b>(
+      abb_lhs, 0.5 * (d(ti::a, ti::b, ti::c) + d(ti::b, ti::a, ti::c) -
+                      d(ti::c, ti::a, ti::b)));
+
+  // tenex::update
+  {
+    auto compile_time = t;
+    auto runtime = t;
+    tenex::update<ti::a, ti::b>(
+        make_not_null(&compile_time),
+        2.0 * compile_time(ti::a, ti::b) + r(ti::a, ti::b) * s());
+    tenex::detail::evaluate_impl<false, std::decay_t<decltype(ti::a)>,
+                                 std::decay_t<decltype(ti::b)>>(
+        make_not_null(&runtime),
+        2.0 * runtime(ti::a, ti::b) + r(ti::a, ti::b) * s());
+    CHECK_ITERABLE_APPROX(compile_time, runtime);
+  }
+
+  // The returning tenex::evaluate
+  {
+    const auto compile_time =
+        tenex::evaluate<ti::B, ti::a>(t(ti::a, ti::c) * w(ti::C, ti::B));
+    std::decay_t<decltype(compile_time)> runtime{};
+    tenex::detail::evaluate_impl<false, std::decay_t<decltype(ti::B)>,
+                                 std::decay_t<decltype(ti::a)>>(
+        make_not_null(&runtime), t(ti::a, ti::c) * w(ti::C, ti::B));
+    CHECK_ITERABLE_APPROX(compile_time, runtime);
+  }
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.Evaluate",
@@ -315,4 +368,5 @@ SPECTRE_TEST_CASE("Unit.DataStructures.Tensor.Expression.Evaluate",
   test_evaluate_rank_012<DataVector>();
   MAKE_GENERATOR(generator);
   test_compile_time_get(make_not_null(&generator));
+  test_compile_time_evaluate(make_not_null(&generator));
 }

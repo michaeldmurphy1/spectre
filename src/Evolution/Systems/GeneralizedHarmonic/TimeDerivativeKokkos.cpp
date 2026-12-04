@@ -699,9 +699,15 @@ void launch_kernels(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::metric",
                        Kokkos::RangePolicy<>(exec, 0, total),
                        MetricKernel<HasMeshVelocity>{.args = args});
-  Kokkos::parallel_for("gh::TimeDerivativeOnDevice::dt_pi",
-                       Kokkos::RangePolicy<>(exec, 0, total),
-                       DtPiKernel<HasMeshVelocity>{.args = args});
+  // At most 168 registers per thread (3 blocks of 128 threads per
+  // multiprocessor instead of 2), at the cost of a few spills, make this
+  // kernel ~12% faster on a GH200 when it shares the GPU with other patches'
+  // kernels
+  Kokkos::parallel_for(
+      "gh::TimeDerivativeOnDevice::dt_pi",
+      Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                          Kokkos::LaunchBounds<128, 3>>(exec, 0, total),
+      DtPiKernel<HasMeshVelocity>{.args = args});
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::dt_phi",
                        Kokkos::RangePolicy<>(exec, 0, total),
                        DtPhiKernel<HasMeshVelocity>{.args = args});

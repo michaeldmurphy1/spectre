@@ -181,10 +181,12 @@ struct Divide
   SPECTRE_ALWAYS_INLINE void assert_lhs_tensorindices_same_in_rhs(
       const gsl::not_null<LhsTensor*> lhs_tensor) const {
     if constexpr (not std::is_base_of_v<MarkAsNumberAsExpression, T1>) {
-      t1_.assert_lhs_tensorindices_same_in_rhs(lhs_tensor);
+      t1_.template assert_lhs_tensorindices_same_in_rhs<LhsTensorIndices>(
+          lhs_tensor);
     }
     if constexpr (not std::is_base_of_v<MarkAsNumberAsExpression, T2>) {
-      t2_.assert_lhs_tensorindices_same_in_rhs(lhs_tensor);
+      t2_.template assert_lhs_tensorindices_same_in_rhs<LhsTensorIndices>(
+          lhs_tensor);
     }
   }
 

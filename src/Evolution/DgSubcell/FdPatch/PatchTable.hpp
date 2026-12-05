@@ -22,6 +22,7 @@
 #include "Evolution/DiscontinuousGalerkin/OptionTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/Tags.hpp"
+#include "Utilities/System/ParallelInfo.hpp"
 #include "Utilities/TMPL.hpp"
 
 /// \cond
@@ -70,14 +71,17 @@ evolution::patches::PatchTable<Dim> patch_table(
     bool dedicated_procs = false, bool dg_patches = false,
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries = {},
-    const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt);
+    const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
+    size_t number_of_partitions = 1);
 
 namespace Tags {
 /// \ingroup DataBoxTagsGroup
 /// \brief Which FD elements belong to which patch. See `patch_table()`.
 ///
-/// Uses `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`,
-/// and the boundary conditions that DG patches support
+/// The number of partitions is one per node (`sys::number_of_nodes()`)
+/// unless the `Partitions` option gives it. Uses
+/// `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`, and
+/// the boundary conditions that DG patches support
 /// (`Metavariables::dg_patch_boundary_conditions`, a list of their types, if
 /// it exists; otherwise DG patches have no external boundaries).
 template <size_t Dim>
@@ -91,7 +95,8 @@ struct PatchTable : db::SimpleTag {
                  evolution::patches::OptionTags::DgPatches,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
                  evolution::patches::OptionTags::MaxElementsPerDgPatch,
-                 evolution::patches::OptionTags::DedicatedProcs>;
+                 evolution::patches::OptionTags::DedicatedProcs,
+                 evolution::patches::OptionTags::Partitions>;
 
   static constexpr bool pass_metavariables = true;
   template <typename Metavariables>
@@ -102,7 +107,8 @@ struct PatchTable : db::SimpleTag {
       const Spectral::Quadrature i1_quadrature, const bool dg_patches,
       const std::optional<size_t>& max_elements_per_patch,
       const std::optional<size_t>& max_elements_per_dg_patch,
-      const bool dedicated_procs) {
+      const bool dedicated_procs,
+      const std::optional<size_t>& number_of_partitions) {
     const auto domain = domain_creator->create_domain();
     // The external boundaries with boundary conditions that DG patches support
     std::vector<std::unordered_set<Direction<Dim>>>
@@ -135,7 +141,9 @@ struct PatchTable : db::SimpleTag {
             domain_creator->block_groups(), domain.blocks()),
         Metavariables::SubcellOptions::subcell_enabled_at_external_boundary,
         max_elements_per_patch, dedicated_procs, dg_patches,
-        dg_patch_external_boundaries, max_elements_per_dg_patch);
+        dg_patch_external_boundaries, max_elements_per_dg_patch,
+        number_of_partitions.value_or(
+            static_cast<size_t>(sys::number_of_nodes())));
   }
 };
 }  // namespace Tags

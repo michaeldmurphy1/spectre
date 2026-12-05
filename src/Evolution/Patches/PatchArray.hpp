@@ -19,6 +19,7 @@
 #include "Parallel/ParallelComponentHelpers.hpp"
 #include "Parallel/Phase.hpp"
 #include "Parallel/PhaseDependentActionList.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -50,9 +51,9 @@ struct ErrorOnLoadBalancing {
  * \brief The parallel component of the patches: one array member per patch
  * (see `PatchTable`), which steps all the elements of the patch on the device.
  *
- * \details The patches are distributed round-robin over the nodes
- * (processes, i.e. GPUs), and over the processors of each node, skipping the
- * `procs_to_ignore` (see `patch_procs()`). With
+ * \details Each node (process, i.e. GPU) runs the patches of its partitions
+ * of the elements (see `PatchTable`), round-robin over its processors,
+ * skipping the `procs_to_ignore` (see `PatchTable::procs()`). With
  * `PatchTable::dedicated_procs()`, the `DgElementArray` avoids the processors
  * of the patches. The `DgElementArray` of the same executable holds only the
  * elements that aren't in patches (see `PatchTable::location`).
@@ -93,12 +94,13 @@ struct PatchArray {
     auto& local_cache = *Parallel::local_branch(global_cache);
     auto& patch_array =
         Parallel::get_parallel_component<PatchArray>(local_cache);
-    const size_t number_of_patches =
-        Parallel::get<typename Metavariables::patch_table_tag>(local_cache)
-            .number_of_patches();
-    const auto procs =
-        Parallel::get<typename Metavariables::patch_table_tag>(local_cache)
-            .procs(local_cache, procs_to_ignore);
+    const auto& patch_table =
+        Parallel::get<typename Metavariables::patch_table_tag>(local_cache);
+    const size_t number_of_patches = patch_table.number_of_patches();
+    const auto procs = patch_table.procs(local_cache, procs_to_ignore);
+    if (number_of_patches > 0) {
+      Parallel::printf("%s\n", partition_summary(patch_table));
+    }
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       patch_array(static_cast<int>(patch))
           .insert(global_cache, initialization_items, procs[patch]);

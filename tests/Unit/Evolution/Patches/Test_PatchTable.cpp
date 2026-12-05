@@ -64,6 +64,34 @@ void test_patch_mesh() {
   CHECK(table.number_of_elements() == 8);
   CHECK(table.number_of_elements_outside_patches() == 0);
   CHECK(table.dedicated_procs());
+  // One partition by default
+  CHECK(table.number_of_partitions() == 1);
+  for (size_t patch = 0; patch < 3; ++patch) {
+    CHECK(table.partition(patch) == 0);
+  }
+  // 4 elements with 7^2 cells, 2 with 11^2 cells and 2 with 4^2 DG points
+  CHECK(table.partition_costs() ==
+        std::vector<double>{4.0 * 49.0 + 2.0 * 121.0 + 2.0 * 2.6 * 16.0});
+  CHECK(table.neighbor_pairs() == std::array<size_t, 2>{20, 0});
+  CHECK(partition_summary(table) == "Patches: 3 in 1 partition");
+  CHECK(evolution::patches::PatchTable<2>::cost(
+            Kind{Method::FiniteDifference, mesh_b}) == 121.0);
+  CHECK(evolution::patches::PatchTable<2>::cost(
+            Kind{Method::DiscontinuousGalerkin, mesh_b}) == approx(2.6 * 36.0));
+  CHECK(evolution::patches::PatchTable<2>::cost(Kind{
+            Method::DiscontinuousGalerkin,
+            Mesh<2>{{{4, 6}},
+                    {{Spectral::Basis::Legendre, Spectral::Basis::Fourier}},
+                    {{Spectral::Quadrature::GaussLobatto,
+                      Spectral::Quadrature::Equiangular}}}}) ==
+        approx(4.5 * 24.0));
+  CHECK(evolution::patches::PatchTable<2>::cost(Kind{
+            Method::DiscontinuousGalerkin,
+            Mesh<2>{{{4, 6}},
+                    {{Spectral::Basis::ZernikeB2, Spectral::Basis::Fourier}},
+                    {{Spectral::Quadrature::GaussRadauUpper,
+                      Spectral::Quadrature::Equiangular}}}}) ==
+        approx(9.0 * 24.0));
   const ElementId<2> dg_element{1, {{SegmentId{1, 0}, SegmentId{1, 1}}}};
   CHECK(table.location(dg_element)->patch == 2);
   for (size_t patch = 0; patch < 3; ++patch) {
@@ -78,15 +106,20 @@ void test_patch_mesh() {
 
 void test_patch_procs() {
   using evolution::patches::patch_procs;
-  CHECK(patch_procs(0, {}).empty());
+  CHECK(patch_procs({}, {}).empty());
   // One node: round-robin over its processors
-  CHECK(patch_procs(5, {{0, 1, 2}}) == std::vector<size_t>{0, 1, 2, 0, 1});
-  // Two nodes (e.g. one per GPU): first over the nodes
-  CHECK(patch_procs(4, {{0, 1, 2}, {3, 4, 5}}) ==
+  CHECK(patch_procs({0, 0, 0, 0, 0}, {{0, 1, 2}}) ==
+        std::vector<size_t>{0, 1, 2, 0, 1});
+  // Two nodes (e.g. one per GPU): each partition on its node
+  CHECK(patch_procs({0, 0, 1, 1, 0}, {{0, 1, 2}, {3, 4, 5}}) ==
+        std::vector<size_t>{0, 1, 3, 4, 2});
+  // More partitions than nodes: partition p on node p % 2
+  CHECK(patch_procs({0, 1, 2, 3}, {{0, 1, 2}, {3, 4, 5}}) ==
         std::vector<size_t>{0, 3, 1, 4});
   // Nodes without usable processors are skipped
-  CHECK(patch_procs(4, {{}, {3, 5}, {7}}) == std::vector<size_t>{3, 7, 5, 7});
-  CHECK_THROWS_WITH(patch_procs(1, {{}, {}}),
+  CHECK(patch_procs({0, 1, 0, 1}, {{}, {3, 5}, {7}}) ==
+        std::vector<size_t>{3, 7, 5, 7});
+  CHECK_THROWS_WITH(patch_procs({0}, {{}, {}}),
                     Catch::Matchers::ContainsSubstring(
                         "No processor may hold the 1 patches"));
 }

@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -68,6 +69,7 @@
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Info.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -84,6 +86,7 @@
 #include "Utilities/CallWithDynamicType.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/FileSystem.hpp"
+#include "Utilities/GetOutput.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/PrettyType.hpp"
@@ -277,6 +280,36 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       damping_functions,
       db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation,
       local_patches(procs, cache)}};
+}
+
+// Prints the kind, size, cost, partition and place of the patch, with the
+// thread of its processor (whose CUDA calls profilers attribute to it, e.g.
+// to tell the kernels of the patches apart)
+template <typename Metavariables>
+void print_patch(const evolution::patches::PatchTable<3>& patch_table,
+                 const Parallel::GlobalCache<Metavariables>& cache,
+                 const int array_index) {
+  using Kind = evolution::patches::PatchTable<3>::Kind;
+  const auto patch = static_cast<size_t>(array_index);
+  const Kind kind{patch_table.method(patch), patch_table.dg_mesh(patch)};
+  const size_t number_of_elements = patch_table.element_ids(patch).size();
+  const auto& extents = kind.dg_mesh.extents();
+#ifdef __linux__
+  const long thread = static_cast<long>(gettid());
+#else
+  const long thread = -1;
+#endif
+  Parallel::printf(
+      "Patch %zu: %s, DG mesh %zux%zux%zu, %zu elements, %zu points, cost "
+      "%.4g, partition %zu, proc %zu, node %zu, thread %ld\n",
+      patch, get_output(kind.method), extents[0], extents[1], extents[2],
+      number_of_elements,
+      number_of_elements *
+          evolution::patches::PatchTable<3>::number_of_points(kind),
+      static_cast<double>(number_of_elements) *
+          evolution::patches::PatchTable<3>::cost(kind),
+      patch_table.partition(patch), Parallel::my_proc<size_t>(cache),
+      Parallel::my_node<size_t>(cache), thread);
 }
 
 // The points at which the host sets the initial data of the elements of a
@@ -601,6 +634,9 @@ struct InitializePatch {
           *patch_procs = std::move(procs);
         },
         make_not_null(&box));
+    detail::print_patch(
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box),
+        cache, array_index);
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index);
     auto state = std::visit(

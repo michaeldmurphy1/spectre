@@ -91,6 +91,7 @@ target_link_libraries(
   Parallel
   RelativisticEulerSolutions
   Spectral
+  SubcellPatches
   Time
   Utilities
   )

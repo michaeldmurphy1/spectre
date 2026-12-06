@@ -88,8 +88,7 @@ struct SendBoundaryData {
           },
           make_not_null(&box));
     });
-    const auto& patch_table =
-        db::get<typename Metavariables::patch_table_tag>(box);
+    const auto& patch_table = current_patch_table<Metavariables>(box);
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
     const Kokkos::Profiling::ScopedRegion region{

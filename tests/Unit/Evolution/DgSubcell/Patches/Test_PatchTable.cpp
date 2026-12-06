@@ -611,6 +611,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.Patches.PatchTable",
   test_external_boundary();
   test_split_blocks();
   test_partitions();
+  test_reassign();
   test_different_meshes();
   test_dg_patches();
   test_tag();

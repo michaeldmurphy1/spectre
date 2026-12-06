@@ -16,6 +16,7 @@ spectre_target_headers(
   DeviceObservationsKokkos.hpp
   DeviceOutboxesKokkos.hpp
   ElementBoxesKokkos.hpp
+  ElementStatesKokkos.hpp
   EventActionsKokkos.hpp
   EventsOnElements.hpp
   GridToInertial.hpp
@@ -27,6 +28,7 @@ spectre_target_headers(
   PatchState.hpp
   PatchTable.hpp
   PatchVariantKokkos.hpp
+  RepatchKokkos.hpp
   RunOnZerothElement.hpp
   SavedBatchesKokkos.hpp
   SelfStartKokkos.hpp

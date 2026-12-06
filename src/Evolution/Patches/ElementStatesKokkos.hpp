@@ -1,0 +1,202 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <cstddef>
+#include <pup.h>
+#include <pup_stl.h>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+#include "DataStructures/PatchVariablesKokkos.hpp"
+#include "Domain/Structure/ElementId.hpp"
+#include "Time/DeviceHistoryKokkos.hpp"
+#include "Time/History.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+
+#ifdef SPECTRE_KOKKOS
+namespace evolution::patches {
+/*!
+ * \brief The state of an element of a patch on the host, to move it to
+ * another patch (see `export_element_states()`).
+ *
+ * \details `state` holds the data of each batch of the state of the patch
+ * (e.g. the evolved and primitive variables), each in the layout of a
+ * `Variables` (by component, then grid point), and `history` the data of the
+ * element in each slot of the time stepper history of the patch.
+ */
+template <size_t Dim>
+struct ElementState {
+  ElementId<Dim> id{};
+  std::vector<std::vector<double>> state{};
+  std::vector<std::vector<double>> history{};
+
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& p) {
+    p | id;
+    p | state;
+    p | history;
+  }
+};
+
+/// The states of the elements that a patch (`source_patch`) sends to another,
+/// with the bookkeeping of their time stepper history, which the elements of
+/// a patch share
+template <size_t Dim>
+struct ElementStates {
+  size_t source_patch = 0;
+  TimeSteppers::History<double> history_bookkeeping{};
+  std::vector<ElementState<Dim>> elements{};
+
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& p) {
+    p | source_patch;
+    p | history_bookkeeping;
+    p | elements;
+  }
+};
+
+/// The states of the elements `ids` of a patch, in slot order, from the
+/// batches of its state and its time stepper history. Copies the data to the
+/// host, so it waits for the device.
+template <size_t Dim, typename... Batches>
+std::vector<ElementState<Dim>> export_element_states(
+    const std::vector<ElementId<Dim>>& ids,
+    const TimeSteppers::DeviceHistory<>& history, const Batches&... state) {
+  std::vector<ElementState<Dim>> result(ids.size());
+  for (size_t slot = 0; slot < ids.size(); ++slot) {
+    result[slot].id = ids[slot];
+  }
+  const auto export_batch = [&ids, &result](const auto& batch) {
+    if (batch.number_of_elements() != ids.size()) {
+      ERROR("A batch of the state has " << batch.number_of_elements()
+                                        << " elements instead of "
+                                        << ids.size());
+    }
+    const auto host =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch.view());
+    const size_t size = host.extent(0) * host.extent(1);
+    for (size_t slot = 0; slot < ids.size(); ++slot) {
+      const double* const begin = host.data() + slot * size;
+      result[slot].state.emplace_back(begin, begin + size);
+    }
+  };
+  (export_batch(state), ...);
+  const auto host_slots = history.host_slots();
+  const size_t values = history.number_of_values();
+  for (const auto& host_slot : host_slots) {
+    for (size_t slot = 0; slot < ids.size(); ++slot) {
+      const double* const begin = host_slot.data() + slot * values;
+      result[slot].history.emplace_back(begin, begin + values);
+    }
+  }
+  return result;
+}
+
+/*!
+ * \brief Fill the batches of the state and the time stepper history of a
+ * patch whose elements are `ids` (in slot order) with the element states
+ * `received` from other patches (see `export_element_states()`), in `exec`.
+ *
+ * \details The batches and the history are allocated anew. All elements must
+ * have the same history bookkeeping, as with global time stepping, and the
+ * data of each must have the size of the batches of this patch, i.e. the
+ * elements must have the same grid as here.
+ */
+template <size_t Dim, typename... Batches>
+void import_element_states(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::vector<ElementId<Dim>>& ids,
+    const std::vector<ElementStates<Dim>>& received,
+    const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
+    const gsl::not_null<Batches*>... state) {
+  std::unordered_map<ElementId<Dim>, const ElementState<Dim>*> states{};
+  const TimeSteppers::History<double>* bookkeeping = nullptr;
+  for (const auto& message : received) {
+    if (bookkeeping == nullptr) {
+      bookkeeping = &message.history_bookkeeping;
+    } else if (not(message.history_bookkeeping == *bookkeeping)) {
+      ERROR("The elements from patch "
+            << message.source_patch
+            << " have a different time stepper history bookkeeping than "
+               "those from patch "
+            << received.front().source_patch);
+    }
+    for (const auto& element : message.elements) {
+      states.emplace(element.id, &element);
+    }
+  }
+  std::vector<const ElementState<Dim>*> ordered(ids.size());
+  for (size_t slot = 0; slot < ids.size(); ++slot) {
+    const auto it = states.find(ids[slot]);
+    if (it == states.end()) {
+      ERROR("No state was received for the element " << ids[slot]);
+    }
+    ordered[slot] = it->second;
+  }
+  if (states.size() != ids.size()) {
+    ERROR("Received the states of " << states.size() << " elements instead of "
+                                    << ids.size());
+  }
+  if (ids.empty()) {
+    return;
+  }
+  size_t batch_index = 0;
+  const auto import_batch =
+      [&exec, &ordered, &ids,
+       &batch_index]<typename Batch>(const gsl::not_null<Batch*> batch) {
+        constexpr size_t components = Batch::number_of_independent_components;
+        const size_t size = ordered.front()->state.at(batch_index).size();
+        if (size % components != 0) {
+          ERROR("The state of an element has "
+                << size << " values, not a multiple of " << components
+                << " components");
+        }
+        *batch = Batch{exec, size / components, ids.size()};
+        const auto host = Kokkos::create_mirror_view(batch->view());
+        for (size_t slot = 0; slot < ids.size(); ++slot) {
+          const auto& values = ordered[slot]->state.at(batch_index);
+          if (values.size() != size) {
+            ERROR("The state of the element " << ids[slot] << " has "
+                                              << values.size()
+                                              << " values instead of " << size);
+          }
+          std::copy(values.begin(), values.end(), host.data() + slot * size);
+        }
+        Kokkos::deep_copy(exec, batch->view(), host);
+        // The host data must outlive the copy
+        exec.fence();
+        ++batch_index;
+      };
+  (import_batch(state), ...);
+  const size_t number_of_slots = ordered.front()->history.size();
+  const size_t values =
+      number_of_slots == 0 ? 0 : ordered.front()->history.front().size();
+  std::vector<std::vector<double>> host_slots(
+      number_of_slots, std::vector<double>(values * ids.size()));
+  for (size_t slot = 0; slot < ids.size(); ++slot) {
+    if (ordered[slot]->history.size() != number_of_slots) {
+      ERROR("The history of the element "
+            << ids[slot] << " has " << ordered[slot]->history.size()
+            << " slots instead of " << number_of_slots);
+    }
+    for (size_t h = 0; h < number_of_slots; ++h) {
+      const auto& data = ordered[slot]->history[h];
+      if (data.size() != values) {
+        ERROR("A history slot of the element "
+              << ids[slot] << " has " << data.size() << " values instead of "
+              << values);
+      }
+      std::copy(data.begin(), data.end(), host_slots[h].data() + slot * values);
+    }
+  }
+  *history = TimeSteppers::DeviceHistory<>{bookkeeping->integration_order(),
+                                           values, ids.size()};
+  history->assign(exec, *bookkeeping, host_slots);
+}
+}  // namespace evolution::patches
+#endif  // SPECTRE_KOKKOS

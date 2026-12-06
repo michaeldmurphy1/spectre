@@ -11,6 +11,7 @@ spectre_target_headers(
   HEADERS
   ActionsKokkos.hpp
   CombinedReduction.hpp
+  CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
   DeviceObservationsKokkos.hpp

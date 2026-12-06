@@ -146,6 +146,58 @@ void test_kinds() {
                     {{Spectral::Quadrature::GaussRadauUpper,
                       Spectral::Quadrature::Equiangular}}}}) ==
         approx(9.0 * 24.0));
+  // With the patches of `table` as the layout: the elements that had mesh_b
+  // become DG, so their patch is empty and the others keep their numbers
+  const auto outside = [](const Element<2>& element) {
+    return element.id().block_id() == 1 and
+           element.id().segment_id(0).index() == 1 and
+           element.id().segment_id(1).index() == 1;
+  };
+  const evolution::patches::PatchTable<2> relaid{
+      domain.blocks(),
+      refinement,
+      [&](const Element<2>& element) -> std::optional<Kind<2>> {
+        if (outside(element)) {
+          return std::nullopt;
+        }
+        if (element.id().block_id() == 0) {
+          return Kind<2>{Method::FiniteDifference, mesh_a};
+        }
+        return Kind<2>{Method::DiscontinuousGalerkin, mesh_a};
+      },
+      std::nullopt,
+      false,
+      std::nullopt,
+      1,
+      &table};
+  REQUIRE(relaid.number_of_patches() == 3);
+  CHECK(relaid.element_ids(0) == table.element_ids(0));
+  CHECK(relaid.element_ids(1).empty());
+  CHECK(relaid.dg_mesh(1) == mesh_b);
+  CHECK(relaid.method(1) == Method::FiniteDifference);
+  CHECK(relaid.element_ids(2).size() == 3);
+  CHECK(relaid.method(2) == Method::DiscontinuousGalerkin);
+  // Every element must have a kind and partition of the layout...
+  CHECK_THROWS_WITH(
+      (evolution::patches::PatchTable<2>{
+          domain.blocks(), refinement,
+          [&](const Element<2>& element) -> std::optional<Kind<2>> {
+            if (outside(element)) {
+              return std::nullopt;
+            }
+            return Kind<2>{Method::DiscontinuousGalerkin, mesh_b};
+          },
+          std::nullopt, false, std::nullopt, 1, &table}),
+      Catch::Matchers::ContainsSubstring("without a patch in the layout"));
+  // ...and be in a patch of the layout
+  CHECK_THROWS_WITH(
+      (evolution::patches::PatchTable<2>{
+          domain.blocks(), refinement,
+          [&](const Element<2>& /*element*/) -> std::optional<Kind<2>> {
+            return Kind<2>{Method::DiscontinuousGalerkin, mesh_a};
+          },
+          std::nullopt, false, std::nullopt, 1, &table}),
+      Catch::Matchers::ContainsSubstring("isn't in a patch of the layout"));
   test_serialization(table);
   test_copy_semantics(table);
   CHECK(table != evolution::patches::PatchTable<2>{});

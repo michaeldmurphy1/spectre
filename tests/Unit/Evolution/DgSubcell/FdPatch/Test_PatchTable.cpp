@@ -359,6 +359,82 @@ void test_partitions() {
   }
 }
 
+// Elements that may use subcell held on DG where the DG patches support them
+void test_reassign() {
+  using evolution::dg::subcell::fd_patch::reassign;
+  using evolution::patches::Method;
+  // Three blocks [0, 1], [1, 2] and [2, 3] (x) times [0, 1] (y) of 4 x 4
+  // elements each. The last block is DG-only, so the elements of the middle
+  // block next to it never use subcell either: they are in a DG patch with
+  // the same mesh as the FD patch of the others.
+  const auto domain = rectilinear_domain<2>(
+      Index<2>{3, 1},
+      std::array<std::vector<double>, 2>{{{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0}}});
+  const std::vector<std::array<size_t, 2>> refinement(3, {{2, 2}});
+  const std::vector<std::array<size_t, 2>> extents(3, {{4, 4}});
+  const std::vector<std::unordered_set<Direction<2>>> all_boundaries(
+      3, std::unordered_set<Direction<2>>{
+             Direction<2>::lower_xi(), Direction<2>::upper_xi(),
+             Direction<2>::lower_eta(), Direction<2>::upper_eta()});
+  const auto make_initial = [&](const bool subcell_at_external_boundary) {
+    return patch_table<2>(domain.blocks(), refinement, extents,
+                          Spectral::Quadrature::GaussLobatto, {2},
+                          subcell_at_external_boundary, std::nullopt, false,
+                          true, all_boundaries);
+  };
+  const auto initial = make_initial(true);
+  REQUIRE(initial.number_of_patches() == 2);
+  CHECK(initial.method(0) == Method::FiniteDifference);
+  CHECK(initial.method(1) == Method::DiscontinuousGalerkin);
+  CHECK(initial.element_ids(0).size() == 28);
+  CHECK(initial.element_ids(1).size() == 20);
+  const auto id = [](const size_t block, const size_t x, const size_t y) {
+    return ElementId<2>{block, {{SegmentId{2, x}, SegmentId{2, y}}}};
+  };
+  const auto method_of = [](const auto& table, const ElementId<2>& element) {
+    return table.method(table.location(element)->patch);
+  };
+  CHECK(reassign(initial, domain.blocks(), refinement, {}) == initial);
+  // An interior element, an element at the external boundary, and one whose
+  // FD neighbor is in the other block
+  const auto reassigned = reassign(initial, domain.blocks(), refinement,
+                                   {id(0, 1, 1), id(0, 2, 0), id(0, 3, 2)});
+  REQUIRE(reassigned.number_of_patches() == 2);
+  CHECK(method_of(reassigned, id(0, 1, 1)) == Method::DiscontinuousGalerkin);
+  CHECK(method_of(reassigned, id(0, 2, 0)) == Method::FiniteDifference);
+  CHECK(method_of(reassigned, id(0, 3, 2)) == Method::FiniteDifference);
+  CHECK(method_of(reassigned, id(0, 2, 1)) == Method::FiniteDifference);
+  CHECK(reassigned.element_ids(0).size() == 27);
+  CHECK(reassigned.element_ids(1).size() == 21);
+  CHECK(reassigned.number_of_elements() == 48);
+  // Two neighbors across the blocks support each other
+  const auto pair = reassign(initial, domain.blocks(), refinement,
+                             {id(0, 3, 2), id(1, 0, 2)});
+  CHECK(method_of(pair, id(0, 3, 2)) == Method::DiscontinuousGalerkin);
+  CHECK(method_of(pair, id(1, 0, 2)) == Method::DiscontinuousGalerkin);
+  // All elements that may use subcell: all but those at the external
+  // boundaries and next to the FD ones there
+  const auto all =
+      reassign(initial, domain.blocks(), refinement,
+               {initial.element_ids(0).begin(), initial.element_ids(0).end()});
+  CHECK(all.number_of_patches() == 2);
+  CHECK(all.element_ids(0).size() + all.element_ids(1).size() == 48);
+
+  // The elements at the external boundaries are outside patches, so every
+  // element that may use subcell has a neighbor outside patches and stays FD
+  const auto with_outside = make_initial(false);
+  CHECK(with_outside.number_of_elements_outside_patches() > 0);
+  CHECK(reassign(with_outside, domain.blocks(), refinement, {id(0, 2, 1)}) ==
+        with_outside);
+  // Without a DG patch of their mesh the elements stay FD
+  const auto only_fd =
+      patch_table<2>(domain.blocks(), refinement, extents,
+                     Spectral::Quadrature::GaussLobatto, {}, true);
+  REQUIRE(only_fd.number_of_patches() == 1);
+  CHECK(reassign(only_fd, domain.blocks(), refinement, {id(0, 1, 1)}) ==
+        only_fd);
+}
+
 // Elements with different DG meshes are in different patches, numbered by
 // the first element with each mesh
 void test_different_meshes() {
@@ -606,6 +682,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.FdPatch.PatchTable",
   test_block_without_fd_elements();
   test_split_blocks();
   test_partitions();
+  test_reassign();
   test_different_meshes();
   test_dg_patches();
   test_tag();

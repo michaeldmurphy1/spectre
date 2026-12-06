@@ -73,6 +73,10 @@ void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
                        const Event::ObservationValue& observation_value) {
   const auto& patch = db::get<PatchTag>(box);
   const auto& element_ids = patch.patch_elements().element_ids();
+  // A patch without elements isn't registered for the event
+  if (element_ids.empty()) {
+    return;
+  }
   call_with_dynamic_type<void, observe_time_step_events<Metavariables>>(
       &event, [&]<typename EventType>(const EventType* const derived_event) {
         // The variables of the elements that the event counts (its argument
@@ -286,7 +290,9 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
 /*!
  * \brief Register the elements of the patch with the observers for their
  * events, as `observers::Actions::RegisterEventsWithObservers` does for an
- * element.
+ * element (or deregister them with
+ * `observers::Actions::DeregisterContributorWithObserver` as the
+ * `ObserverAction`, e.g. before elements move to other patches).
  *
  * \details Each element of the patch is a contributor with its `ElementId`,
  * and its registration is that of the events on its DataBox (see
@@ -296,7 +302,9 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
  * `ObserveTimeStep`: the patch contributes to them once per subfile, for all
  * its elements that contribute to it, so only the first of these registers.
  */
-template <typename PatchTag>
+template <typename PatchTag,
+          typename ObserverAction =
+              observers::Actions::RegisterContributorWithObserver>
 struct RegisterWithObservers {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -306,7 +314,9 @@ struct RegisterWithObservers {
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     constexpr size_t dim = Metavariables::volume_dim;
-    if (array_index == 0 and Parallel::get<Tags::ObserveOnDevice>(cache)) {
+    if (std::is_same_v<ObserverAction,
+                       observers::Actions::RegisterContributorWithObserver> and
+        array_index == 0 and Parallel::get<Tags::ObserveOnDevice>(cache)) {
       report_device_observations<typename PatchTag::type, Metavariables>(box);
     }
     auto& observer = *Parallel::local_branch(
@@ -351,8 +361,7 @@ struct RegisterWithObservers {
                 }
                 registered_once.push_back(std::move(event_and_key));
               }
-              Parallel::simple_action<
-                  observers::Actions::RegisterContributorWithObserver>(
+              Parallel::simple_action<ObserverAction>(
                   observer, type_and_key->second,
                   Parallel::ArrayComponentId{
                       std::add_pointer_t<ParallelComponent>{nullptr},

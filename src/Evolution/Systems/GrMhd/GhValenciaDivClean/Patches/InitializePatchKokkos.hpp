@@ -4,13 +4,16 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -21,6 +24,8 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/Block.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CreateInitialElement.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
 #include "Domain/Creators/Tags/ExternalBoundaryConditions.hpp"
@@ -31,6 +36,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Evolution/BoundaryCorrectionTags.hpp"
 #include "Evolution/DgSubcell/FdPatch/CheckOptions.hpp"
+#include "Evolution/DgSubcell/FdPatch/ConvertElementStateKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
@@ -38,10 +44,12 @@
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
+#include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
+#include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
@@ -90,6 +98,7 @@
 #include "Utilities/GetOutput.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
+#include "Utilities/Literals.hpp"
 #include "Utilities/PrettyType.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -170,9 +179,9 @@ void check_dg_options(const db::DataBox<DbTagsList>& box) {
 template <typename DbTagsList>
 std::vector<std::unique_ptr<
     Filters::Filter<3, typename System::variables_tag::tags_list>>>
-element_filters(const db::DataBox<DbTagsList>& box, const size_t patch) {
-  const auto& patch_table =
-      db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
+element_filters(const db::DataBox<DbTagsList>& box,
+                const evolution::patches::PatchTable<3>& patch_table,
+                const size_t patch) {
   const auto& domain = db::get<domain::Tags::Domain<3>>(box);
   std::vector<std::unique_ptr<
       Filters::Filter<3, typename System::variables_tag::tags_list>>>
@@ -204,19 +213,17 @@ std::vector<bool> local_patches(
   return result;
 }
 
-// The patch of the `evolution::patches::PatchElementArray` member
-// `array_index`, of the method of the patch in the patch table, with the
-// geometry at
+// The patch of the `evolution::patches::PatchElementArray` member `array_index`
+// in the `patch_table`, of the method of the patch there, with the geometry at
 // `::Tags::Time`
 template <typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList,
           typename Metavariables>
 Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
     const db::DataBox<DbTagsList>& box,
-    const Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
+    const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
+    const evolution::patches::PatchTable<3>& patch_table) {
   check_options(box, cache);
   const auto patch = static_cast<size_t>(array_index);
-  const auto& patch_table =
-      db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
   const auto& procs = db::get<Tags::PatchProcs>(box);
   if (procs.size() != patch_table.number_of_patches()) {
     ERROR("There are processors of " << procs.size() << " patches instead of "
@@ -259,7 +266,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
         db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
         damping_functions,
-        element_filters(box, patch),
+        element_filters(box, patch_table, patch),
         local_patches(procs, cache),
         Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(cache)}};
   }
@@ -592,7 +599,9 @@ struct InitializePatch {
       ::Tags::DeviceHistoryEvolvedVariables<typename System::variables_tag>;
   using simple_tags = tmpl::push_back<
       evolution::patches::initial_patch_tags<patch_tag, history_tag>,
-      Tags::PatchProcs>;
+      Tags::PatchProcs, evolution::patches::Tags::CurrentPatchTable<3>,
+      evolution::patches::Tags::NextPatchTable<3>,
+      evolution::patches::Tags::TroubledElements<3>>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
@@ -635,11 +644,17 @@ struct InitializePatch {
           *patch_procs = std::move(procs);
         },
         make_not_null(&box));
-    detail::print_patch(
-        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box),
-        cache, array_index);
+    db::mutate<evolution::patches::Tags::CurrentPatchTable<3>>(
+        [](const auto current_table, const auto& initial_table) {
+          *current_table = initial_table;
+        },
+        make_not_null(&box),
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box));
+    const auto& patch_table =
+        db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
+    detail::print_patch(patch_table, cache, array_index);
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
-        box, cache, array_index);
+        box, cache, array_index, patch_table);
     auto state = std::visit(
         [&](auto& patch) {
           const auto& patch_elements = patch.patch_elements();
@@ -696,7 +711,8 @@ struct RebuildPatch {
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
-        box, cache, array_index);
+        box, cache, array_index,
+        db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box));
     db::mutate<patch_tag>(
         [&new_patch](const auto patch_ptr) {
           *patch_ptr = std::move(new_patch);
@@ -723,25 +739,132 @@ struct RebuildFromElementStates {
       db::DataBox<DbTagsList>& box,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       std::vector<evolution::patches::ElementStates<3>> received) {
+    const auto patch = static_cast<size_t>(array_index);
+    const auto& old_table =
+        db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
+    const auto& new_table =
+        db::get<evolution::patches::Tags::NextPatchTable<3>>(box);
+    // The elements that change between DG and FD
+    const auto reconstruction_method =
+        db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box)
+            .reconstruction_method();
+    for (auto& message : received) {
+      for (auto& element : message.elements) {
+        evolution::dg::subcell::fd_patch::convert_element_state(
+            make_not_null(&element), message.history_bookkeeping,
+            old_table.method(old_table.location(element.id)->patch),
+            new_table.method(patch), new_table.dg_mesh(patch),
+            reconstruction_method);
+      }
+    }
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
-        box, cache, array_index);
+        box, cache, array_index, new_table);
     db::mutate<patch_tag>(
         [&new_patch](const auto patch_ptr) {
           *patch_ptr = std::move(new_patch);
         },
         make_not_null(&box));
-    const auto& element_ids =
-        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box)
-            .element_ids(static_cast<size_t>(array_index));
     [&]<typename... StateTags>(tmpl::list<StateTags...> /*meta*/) {
       db::mutate<evolution::patches::history_tag<DbTagsList>, StateTags...>(
           [&](const auto history, const auto... state) {
             evolution::patches::import_element_states<3>(
-                Parallel::device_execution_space(), element_ids, received,
+                Parallel::device_execution_space(),
+                new_table.element_ids(patch), received,
+                evolution::patches::PatchTable<3>::number_of_points(
+                    {new_table.method(patch), new_table.dg_mesh(patch)}),
                 history, state...);
           },
           make_not_null(&box));
     }(evolution::patches::state_tags<patch_tag>{});
+    db::mutate<evolution::patches::Tags::CurrentPatchTable<3>>(
+        [](const auto current_table, const auto& next_table) {
+          *current_table = next_table;
+        },
+        make_not_null(&box),
+        db::get<evolution::patches::Tags::NextPatchTable<3>>(box));
+  }
+};
+
+/*!
+ * \brief A test of moving elements between FD and DG patches (a prototype):
+ * the patch table after a rebuild holds the elements that may use subcell
+ * whose centers (in the grid frame) are farther than the radius in the
+ * environment variable `SPECTRE_REPATCH_TOGGLE_RADIUS` from the origin on DG,
+ * if all are FD now, and all of them FD otherwise (see
+ * `evolution::dg::subcell::fd_patch::reassign`). Without the variable the
+ * table doesn't change.
+ */
+struct ToggleFdElementsOutsideRadius {
+  template <typename DbTagsList, typename Metavariables>
+  static evolution::patches::PatchTable<3> apply(
+      const db::DataBox<DbTagsList>& box,
+      const Parallel::GlobalCache<Metavariables>& cache,
+      const int array_index) {
+    const auto& initial_table =
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
+    const auto& current_table =
+        db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    const char* const radius_text =
+        std::getenv("SPECTRE_REPATCH_TOGGLE_RADIUS");
+    if (radius_text == nullptr) {
+      return current_table;
+    }
+    const double radius = std::atof(radius_text);
+    const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
+    const auto& refinement =
+        db::get<domain::Tags::InitialRefinementLevels<3>>(box);
+    bool any_held = false;
+    std::unordered_set<ElementId<3>> outside{};
+    for (size_t patch = 0; patch < initial_table.number_of_patches(); ++patch) {
+      if (initial_table.method(patch) !=
+          evolution::patches::Method::FiniteDifference) {
+        continue;
+      }
+      for (const auto& id : initial_table.element_ids(patch)) {
+        any_held = any_held or
+                   current_table.method(current_table.location(id)->patch) ==
+                       evolution::patches::Method::DiscontinuousGalerkin;
+        const auto& block = domain.blocks()[id.block_id()];
+        tnsr::I<double, 3, Frame::BlockLogical> logical_center{};
+        for (size_t d = 0; d < 3; ++d) {
+          logical_center.get(d) = id.segment_id(d).midpoint();
+        }
+        std::array<double, 3> center{};
+        if (block.is_time_dependent()) {
+          const auto grid_center =
+              block.moving_mesh_logical_to_grid_map()(logical_center);
+          for (size_t d = 0; d < 3; ++d) {
+            gsl::at(center, d) = grid_center.get(d);
+          }
+        } else {
+          const auto inertial_center = block.stationary_map()(logical_center);
+          for (size_t d = 0; d < 3; ++d) {
+            gsl::at(center, d) = inertial_center.get(d);
+          }
+        }
+        if (std::hypot(center[0], center[1], center[2]) > radius) {
+          outside.insert(id);
+        }
+      }
+    }
+    auto result = evolution::dg::subcell::fd_patch::reassign(
+        initial_table, domain.blocks(), refinement,
+        any_held ? std::unordered_set<ElementId<3>>{} : outside);
+    if (array_index == 0) {
+      size_t on_dg = 0;
+      for (const auto& id : outside) {
+        on_dg += result.method(result.location(id)->patch) ==
+                         evolution::patches::Method::DiscontinuousGalerkin
+                     ? 1
+                     : 0;
+      }
+      Parallel::printf(
+          "Repatching: %zu elements that may use subcell outside radius %g, "
+          "%zu requested on DG, %zu on DG\n",
+          outside.size(), radius, any_held ? 0_st : outside.size(), on_dg);
+    }
+    return result;
   }
 };
 

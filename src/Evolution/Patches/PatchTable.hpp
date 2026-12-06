@@ -116,7 +116,15 @@ class PatchTable {
   /// The patches of the initial elements of the `blocks` for which the
   /// `patch_kind` gives a kind in `number_of_partitions` partitions, with at
   /// most `max_elements_per_patch` elements each if given
-  /// (`max_elements_per_dg_patch` for DG patches, if given)
+  /// (`max_elements_per_dg_patch` for DG patches, if given).
+  ///
+  /// With a `layout` (another table with the same elements in patches), the
+  /// elements keep their partitions there and the patches are those of the
+  /// layout, in its order: the elements of each kind and partition are split
+  /// into as many patches as the layout has of that kind and partition, which
+  /// may be empty, and every element must have a kind of the layout in its
+  /// partition. Patches can then keep their number and place while elements
+  /// change kind.
   PatchTable(
       const std::vector<Block<Dim>>& blocks,
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
@@ -124,7 +132,7 @@ class PatchTable {
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       bool dedicated_procs = false,
       const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
-      size_t number_of_partitions = 1);
+      size_t number_of_partitions = 1, const PatchTable* layout = nullptr);
 
   /// The number of points of an element of the `kind`: FD cells (on the
   /// subcell grid) or DG grid points
@@ -183,6 +191,17 @@ class PatchTable {
   /// processors of the patches, so that the patches don't wait for them
   bool dedicated_procs() const { return dedicated_procs_; }
 
+  /// The options of the splitting into patches the table was built with
+  /// (see the constructor), e.g. to build a table with other kinds
+  /// @{
+  const std::optional<size_t>& max_elements_per_patch() const {
+    return max_elements_per_patch_;
+  }
+  const std::optional<size_t>& max_elements_per_dg_patch() const {
+    return max_elements_per_dg_patch_;
+  }
+  /// @}
+
   /// The processor (PE) of each patch, avoiding the `procs_to_ignore`: the
   /// partition `p` runs on the `p % n`th of the `n` nodes with processors
   /// that may hold patches (see `patch_procs()`, which ERRORs for fewer
@@ -206,6 +225,8 @@ class PatchTable {
   std::unordered_map<ElementId<Dim>, Location> locations_{};
   size_t number_of_elements_outside_patches_ = 0;
   bool dedicated_procs_ = false;
+  std::optional<size_t> max_elements_per_patch_{};
+  std::optional<size_t> max_elements_per_dg_patch_{};
   std::vector<double> partition_costs_{};
   std::array<size_t, 2> neighbor_pairs_{};
 };

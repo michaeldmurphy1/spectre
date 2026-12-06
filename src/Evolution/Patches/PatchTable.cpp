@@ -253,8 +253,10 @@ PatchTable<Dim>::PatchTable(
     const std::optional<size_t>& max_elements_per_patch,
     const bool dedicated_procs,
     const std::optional<size_t>& max_elements_per_dg_patch,
-    const size_t number_of_partitions)
-    : dedicated_procs_(dedicated_procs) {
+    const size_t number_of_partitions, const PatchTable* const layout)
+    : dedicated_procs_(dedicated_procs),
+      max_elements_per_patch_(max_elements_per_patch),
+      max_elements_per_dg_patch_(max_elements_per_dg_patch) {
   if ((max_elements_per_patch.has_value() and *max_elements_per_patch == 0) or
       (max_elements_per_dg_patch.has_value() and
        *max_elements_per_dg_patch == 0)) {
@@ -319,8 +321,21 @@ PatchTable<Dim>::PatchTable(
     centers[element] = patch_elements[element].center;
     costs[element] = patch_elements[element].cost;
   }
-  const std::vector<size_t> partition_of_elements =
-      bisect(centers, costs, number_of_partitions);
+  // With a layout, the elements keep their partitions there
+  std::vector<size_t> partition_of_elements{};
+  if (layout != nullptr) {
+    partition_of_elements.reserve(number_of_patch_elements);
+    for (const auto& element : patch_elements) {
+      const auto location = layout->location(element.id);
+      if (not location.has_value()) {
+        ERROR("The element " << element.id
+                             << " isn't in a patch of the layout.");
+      }
+      partition_of_elements.push_back(layout->partition(location->patch));
+    }
+  } else {
+    partition_of_elements = bisect(centers, costs, number_of_partitions);
+  }
   partition_costs_.assign(number_of_partitions, 0.0);
   std::unordered_map<ElementId<Dim>, size_t> partition_of_ids{};
   for (size_t element = 0; element < number_of_patch_elements; ++element) {
@@ -340,6 +355,80 @@ PatchTable<Dim>::PatchTable(
     }
   }
 
+  // The elements of a kind in a partition, in the order of the blocks and
+  // along the Z-curves
+  const auto elements_of = [&](const std::optional<size_t>& kind,
+                               const size_t partition) {
+    std::vector<ElementId<Dim>> element_ids{};
+    if (kind.has_value()) {
+      for (size_t element = 0; element < number_of_patch_elements; ++element) {
+        if (patch_elements[element].kind == *kind and
+            partition_of_elements[element] == partition) {
+          element_ids.push_back(patch_elements[element].id);
+        }
+      }
+    }
+    return element_ids;
+  };
+  // Cut the `element_ids` into `number_of_pieces` patches. Piece `p` of the
+  // `k` pieces of the `n` elements holds the elements [floor(p * n / k),
+  // floor((p + 1) * n / k)), so the sizes of the pieces differ by at most one.
+  const auto add_patches = [&](const Kind& kind, const size_t partition,
+                               const std::vector<ElementId<Dim>>& element_ids,
+                               const size_t number_of_pieces) {
+    const size_t number_of_elements = element_ids.size();
+    const auto piece_boundary = [&](const size_t piece) {
+      return std::next(element_ids.begin(),
+                       static_cast<std::ptrdiff_t>(piece * number_of_elements /
+                                                   number_of_pieces));
+    };
+    for (size_t piece = 0; piece < number_of_pieces; ++piece) {
+      std::vector<ElementId<Dim>> patch_element_ids(piece_boundary(piece),
+                                                    piece_boundary(piece + 1));
+      std::ranges::sort(patch_element_ids);
+      const size_t patch = element_ids_.size();
+      for (size_t slot = 0; slot < patch_element_ids.size(); ++slot) {
+        locations_.emplace(patch_element_ids[slot], Location{patch, slot});
+      }
+      element_ids_.push_back(std::move(patch_element_ids));
+      kinds_.push_back(kind);
+      partitions_.push_back(partition);
+    }
+  };
+  if (layout != nullptr) {
+    // The patches of the layout, in its order: each run of patches of the
+    // same kind and partition gets the elements of that kind and partition
+    for (size_t patch = 0; patch < layout->number_of_patches();) {
+      const Kind& kind = layout->kinds_[patch];
+      const size_t partition = layout->partitions_[patch];
+      size_t pieces = 0;
+      while (patch + pieces < layout->number_of_patches() and
+             layout->kinds_[patch + pieces] == kind and
+             layout->partitions_[patch + pieces] == partition) {
+        ++pieces;
+      }
+      const auto kind_it = alg::find(kinds, kind);
+      add_patches(kind, partition,
+                  elements_of(kind_it == kinds.end()
+                                  ? std::nullopt
+                                  : std::optional<size_t>{static_cast<size_t>(
+                                        std::distance(kinds.begin(), kind_it))},
+                              partition),
+                  pieces);
+      patch += pieces;
+    }
+    for (size_t element = 0; element < number_of_patch_elements; ++element) {
+      if (not locations_.contains(patch_elements[element].id)) {
+        const Kind& kind = kinds[patch_elements[element].kind];
+        ERROR("The element " << patch_elements[element].id << " has a kind ("
+                             << kind.method << ", " << kind.dg_mesh
+                             << ") or partition ("
+                             << partition_of_elements[element]
+                             << ") without a patch in the layout.");
+      }
+    }
+    return;
+  }
   for (size_t kind = 0; kind < kinds.size(); ++kind) {
     const std::optional<size_t>& max_elements =
         kinds[kind].method == Method::DiscontinuousGalerkin and
@@ -347,44 +436,14 @@ PatchTable<Dim>::PatchTable(
             ? max_elements_per_dg_patch
             : max_elements_per_patch;
     for (size_t partition = 0; partition < number_of_partitions; ++partition) {
-      // The elements of the kind in the partition, in the order of the blocks
-      // and their Z-curves
-      std::vector<ElementId<Dim>> element_ids{};
-      for (size_t element = 0; element < number_of_patch_elements; ++element) {
-        if (patch_elements[element].kind == kind and
-            partition_of_elements[element] == partition) {
-          element_ids.push_back(patch_elements[element].id);
-        }
-      }
+      const auto element_ids = elements_of(kind, partition);
       if (element_ids.empty()) {
         continue;
       }
-      // Cut the elements into the fewest pieces of at most `max_elements`
-      // elements. Piece `p` of the `k` pieces of the `n` elements holds the
-      // elements [floor(p * n / k), floor((p + 1) * n / k)), so the sizes of
-      // the pieces differ by at most one.
-      const size_t number_of_elements = element_ids.size();
-      const size_t number_of_pieces =
-          max_elements.has_value()
-              ? (number_of_elements + *max_elements - 1) / *max_elements
-              : 1;
-      const auto piece_boundary = [&](const size_t piece) {
-        return std::next(element_ids.begin(),
-                         static_cast<std::ptrdiff_t>(
-                             piece * number_of_elements / number_of_pieces));
-      };
-      for (size_t piece = 0; piece < number_of_pieces; ++piece) {
-        std::vector<ElementId<Dim>> patch_element_ids(
-            piece_boundary(piece), piece_boundary(piece + 1));
-        std::ranges::sort(patch_element_ids);
-        const size_t patch = element_ids_.size();
-        for (size_t slot = 0; slot < patch_element_ids.size(); ++slot) {
-          locations_.emplace(patch_element_ids[slot], Location{patch, slot});
-        }
-        element_ids_.push_back(std::move(patch_element_ids));
-        kinds_.push_back(kinds[kind]);
-        partitions_.push_back(partition);
-      }
+      add_patches(kinds[kind], partition, element_ids,
+                  max_elements.has_value()
+                      ? (element_ids.size() + *max_elements - 1) / *max_elements
+                      : 1);
     }
   }
 }
@@ -440,6 +499,8 @@ void PatchTable<Dim>::pup(PUP::er& p) {
   p | locations_;
   p | number_of_elements_outside_patches_;
   p | dedicated_procs_;
+  p | max_elements_per_patch_;
+  p | max_elements_per_dg_patch_;
   p | partition_costs_;
   p | neighbor_pairs_;
 }

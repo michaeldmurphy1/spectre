@@ -139,7 +139,7 @@ void test_element_states() {
   SmallBatch new_small_batch{};
   TimeSteppers::DeviceHistory<> new_history{};
   evolution::patches::import_element_states<3>(
-      exec, new_ids, received, make_not_null(&new_history),
+      exec, new_ids, received, points, make_not_null(&new_history),
       make_not_null(&new_batch), make_not_null(&new_small_batch));
   exec.fence();
   REQUIRE(new_batch.number_of_elements() == elements);
@@ -171,18 +171,31 @@ void test_element_states() {
     CHECK(host_value(1, slot) == value(3, order[slot], 1));
   }
 
+  // A patch without elements keeps the bookkeeping of its history
+  evolution::patches::import_element_states<3>(
+      exec, std::vector<ElementId<3>>{}, std::vector<ElementStates<3>>{},
+      points, make_not_null(&new_history), make_not_null(&new_batch),
+      make_not_null(&new_small_batch));
+  CHECK(new_batch.number_of_elements() == 0);
+  CHECK(new_batch.number_of_grid_points() == points);
+  CHECK(new_small_batch.number_of_elements() == 0);
+  CHECK(new_history.number_of_elements() == 0);
+  CHECK(new_history.number_of_values() == values);
+  CHECK(new_history.bookkeeping() == history.bookkeeping());
+  CHECK(new_history.capacity() == history.capacity());
+
   // Errors
   CHECK_THROWS_WITH(
       (evolution::patches::import_element_states<3>(
           exec,
           std::vector<ElementId<3>>{ElementId<3>{
               2, {{SegmentId{0, 0}, SegmentId{0, 0}, SegmentId{0, 0}}}}},
-          received, make_not_null(&new_history), make_not_null(&new_batch),
-          make_not_null(&new_small_batch))),
+          received, points, make_not_null(&new_history),
+          make_not_null(&new_batch), make_not_null(&new_small_batch))),
       Catch::Matchers::ContainsSubstring("No state was received"));
   CHECK_THROWS_WITH(
       (evolution::patches::import_element_states<3>(
-          exec, std::vector<ElementId<3>>{ids[0]}, received,
+          exec, std::vector<ElementId<3>>{ids[0]}, received, points,
           make_not_null(&new_history), make_not_null(&new_batch),
           make_not_null(&new_small_batch))),
       Catch::Matchers::ContainsSubstring("Received the states of 3 elements"));
@@ -190,7 +203,7 @@ void test_element_states() {
   inconsistent[1].history_bookkeeping.integration_order(3);
   CHECK_THROWS_WITH(
       (evolution::patches::import_element_states<3>(
-          exec, new_ids, inconsistent, make_not_null(&new_history),
+          exec, new_ids, inconsistent, points, make_not_null(&new_history),
           make_not_null(&new_batch), make_not_null(&new_small_batch))),
       Catch::Matchers::ContainsSubstring(
           "different time stepper history bookkeeping"));

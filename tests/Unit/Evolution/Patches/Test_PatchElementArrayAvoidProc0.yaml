@@ -1,0 +1,26 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+Description: |
+  As Test_PatchElementArray.yaml, but the patches avoid processor 0.
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: true
+  Singletons: Auto
+
+DomainCreator:
+  Rectangle:
+    LowerBound: [0.0, 0.0]
+    UpperBound: [1.0, 1.0]
+    Distribution: [Linear, Linear]
+    IsPeriodicIn: [false, false]
+    InitialRefinement: [2, 2]
+    InitialGridPoints: [4, 4]
+    TimeDependence: None
+
+Patches:
+  ObserveOnDevice: false
+  FdColumns: 2
+  MaxElementsPerPatch: 3

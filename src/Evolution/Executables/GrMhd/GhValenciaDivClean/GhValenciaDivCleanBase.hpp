@@ -259,6 +259,7 @@
 #include "Evolution/Patches/ElementCacheItems.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
+#include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
@@ -1075,7 +1076,7 @@ struct GhValenciaDivCleanTemplateBase<
                   evolution::patches::Actions::IfPatchesChange<
                       evolution::patches::Actions::RegisterWithObservers<
                           patch_tag, observers::Actions::
-                                            DeregisterContributorWithObserver>>,
+                                         DeregisterContributorWithObserver>>,
                   Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::AdjustDomain,
@@ -1086,10 +1087,6 @@ struct GhValenciaDivCleanTemplateBase<
                       grmhd::GhValenciaDivClean::patches::Actions::
                           RebuildFromElementStates<
                               ordered_list_of_primitive_recovery_schemes>>,
-                  evolution::patches::Actions::IfPatchesChange<
-                      evolution::patches::Actions::RegisterWithObservers<
-                          patch_tag>>,
-                  evolution::patches::Actions::FinishRepatch<repatching_policy>,
                   Parallel::Actions::TerminatePhase>>,
           // The observers don't keep the registrations across checkpoints
           Parallel::PhaseActions<

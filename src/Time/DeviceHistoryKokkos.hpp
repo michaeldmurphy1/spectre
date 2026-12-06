@@ -269,6 +269,41 @@ class DeviceHistory {
     }
   }
 
+  /// The data of all slots on the host, e.g. to move the data of some
+  /// elements to another batch (see `assign()`)
+  std::vector<std::vector<double>> host_slots() const {
+    std::vector<std::vector<double>> result(capacity());
+    for (size_t slot = 0; slot < capacity(); ++slot) {
+      result[slot].resize(slot_size());
+      const Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>
+          host_slot{result[slot].data(), slot_size()};
+      Kokkos::deep_copy(host_slot, slots_[slot]);
+    }
+    return result;
+  }
+
+  /// Replace the bookkeeping and the data of the slots (each the data of all
+  /// elements, see `host_slots()`), copying the data in \p exec
+  template <typename ExecutionSpace>
+  void assign(const ExecutionSpace& exec, History<double> bookkeeping,
+              const std::vector<std::vector<double>>& host_slots) {
+    bookkeeping_ = std::move(bookkeeping);
+    slots_.clear();
+    reserve(exec, host_slots.size());
+    for (size_t slot = 0; slot < host_slots.size(); ++slot) {
+      if (host_slots[slot].size() != slot_size()) {
+        ERROR("Slot " << slot << " has " << host_slots[slot].size()
+                      << " values instead of " << slot_size());
+      }
+      const Kokkos::View<const double*, Kokkos::HostSpace,
+                         Kokkos::MemoryUnmanaged>
+          host_slot{host_slots[slot].data(), slot_size()};
+      Kokkos::deep_copy(exec, slots_[slot], host_slot);
+    }
+    // The host data must outlive the copies
+    exec.fence();
+  }
+
   /// Serialization copies the device data through the host.
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p) {

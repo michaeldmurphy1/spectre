@@ -45,10 +45,12 @@ std::ostream& operator<<(std::ostream& os, Method method);
 /*!
  * \brief Which elements belong to which patch.
  *
- * \details A function (`PatchKind`) gives the `Kind` of each element that goes
- * into a patch; the other elements aren't in patches. All elements of a patch
- * have the same kind, i.e. method and DG mesh, so that the patch can evolve
- * them together. The elements of a patch may be in several blocks.
+ * \details Every element of the domain is in a patch: executables with patches
+ * evolve all their elements in patches, and none in a `DgElementArray`. A
+ * function (`PatchKind`) gives the `Kind` of each element (and ERRORs for
+ * elements that patches can't evolve). All elements of a patch have the same
+ * kind, i.e. method and DG mesh, so that the patch can evolve them together.
+ * The elements of a patch may be in several blocks.
  *
  * First, the elements in patches are divided into `number_of_partitions`
  * spatially compact partitions of about equal cost, one for each node
@@ -78,8 +80,7 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * As long as the `PatchKind` depends only on the element, every process
  * computes the same table.
  *
- * The table also decides where the patches run (`procs()`), and whether the
- * elements outside patches avoid those processors (`dedicated_procs()`).
+ * The table also decides where the patches run (`procs()`).
  */
 template <size_t Dim>
 class PatchTable {
@@ -106,24 +107,30 @@ class PatchTable {
     bool operator==(const Kind& rhs) const = default;
   };
 
-  /// The kind of the patch of an element if it goes into a patch, or
-  /// `std::nullopt` if it doesn't
-  using PatchKind =
-      std::function<std::optional<Kind>(const Element<Dim>& element)>;
+  /// The kind of the patch of an element
+  using PatchKind = std::function<Kind(const Element<Dim>& element)>;
 
   PatchTable() = default;
 
   /// The patches of the initial elements of the `blocks`, of the kinds that
   /// the `patch_kind` gives, in `number_of_partitions` partitions, with at
   /// most `max_elements_per_patch` elements each if given
-  /// (`max_elements_per_dg_patch` for DG patches, if given)
+  /// (`max_elements_per_dg_patch` for DG patches, if given).
+  ///
+  /// With a `layout` (another table with the same elements in patches), the
+  /// elements keep their partitions there and the patches are those of the
+  /// layout, in its order: the elements of each kind and partition are split
+  /// into as many patches as the layout has of that kind and partition, which
+  /// may be empty, and every element must have a kind of the layout in its
+  /// partition. Patches can then keep their number and place while elements
+  /// change kind.
   PatchTable(
       const std::vector<Block<Dim>>& blocks,
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
       const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
-      size_t number_of_partitions = 1);
+      size_t number_of_partitions = 1, const PatchTable* layout = nullptr);
 
   /// The number of points of an element of the `kind`: FD cells (on the
   /// subcell grid) or DG grid points
@@ -166,21 +173,23 @@ class PatchTable {
   /// How the elements of the `patch` are evolved
   Method method(size_t patch) const;
 
-  /// The patch and slot of the element, or `std::nullopt` if it isn't in a
-  /// patch
-  std::optional<Location> location(const ElementId<Dim>& element_id) const;
+  /// The patch and slot of the element (an ERROR if it isn't an element of
+  /// the table)
+  const Location& location(const ElementId<Dim>& element_id) const;
 
   /// The number of elements in all patches
   size_t number_of_elements() const { return locations_.size(); }
 
-  /// The number of initial elements that aren't in a patch
-  size_t number_of_elements_outside_patches() const {
-    return number_of_elements_outside_patches_;
+  /// The options of the splitting into patches the table was built with
+  /// (see the constructor), e.g. to build a table with other kinds
+  /// @{
+  const std::optional<size_t>& max_elements_per_patch() const {
+    return max_elements_per_patch_;
   }
-
-  /// Whether the elements outside patches (in the `DgElementArray`) avoid the
-  /// processors of the patches, so that the patches don't wait for them
-  bool dedicated_procs() const { return dedicated_procs_; }
+  const std::optional<size_t>& max_elements_per_dg_patch() const {
+    return max_elements_per_dg_patch_;
+  }
+  /// @}
 
   /// The processor (PE) of each patch, avoiding the `procs_to_ignore`: the
   /// partition `p` runs on the `p % n`th of the `n` nodes with processors
@@ -203,8 +212,10 @@ class PatchTable {
   std::vector<Kind> kinds_{};
   std::vector<size_t> partitions_{};
   std::unordered_map<ElementId<Dim>, Location> locations_{};
-  size_t number_of_elements_outside_patches_ = 0;
-  bool dedicated_procs_ = false;
+  std::optional<size_t> max_elements_per_patch_{};
+  std::optional<size_t> max_elements_per_dg_patch_{};
+  std::vector<double> partition_costs_{};
+  std::array<size_t, 2> neighbor_pairs_{};
 };
 
 /*!

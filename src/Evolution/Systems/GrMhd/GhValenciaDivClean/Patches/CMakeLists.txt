@@ -13,4 +13,6 @@ spectre_target_headers(
   HEADERS
   ElementVariablesKokkos.hpp
   InitializePatchKokkos.hpp
+  ObservablesKokkos.hpp
+  ReassignElementsKokkos.hpp
   )

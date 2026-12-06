@@ -10,7 +10,6 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   BoundaryMessagesKokkos.hpp
-  CheckOptions.hpp
   ElementBox.hpp
   FdPatchElementsKokkos.hpp
   GeometryKokkos.hpp

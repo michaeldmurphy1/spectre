@@ -253,6 +253,7 @@
 #include "Evolution/Patches/CombinedReduction.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchArray.hpp"
+#include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Patches/SlabSize.hpp"
@@ -1053,6 +1054,18 @@ struct GhValenciaDivCleanTemplateBase<
               tmpl::list<evolution::patches::Actions::RegisterWithObservers<
                              fd_patch_tag>,
                          Parallel::Actions::TerminatePhase>>,
+          // The patches are rebuilt from the states of their elements
+          // (`VisitAndReturn(AdjustDomain)` in the phase changes)
+          Parallel::PhaseActions<
+              Parallel::Phase::AdjustDomain,
+              tmpl::list<
+                  evolution::patches::Actions::SendElementStates<fd_patch_tag>,
+                  evolution::patches::Actions::ReceiveElementStates<
+                      volume_dim, fd_patch_tag,
+                      grmhd::GhValenciaDivClean::patches::Actions::
+                          RebuildFromElementStates<
+                              ordered_list_of_primitive_recovery_schemes>>,
+                  Parallel::Actions::TerminatePhase>>,
           // The observers don't keep the registrations across checkpoints
           Parallel::PhaseActions<
               Parallel::Phase::Restart,

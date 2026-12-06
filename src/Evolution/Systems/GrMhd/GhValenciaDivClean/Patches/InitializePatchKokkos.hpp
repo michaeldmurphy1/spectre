@@ -38,6 +38,7 @@
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
+#include "Evolution/Patches/ElementStatesKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
@@ -699,6 +700,44 @@ struct RebuildPatch {
         },
         make_not_null(&box));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+  }
+};
+
+/*!
+ * \brief Rebuild the GhValenciaDivClean patch of an
+ * `evolution::patches::PatchArray` member from the states of its elements that
+ * patches sent it (see `evolution::patches::Actions::ReceiveElementStates`),
+ * as `RebuildPatch` does after a restart, with the geometry at
+ * `::Tags::Time`.
+ */
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+struct RebuildFromElementStates {
+  using patch_tag = Tags::Patch<OrderedListOfPrimitiveRecoverySchemes>;
+
+  template <typename DbTagsList, typename Metavariables>
+  static void apply(
+      db::DataBox<DbTagsList>& box,
+      const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
+      std::vector<evolution::patches::ElementStates<3>> received) {
+    auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
+        box, cache, array_index);
+    db::mutate<patch_tag>(
+        [&new_patch](const auto patch_ptr) {
+          *patch_ptr = std::move(new_patch);
+        },
+        make_not_null(&box));
+    const auto& element_ids =
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box)
+            .element_ids(static_cast<size_t>(array_index));
+    [&]<typename... StateTags>(tmpl::list<StateTags...> /*meta*/) {
+      db::mutate<evolution::patches::history_tag<DbTagsList>, StateTags...>(
+          [&](const auto history, const auto... state) {
+            evolution::patches::import_element_states<3>(
+                Parallel::device_execution_space(), element_ids, received,
+                history, state...);
+          },
+          make_not_null(&box));
+    }(evolution::patches::state_tags<patch_tag>{});
   }
 };
 

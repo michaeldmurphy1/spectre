@@ -102,17 +102,22 @@ std::vector<ElementState<Dim>> export_element_states(
  * patch whose elements are `ids` (in slot order) with the element states
  * `received` from other patches (see `export_element_states()`), in `exec`.
  *
- * \details The batches and the history are allocated anew. All elements must
- * have the same history bookkeeping, as with global time stepping, and the
- * data of each must have the size of the batches of this patch, i.e. the
- * elements must have the same grid as here.
+ * \details The batches and the history are allocated anew, with
+ * `number_of_grid_points` grid points per element. All elements must have the
+ * same history bookkeeping, as with global time stepping, which a patch
+ * without elements takes from its previous `history`, and the data of each
+ * must have the size of the batches of this patch, i.e. the elements must
+ * have the same grid as here. The time stepper history holds the derivatives
+ * of the first batch of the state.
  */
-template <size_t Dim, typename... Batches>
+template <size_t Dim, typename FirstBatch, typename... Batches>
 void import_element_states(
     const Kokkos::DefaultExecutionSpace& exec,
     const std::vector<ElementId<Dim>>& ids,
     const std::vector<ElementStates<Dim>>& received,
+    const size_t number_of_grid_points,
     const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
+    const gsl::not_null<FirstBatch*> first_state,
     const gsl::not_null<Batches*>... state) {
   std::unordered_map<ElementId<Dim>, const ElementState<Dim>*> states{};
   const TimeSteppers::History<double>* bookkeeping = nullptr;
@@ -142,21 +147,28 @@ void import_element_states(
     ERROR("Received the states of " << states.size() << " elements instead of "
                                     << ids.size());
   }
+  const size_t values =
+      number_of_grid_points * FirstBatch::number_of_independent_components;
   if (ids.empty()) {
+    // The history keeps its bookkeeping and number of slots, without data
+    const auto bookkeeping_of_patch = history->bookkeeping();
+    const size_t number_of_slots = history->capacity();
+    *first_state = FirstBatch{exec, number_of_grid_points, 0};
+    ((*state = Batches{exec, number_of_grid_points, 0}), ...);
+    *history = TimeSteppers::DeviceHistory<>{
+        bookkeeping_of_patch.integration_order(), values, 0};
+    history->assign(exec, bookkeeping_of_patch,
+                    std::vector<std::vector<double>>(number_of_slots));
     return;
   }
   size_t batch_index = 0;
   const auto import_batch =
-      [&exec, &ordered, &ids,
-       &batch_index]<typename Batch>(const gsl::not_null<Batch*> batch) {
+      [&exec, &ordered, &ids, &batch_index,
+       &number_of_grid_points]<typename Batch>(
+          const gsl::not_null<Batch*> batch) {
         constexpr size_t components = Batch::number_of_independent_components;
-        const size_t size = ordered.front()->state.at(batch_index).size();
-        if (size % components != 0) {
-          ERROR("The state of an element has "
-                << size << " values, not a multiple of " << components
-                << " components");
-        }
-        *batch = Batch{exec, size / components, ids.size()};
+        const size_t size = number_of_grid_points * components;
+        *batch = Batch{exec, number_of_grid_points, ids.size()};
         const auto host = Kokkos::create_mirror_view(batch->view());
         for (size_t slot = 0; slot < ids.size(); ++slot) {
           const auto& values = ordered[slot]->state.at(batch_index);
@@ -172,10 +184,9 @@ void import_element_states(
         exec.fence();
         ++batch_index;
       };
+  import_batch(first_state);
   (import_batch(state), ...);
   const size_t number_of_slots = ordered.front()->history.size();
-  const size_t values =
-      number_of_slots == 0 ? 0 : ordered.front()->history.front().size();
   std::vector<std::vector<double>> host_slots(
       number_of_slots, std::vector<double>(values * ids.size()));
   for (size_t slot = 0; slot < ids.size(); ++slot) {

@@ -92,6 +92,37 @@ void test_patch_mesh() {
                     {{Spectral::Quadrature::GaussRadauUpper,
                       Spectral::Quadrature::Equiangular}}}}) ==
         approx(9.0 * 24.0));
+  // With the patches of `table` as the layout: the elements that had mesh_b
+  // become DG, so their patch is empty and the others keep their numbers
+  const evolution::patches::PatchTable<2> relaid{
+      domain.blocks(),
+      refinement,
+      [&](const Element<2>& element) -> std::optional<Kind> {
+        if (element.id().block_id() == 0) {
+          return Kind{Method::FiniteDifference, mesh_a};
+        }
+        return Kind{Method::DiscontinuousGalerkin, mesh_a};
+      },
+      std::nullopt,
+      true,
+      std::nullopt,
+      1,
+      &table};
+  REQUIRE(relaid.number_of_patches() == 3);
+  CHECK(relaid.element_ids(0) == table.element_ids(0));
+  CHECK(relaid.element_ids(1).empty());
+  CHECK(relaid.dg_mesh(1) == mesh_b);
+  CHECK(relaid.method(1) == Method::FiniteDifference);
+  CHECK(relaid.element_ids(2).size() == 4);
+  CHECK(relaid.method(2) == Method::DiscontinuousGalerkin);
+  CHECK_THROWS_WITH(
+      (evolution::patches::PatchTable<2>{
+          domain.blocks(), refinement,
+          [&](const Element<2>& /*element*/) -> std::optional<Kind> {
+            return Kind{Method::DiscontinuousGalerkin, mesh_b};
+          },
+          std::nullopt, true, std::nullopt, 1, &table}),
+      Catch::Matchers::ContainsSubstring("without a patch in the layout"));
   const ElementId<2> dg_element{1, {{SegmentId{1, 0}, SegmentId{1, 1}}}};
   CHECK(table.location(dg_element)->patch == 2);
   for (size_t patch = 0; patch < 3; ++patch) {

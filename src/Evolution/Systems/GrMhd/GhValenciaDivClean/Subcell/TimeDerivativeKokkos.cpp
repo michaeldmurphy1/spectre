@@ -97,10 +97,13 @@ std::array<::fd::device::StridedVolumeView, dim> face_views(
                                  << " points, but the faces in direction " << d
                                  << " have " << face_extents.product());
     gsl::at(result, d) = ::fd::device::StridedVolumeView(
-        // The first face set in direction `d`
-        Kokkos::subview(faces.view(), Kokkos::ALL(), Kokkos::ALL(),
-                        d * number_of_elements)
-            .data(),
+        // The first face set in direction `d` (none in a patch without
+        // elements, whose kernels don't run)
+        number_of_elements == 0
+            ? faces.view().data()
+            : Kokkos::subview(faces.view(), Kokkos::ALL(), Kokkos::ALL(),
+                              d * number_of_elements)
+                  .data(),
         Kokkos::LayoutStride(
             number_of_elements, number_of_components * points_per_face_set,
             number_of_components, points_per_face_set, face_extents[2],

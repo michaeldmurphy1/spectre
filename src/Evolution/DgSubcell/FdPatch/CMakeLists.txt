@@ -12,6 +12,7 @@ spectre_target_headers(
   ActionsKokkos.hpp
   BoundaryMessagesKokkos.hpp
   CheckOptions.hpp
+  ConvertElementStateKokkos.hpp
   ElementBox.hpp
   FdPatchElementsKokkos.hpp
   GeometryKokkos.hpp

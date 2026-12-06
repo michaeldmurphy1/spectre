@@ -258,6 +258,7 @@
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Evolution/Patches/SlabSize.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ReassignElementsKokkos.hpp"
 #endif  // SPECTRE_KOKKOS and USE_FD_PATCHES
 
 /// \cond
@@ -1055,16 +1056,37 @@ struct GhValenciaDivCleanTemplateBase<
                              fd_patch_tag>,
                          Parallel::Actions::TerminatePhase>>,
           // The patches are rebuilt from the states of their elements
-          // (`VisitAndReturn(AdjustDomain)` in the phase changes)
+          // (`VisitAndReturn(EvaluateAmrCriteria)` and then
+          // `VisitAndReturn(AdjustDomain)` in the phase changes): first they
+          // deregister their elements from the observers and evaluate the
+          // troubled-cell indicator, then they move elements between them
+          // and register again
+          Parallel::PhaseActions<
+              Parallel::Phase::EvaluateAmrCriteria,
+              tmpl::list<
+                  evolution::patches::Actions::RegisterWithObservers<
+                      fd_patch_tag,
+                      observers::Actions::DeregisterContributorWithObserver>,
+                  evolution::patches::Actions::SendTroubledElements<
+                      grmhd::GhValenciaDivClean::patches::Actions::
+                          TroubledCellIndicator<
+                              ordered_list_of_primitive_recovery_schemes>>,
+                  evolution::patches::Actions::ReceiveTroubledElements<
+                      volume_dim>,
+                  Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::AdjustDomain,
               tmpl::list<
-                  evolution::patches::Actions::SendElementStates<fd_patch_tag>,
+                  evolution::patches::Actions::SendElementStates<
+                      fd_patch_tag, grmhd::GhValenciaDivClean::patches::
+                                        Actions::ReassignElements>,
                   evolution::patches::Actions::ReceiveElementStates<
                       volume_dim, fd_patch_tag,
                       grmhd::GhValenciaDivClean::patches::Actions::
                           RebuildFromElementStates<
                               ordered_list_of_primitive_recovery_schemes>>,
+                  evolution::patches::Actions::RegisterWithObservers<
+                      fd_patch_tag>,
                   Parallel::Actions::TerminatePhase>>,
           // The observers don't keep the registrations across checkpoints
           Parallel::PhaseActions<

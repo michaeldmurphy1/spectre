@@ -145,6 +145,11 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
   const auto& exec = Parallel::device_execution_space();
   // Report failures of the last substep before anything sees its state
   db::get<PatchTag>(*box).check_last_step(exec);
+  // A patch without elements (e.g. after elements moved to other patches)
+  // isn't registered for the events
+  if (db::get<PatchTag>(*box).patch_elements().element_ids().empty()) {
+    return;
+  }
 
   // The tensors of all events, each computed once
   std::vector<std::string> tensor_names{};

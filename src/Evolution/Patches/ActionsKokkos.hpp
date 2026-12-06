@@ -15,6 +15,7 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/InboxTags.hpp"
+#include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
@@ -91,8 +92,7 @@ struct SendBoundaryData {
           },
           make_not_null(&box));
     });
-    const auto& patch_table =
-        db::get<typename Metavariables::patch_table_tag>(box);
+    const auto& patch_table = current_patch_table<Metavariables>(box);
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
     auto& dg_proxy = Parallel::get_parallel_component<DgElementArray>(cache);

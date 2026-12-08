@@ -214,11 +214,32 @@ move from the `.cpp` file to a `.tpp` file that the same `.cpp` file includes.
 (With the nested `.tpp` files of `Fluxes.cpp`, `Sources.cpp`,
 `ConservativeFromPrimitive.cpp`, `StressEnergy.cpp` and `Constraints.cpp`
 included unconditionally, these took 3 s longer in total to compile in a Debug
-clang build, out of 34 s.) Kokkos builds pay for the inlining in the files with
-the kernels: the observables of the patch executable compile in 471 s with the
-`.tpp` files and in 90 s without them (Release, nvcc). So keep large sets of
-kernels in their own file, which compiles in parallel with the rest, as
-`DeviceObservablesKokkos.cpp` does.
+clang build, out of 34 s.)
+
+Kokkos builds pay for the inlining in the files with the kernels, and almost
+all of it is `ptxas` compiling very large kernels, whose time grows faster than
+their size. nvcc's `--time <file>` measures the time of each compilation phase
+and `--fdevice-time-trace <file>` that of each kernel (open it in
+`chrome://tracing` or Perfetto); give them through `NVCC_APPEND_FLAGS` (see
+below). For example, `DeviceObservablesKokkos.cpp` of the patch executable
+compiled in 186 s with the `.tpp` files of all its compute tags and in 75 s
+without them (Release, sm_80, x86, Dec 2026; 471 s and 90 s on Vista, sm_90).
+The host compiler and nvcc's front end took the same time in both. `ptxas`
+took 105 s instead of 5 s, and 100 s of that were the kernels of three compute
+tags: the GH F constraint (51 s), two-index constraint (40 s) and constraint
+energy (9 s). The other ~30 kernels took less than 0.5 s together. Editing a
+`.tpp` file recompiles the files that include it, so such a file costs its
+whole compile time whenever any of its `.tpp` files changes. So:
+
+- Keep large sets of kernels in their own file, which compiles in parallel
+  with the rest, as `DeviceObservablesKokkos.cpp` does.
+- Inline small or hot functions, and call large and rarely run ones. To call a
+  function of a `.tpp` file that the file includes for other functions,
+  declare its explicit instantiation `extern template`.
+  `DeviceObservablesKokkos.cpp` does this for the three constraints above,
+  which brings it down to 75 s. Their observations are slower than inlined
+  (by how much wasn't measured; see the calls into other files below), so
+  remove the declarations if they are observed often.
 
 The alternative, device link-time optimization (nvcc `-dlto`), inlines across
 files at link time. It was measured on the 512-element TOV star in a single FD
@@ -242,8 +263,17 @@ the `.tpp` files were kept:
   some kernels worse (the GH `MetricKernel`, 969 to 1317 µs).
 - `-dlto` compiles all device code of the executable at the link: about
   1000 s instead of 84 s for every link of the patch executable, with up to
-  44 GB of memory. nvcc_wrapper doesn't pass `-dlto` on, so it has to be given
-  to nvcc through `NVCC_APPEND_FLAGS`.
+  44 GB of memory. (The 1000 s weren't measured alone: a build that also
+  recompiled the executable's main file took 2159 s, of which compiling that
+  file took 1147 s.) nvcc_wrapper doesn't pass `-dlto` on, so it has to be
+  given to nvcc through `NVCC_APPEND_FLAGS`.
+
+So `-dlto` doesn't save the work of inlining, it moves it: from the files with
+kernels, which compile in parallel and only when they or their `.tpp` files
+change, to the link, which runs alone after every change to any file of the
+executable. It also inlines everything, while with `.tpp` files each file
+chooses what to inline (see `extern template` above). That is why SpECTRE uses
+`.tpp` files.
 
 `-dlto` is still useful to find calls into other files: compare the registers
 and stack of the kernels (`cuobjdump -res-usage`) of a `-dlto` build with a

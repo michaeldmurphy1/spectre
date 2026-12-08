@@ -23,6 +23,65 @@
 #include "PointwiseFunctions/Hydro/MassWeightedFluidItems.tpp"
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
+// The kernels call these large and rarely observed constraints instead of
+// inlining them: inlined, their kernels took 100 s of ptxas (sm_80) instead of
+// less than 1 s. Remove these declarations if they are observed often (see
+// "Definitions that kernels call" in GpuSupport.md).
+extern template void gh::two_index_constraint(
+    gsl::not_null<tnsr::ia<double, 3, Frame::Inertial>*> constraint,
+    const tnsr::ab<double, 3, Frame::Inertial>& spacetime_d_gauge_function,
+    const tnsr::a<double, 3, Frame::Inertial>& spacetime_normal_one_form,
+    const tnsr::A<double, 3, Frame::Inertial>& spacetime_normal_vector,
+    const tnsr::II<double, 3, Frame::Inertial>& inverse_spatial_metric,
+    const tnsr::AA<double, 3, Frame::Inertial>& inverse_spacetime_metric,
+    const tnsr::aa<double, 3, Frame::Inertial>& pi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& phi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& d_pi,
+    const tnsr::ijaa<double, 3, Frame::Inertial>& d_phi,
+    const Scalar<double>& gamma2,
+    const tnsr::iaa<double, 3, Frame::Inertial>& three_index_constraint);
+extern template void gh::f_constraint(
+    gsl::not_null<tnsr::a<double, 3, Frame::Inertial>*> constraint,
+    const tnsr::a<double, 3, Frame::Inertial>& gauge_function,
+    const tnsr::ab<double, 3, Frame::Inertial>& spacetime_d_gauge_function,
+    const tnsr::a<double, 3, Frame::Inertial>& spacetime_normal_one_form,
+    const tnsr::A<double, 3, Frame::Inertial>& spacetime_normal_vector,
+    const tnsr::II<double, 3, Frame::Inertial>& inverse_spatial_metric,
+    const tnsr::AA<double, 3, Frame::Inertial>& inverse_spacetime_metric,
+    const tnsr::aa<double, 3, Frame::Inertial>& pi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& phi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& d_pi,
+    const tnsr::ijaa<double, 3, Frame::Inertial>& d_phi,
+    const Scalar<double>& gamma2,
+    const tnsr::iaa<double, 3, Frame::Inertial>& three_index_constraint);
+extern template void gh::f_constraint(
+    gsl::not_null<tnsr::a<double, 3, Frame::Inertial>*> constraint,
+    const tnsr::a<double, 3, Frame::Inertial>& gauge_function,
+    const tnsr::ab<double, 3, Frame::Inertial>& spacetime_d_gauge_function,
+    const tnsr::a<double, 3, Frame::Inertial>& spacetime_normal_one_form,
+    const tnsr::A<double, 3, Frame::Inertial>& spacetime_normal_vector,
+    const tnsr::II<double, 3, Frame::Inertial>& inverse_spatial_metric,
+    const tnsr::AA<double, 3, Frame::Inertial>& inverse_spacetime_metric,
+    const tnsr::aa<double, 3, Frame::Inertial>& pi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& phi,
+    const tnsr::iaa<double, 3, Frame::Inertial>& d_pi,
+    const tnsr::ijaa<double, 3, Frame::Inertial>& d_phi,
+    const Scalar<double>& gamma2,
+    const tnsr::iaa<double, 3, Frame::Inertial>& three_index_constraint,
+    const tnsr::aa<double, 3, Frame::Inertial>& trace_reversed_stress_energy);
+extern template void gh::constraint_energy(
+    gsl::not_null<Scalar<double>*> energy,
+    const tnsr::a<double, 3, Frame::Inertial>& gauge_constraint,
+    const tnsr::a<double, 3, Frame::Inertial>& f_constraint,
+    const tnsr::ia<double, 3, Frame::Inertial>& two_index_constraint,
+    const tnsr::iaa<double, 3, Frame::Inertial>& three_index_constraint,
+    const tnsr::iaa<double, 3, Frame::Inertial>& four_index_constraint,
+    const tnsr::II<double, 3, Frame::Inertial>& inverse_spatial_metric,
+    const Scalar<double>& spatial_metric_determinant,
+    double gauge_constraint_multiplier, double two_index_constraint_multiplier,
+    double three_index_constraint_multiplier,
+    double four_index_constraint_multiplier);
+
 namespace {
 using metavariables = EvolutionMetavarsWithFdPatches<
     USE_CONTROL_SYSTEMS, USE_PARAMETRIZED_DELEPTONIZATION, BondiSachs>;

@@ -279,6 +279,7 @@ ShellFilterPieces shell_filter_pieces() {
 }
 
 evolution::dg::dg_patch::DeviceShellFilter make_device_shell_filter(
+    const Kokkos::DefaultExecutionSpace& exec,
     const Filters::SphericalShell<FilterTags>& filter, const Mesh<3>& mesh,
     const std::vector<Direction<3>>& face_directions, std::vector<size_t> slots,
     const size_t number_of_elements) {
@@ -330,13 +331,14 @@ evolution::dg::dg_patch::DeviceShellFilter make_device_shell_filter(
       value = distribution(generator);
     }
     const Kokkos::View<double***, Kokkos::LayoutLeft> device_values{
-        "make_device_shell_filter values", number_of_points,
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "make_device_shell_filter values"),
+        number_of_points,
         Variables<FilterTags>::number_of_independent_components, 1};
     const auto host_values = Kokkos::create_mirror_view(device_values);
     for (size_t i = 0; i < data.size(); ++i) {
       host_values(i % number_of_points, i / number_of_points, 0) = data[i];
     }
-    const Kokkos::DefaultExecutionSpace exec{};
     Kokkos::deep_copy(exec, device_values, host_values);
     checked.apply(exec, device_values, std::nullopt);
     Kokkos::deep_copy(exec, host_values, device_values);

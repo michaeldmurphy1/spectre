@@ -48,7 +48,7 @@ ShellFilterPieces shell_filter_pieces();
 /*!
  * \brief The `filter` on the device for the elements in the `slots` of a DG
  * patch with `number_of_elements` and the `mesh`, whose faces are in the
- * `face_directions`.
+ * `face_directions`, checked in `exec`.
  *
  * \details Only the parts that the filter applies (volume or faces, in any
  * substep or step) are set up. Each is checked against the host filter on
@@ -56,6 +56,7 @@ ShellFilterPieces shell_filter_pieces();
  * device; an ERROR if they differ beyond roundoff.
  */
 evolution::dg::dg_patch::DeviceShellFilter make_device_shell_filter(
+    const Kokkos::DefaultExecutionSpace& exec,
     const Filters::SphericalShell<
         typename fd_patch::System::variables_tag::tags_list>& filter,
     const Mesh<3>& mesh, const std::vector<Direction<3>>& face_directions,

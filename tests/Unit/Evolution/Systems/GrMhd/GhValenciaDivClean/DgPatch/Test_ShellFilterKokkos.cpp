@@ -208,9 +208,10 @@ void test_shell_filter(const bool moving) {
   const std::vector<size_t> slots{0, 2};
   const Filter filter{2,    16,           8,           true, std::nullopt, true,
                       true, std::nullopt, std::nullopt};
+  const Kokkos::DefaultExecutionSpace exec{};
   auto device_filter =
       grmhd::GhValenciaDivClean::dg_patch::make_device_shell_filter(
-          filter, mesh, face_directions, slots, number_of_elements);
+          exec, filter, mesh, face_directions, slots, number_of_elements);
   CHECK(device_filter.slots() == slots);
   CHECK(device_filter.filters_volume(false));
   CHECK(device_filter.filters_faces(false));

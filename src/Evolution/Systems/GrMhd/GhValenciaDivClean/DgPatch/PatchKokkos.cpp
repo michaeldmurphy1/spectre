@@ -177,8 +177,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
             dynamic_cast<const Filters::SphericalShell<FilterTags>*>(filter);
         shell != nullptr) {
       shell_filters_.push_back(make_device_shell_filter(
-          *shell, mesh, patch_elements_.face_directions(), std::move(slots),
-          number_of_elements));
+          exec, *shell, mesh, patch_elements_.face_directions(),
+          std::move(slots), number_of_elements));
     } else {
       filters_.push_back(evolution::dg::dg_patch::make_device_filter(
           *filter, mesh, patch_elements_.face_directions(), std::move(slots),

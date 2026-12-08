@@ -236,6 +236,12 @@ typename EventType::integrals_type volume_integrals_on_device(
   const auto& exec = Parallel::device_execution_space();
   // Report failures of the last substep before anything sees its state
   db::get<PatchTag>(*box).check_last_step(exec);
+  typename EventType::integrals_type result{};
+  // A patch without elements (e.g. after elements moved to other patches)
+  // still contributes to the reduction over the patches, with zero integrals
+  if (db::get<PatchTag>(*box).patch_elements().element_ids().empty()) {
+    return result;
+  }
   const double time = db::get<::Tags::Time>(*box);
   using Sources = typename PatchTag::type::device_observable_sources;
   const Sources sources = with_state<PatchTag>(*box, [&](const auto&... state) {
@@ -255,7 +261,6 @@ typename EventType::integrals_type volume_integrals_on_device(
   const device_compute::DeviceNormStatistics observables =
       device_compute::device_norm_statistics<Metavariables>(exec, sources,
                                                             tensor_names);
-  typename EventType::integrals_type result{};
   [&]<size_t... Is>(std::index_sequence<Is...> /*meta*/) {
     const auto sum_over_elements = [&](auto& integrals, const size_t tensor) {
       const size_t first_column = observables.tensors[tensor].first_component;

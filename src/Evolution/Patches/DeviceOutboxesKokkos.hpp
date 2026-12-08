@@ -53,6 +53,11 @@ void publish_device_outbox(size_t patch, const std::string& name,
 /// error if it hasn't published one, e.g. because it isn't constructed yet.
 DeviceOutbox published_device_outbox(size_t patch, const std::string& name);
 
+/// Remove the outboxes that the `patch` published in this process, e.g. before
+/// it is built again with other elements (which publishes the outboxes it
+/// has then), so that no patch reads an outbox it no longer writes
+void withdraw_device_outboxes(size_t patch);
+
 /*!
  * \brief Copies of blocks of contiguous values from one array in device memory
  * into another, in one kernel.

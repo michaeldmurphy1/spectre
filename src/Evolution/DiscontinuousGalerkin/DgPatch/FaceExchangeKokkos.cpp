@@ -63,6 +63,11 @@ class Registry {
     return it->second;
   }
 
+  void withdraw(const size_t patch) {
+    const std::scoped_lock lock{mutex_};
+    patches_.erase(patch);
+  }
+
   void clear() {
     const std::scoped_lock lock{mutex_};
     patches_.clear();
@@ -283,6 +288,10 @@ void DeviceFaceExchange::gather(
           exterior(f, c, elements(j)) = outbox(points(f, j), c, sources(j));
         });
   }
+}
+
+void withdraw_published_faces(const size_t patch) {
+  Registry::instance().withdraw(patch);
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

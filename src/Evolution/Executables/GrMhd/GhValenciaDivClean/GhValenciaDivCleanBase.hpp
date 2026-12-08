@@ -744,6 +744,19 @@ struct GhValenciaDivCleanTemplateBase<
   using dg_registration_list =
       tmpl::list<observers::Actions::RegisterEventsWithObservers>;
 
+#if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
+  // The patches set their initial data when they are initialized, and may be
+  // rebuilt from it (`EvaluateAmrCriteria` and `AdjustDomain`, see
+  // `evolution::patches::Actions::FinishRepatch`)
+  static constexpr auto default_phase_order = std::array<Parallel::Phase, 7>{
+      { Parallel::Phase::Initialization,
+        Parallel::Phase::Register,
+        Parallel::Phase::EvaluateAmrCriteria,
+        Parallel::Phase::AdjustDomain,
+        Parallel::Phase::InitializeTimeStepperHistory,
+        Parallel::Phase::Evolve,
+        Parallel::Phase::Exit }};
+#else
   static constexpr auto default_phase_order = std::array<Parallel::Phase, 8>{
       {Parallel::Phase::Initialization,
        Parallel::Phase::RegisterWithElementDataReader,
@@ -751,6 +764,7 @@ struct GhValenciaDivCleanTemplateBase<
        Parallel::Phase::InitializeInitialDataDependentQuantities,
        Parallel::Phase::InitializeTimeStepperHistory, Parallel::Phase::Evolve,
        Parallel::Phase::Exit}};
+#endif
 
   struct SubcellOptions {
     using evolved_vars_tags = typename system::variables_tag::tags_list;
@@ -1019,6 +1033,9 @@ struct GhValenciaDivCleanTemplateBase<
   // `grmhd::GhValenciaDivClean::dg_patch::Patch`)
   using patch_tag = grmhd::GhValenciaDivClean::patches::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
+  using repatching_policy =
+      grmhd::GhValenciaDivClean::patches::Actions::Repatching<
+          ordered_list_of_primitive_recovery_schemes>;
   using patch_step_actions = tmpl::list<
       evolution::patches::Actions::SendBoundaryData<patch_tag>,
       evolution::patches::Actions::ReceiveBoundaryData<volume_dim, patch_tag>,
@@ -1070,29 +1087,28 @@ struct GhValenciaDivCleanTemplateBase<
           Parallel::PhaseActions<
               Parallel::Phase::EvaluateAmrCriteria,
               tmpl::list<
-                  evolution::patches::Actions::RegisterWithObservers<
-                      patch_tag,
-                      observers::Actions::DeregisterContributorWithObserver>,
                   evolution::patches::Actions::SendTroubledElements<
-                      grmhd::GhValenciaDivClean::patches::Actions::
-                          TroubledCellIndicator<
-                              ordered_list_of_primitive_recovery_schemes>>,
+                      repatching_policy>,
                   evolution::patches::Actions::ReceiveTroubledElements<
-                      volume_dim>,
+                      volume_dim, repatching_policy>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          patch_tag, observers::Actions::
+                                         DeregisterContributorWithObserver>>,
                   Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::AdjustDomain,
               tmpl::list<
-                  evolution::patches::Actions::SendElementStates<
-                      patch_tag, grmhd::GhValenciaDivClean::patches::
-                                        Actions::ReassignElements>,
+                  evolution::patches::Actions::SendElementStates<patch_tag>,
                   evolution::patches::Actions::ReceiveElementStates<
                       volume_dim, patch_tag,
                       grmhd::GhValenciaDivClean::patches::Actions::
                           RebuildFromElementStates<
                               ordered_list_of_primitive_recovery_schemes>>,
-                  evolution::patches::Actions::RegisterWithObservers<
-                      patch_tag>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          patch_tag>>,
+                  evolution::patches::Actions::FinishRepatch<repatching_policy>,
                   Parallel::Actions::TerminatePhase>>,
           // The observers don't keep the registrations across checkpoints
           Parallel::PhaseActions<

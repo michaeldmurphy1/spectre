@@ -116,5 +116,9 @@ class DeviceFaceExchange {
   std::vector<Gather> gathers_{};
   bool gathers_built_ = false;
 };
+
+/// Remove the outboxes that the `patch` published in this process (see
+/// `DeviceFaceExchange`), e.g. before it is built again with other elements
+void withdraw_published_faces(size_t patch);
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

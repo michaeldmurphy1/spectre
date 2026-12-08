@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -22,6 +24,7 @@
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "DataStructures/Tensor/EagerMath/DeterminantAndInverse.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Block.hpp"
@@ -41,10 +44,12 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
+#include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -62,6 +67,8 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/Tag.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservatives.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservative.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservativeOptions.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
 #include "Evolution/TypeTraits.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphere.hpp"
@@ -81,7 +88,9 @@
 #include "Parallel/Printf/Printf.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
+#include "PointwiseFunctions/GeneralRelativity/SpatialMetric.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
+#include "PointwiseFunctions/Hydro/EquationsOfState/EquationOfState.hpp"
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
@@ -132,6 +141,16 @@ struct Patch : db::SimpleTag {
 /// `Parallel::ResourceInfo` that placed the patches.
 struct PatchProcs : db::SimpleTag {
   using type = std::vector<size_t>;
+};
+
+/// For each element that may use subcell and is in an FD patch, the slab at
+/// which it went to FD and the troubled-cell decision it has since (nonzero if
+/// the indicator marked it, zero if it is FD as a neighbor of a troubled
+/// element), as an element on the host keeps its `TciDecision` until it
+/// evaluates the indicator on the FD grid again (see
+/// `Actions::ReassignElements`). The same in every patch.
+struct FdElementDecisions : db::SimpleTag {
+  using type = std::unordered_map<ElementId<3>, std::pair<int64_t, int>>;
 };
 }  // namespace Tags
 
@@ -236,6 +255,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
                    << ". Restarts from checkpoints must use the same "
                       "processors and nodes.");
   }
+  // The outboxes of the patch's previous build (see `RebuildFromElementStates`)
+  // go: the new patch publishes the ones it has. The other patches read them
+  // when they first exchange data, after all patches are built.
+  evolution::patches::withdraw_device_outboxes(patch);
+  evolution::dg::dg_patch::withdraw_published_faces(patch);
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
@@ -288,6 +312,125 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       damping_functions,
       db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation,
       local_patches(procs, cache)}};
+}
+
+// Recovers the primitive variables of an element that changed between DG and
+// FD (see `RebuildFromElementStates`) from its converted conserved variables,
+// with the converted pressure as the initial guess, as an element on the host
+// does after it switches (`subcell::ResizeAndComputePrims`,
+// `subcell::PrimsAfterRollback`)
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void recover_primitives(
+    const gsl::not_null<evolution::patches::ElementState<3>*> state,
+    const size_t number_of_grid_points,
+    const EquationsOfState::EquationOfState<true, 3>& eos,
+    const ValenciaDivClean::PrimitiveFromConservativeOptions& options) {
+  using EvolvedVariables = typename System::variables_tag::type;
+  using PrimitiveVariables = typename System::primitive_variables_tag::type;
+  auto& evolved_data = state->state.at(0);
+  auto& primitive_data = state->state.at(1);
+  if (evolved_data.size() !=
+          number_of_grid_points *
+              EvolvedVariables::number_of_independent_components or
+      primitive_data.size() !=
+          number_of_grid_points *
+              PrimitiveVariables::number_of_independent_components) {
+    ERROR("The state of the element " << state->id << " doesn't have "
+                                      << number_of_grid_points
+                                      << " grid points");
+  }
+  // Non-owning views of the data
+  const EvolvedVariables vars(evolved_data.data(), evolved_data.size());
+  PrimitiveVariables prims(primitive_data.data(), primitive_data.size());
+  const auto spatial_metric =
+      gr::spatial_metric(get<gr::Tags::SpacetimeMetric<DataVector, 3>>(vars));
+  const auto [det_spatial_metric, inverse_spatial_metric] =
+      determinant_and_inverse(spatial_metric);
+  const Scalar<DataVector> sqrt_det_spatial_metric{
+      sqrt(get(det_spatial_metric))};
+  ValenciaDivClean::PrimitiveFromConservative<
+      OrderedListOfPrimitiveRecoverySchemes>::
+      template apply<true>(
+          make_not_null(&get<hydro::Tags::RestMassDensity<DataVector>>(prims)),
+          make_not_null(&get<hydro::Tags::ElectronFraction<DataVector>>(prims)),
+          make_not_null(
+              &get<hydro::Tags::SpecificInternalEnergy<DataVector>>(prims)),
+          make_not_null(
+              &get<hydro::Tags::SpatialVelocity<DataVector, 3>>(prims)),
+          make_not_null(&get<hydro::Tags::MagneticField<DataVector, 3>>(prims)),
+          make_not_null(
+              &get<hydro::Tags::DivergenceCleaningField<DataVector>>(prims)),
+          make_not_null(&get<hydro::Tags::LorentzFactor<DataVector>>(prims)),
+          make_not_null(&get<hydro::Tags::Pressure<DataVector>>(prims)),
+          make_not_null(&get<hydro::Tags::Temperature<DataVector>>(prims)),
+          get<ValenciaDivClean::Tags::TildeD>(vars),
+          get<ValenciaDivClean::Tags::TildeYe>(vars),
+          get<ValenciaDivClean::Tags::TildeTau>(vars),
+          get<ValenciaDivClean::Tags::TildeS<>>(vars),
+          get<ValenciaDivClean::Tags::TildeB<>>(vars),
+          get<ValenciaDivClean::Tags::TildePhi>(vars), spatial_metric,
+          inverse_spatial_metric, sqrt_det_spatial_metric, eos, options);
+}
+
+// Whether the elements that may use subcell start on DG (with the initial data
+// on the DG grid), to be rebuilt into FD patches as the troubled-cell
+// indicator decides before the evolution (a prototype, see
+// `Actions::Repatching`): with the environment variable
+// `SPECTRE_REPATCH_START_ON_DG`. This saves the memory of starting them all on
+// FD, but unlike the elements on the host they don't start from the initial
+// data on the FD grid.
+inline bool starts_on_dg() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  return std::getenv("SPECTRE_REPATCH_START_ON_DG") != nullptr;
+}
+
+// Whether the patches are rebuilt as the troubled-cell indicator decides
+// before the evolution (a prototype, see `Actions::Repatching`): with the
+// environment variable `SPECTRE_REPATCH_INITIAL`, the elements that may use
+// subcell start on FD and those that the indicator doesn't mark (or their
+// neighbors) move to DG, as the elements on the host do initially (see
+// `evolution::dg::subcell::Actions::SetInitialGridFromTciData`), or if they
+// start on DG (see `starts_on_dg()`)
+inline bool repatches_initially() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  return std::getenv("SPECTRE_REPATCH_INITIAL") != nullptr or starts_on_dg();
+}
+
+// The patch table at the start: the `initial_table` (with the elements that
+// may use subcell in FD patches), or with them on DG as far as DG patches
+// support them (see `evolution::dg::subcell::fd_patch::reassign`) if they
+// start on DG (see `starts_on_dg()`)
+inline evolution::patches::PatchTable<3> starting_table(
+    const evolution::patches::PatchTable<3>& initial_table,
+    const Domain<3>& domain,
+    const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+    const bool print) {
+  if (not starts_on_dg()) {
+    return initial_table;
+  }
+  std::unordered_set<ElementId<3>> dg_elements{};
+  for (size_t patch = 0; patch < initial_table.number_of_patches(); ++patch) {
+    if (initial_table.method(patch) ==
+        evolution::patches::Method::FiniteDifference) {
+      dg_elements.insert(initial_table.element_ids(patch).begin(),
+                         initial_table.element_ids(patch).end());
+    }
+  }
+  auto result = evolution::dg::subcell::fd_patch::reassign(
+      initial_table, domain.blocks(), initial_refinement_levels, dg_elements);
+  if (print) {
+    size_t on_dg = 0;
+    for (const auto& id : dg_elements) {
+      on_dg += result.method(result.location(id)->patch) ==
+                       evolution::patches::Method::DiscontinuousGalerkin
+                   ? 1
+                   : 0;
+    }
+    Parallel::printf(
+        "Starting on DG: %zu of the %zu elements that may use subcell\n", on_dg,
+        dg_elements.size());
+  }
+  return result;
 }
 
 // Prints the kind, size, cost, partition and place of the patch, with the
@@ -601,7 +744,12 @@ struct InitializePatch {
       evolution::patches::initial_patch_tags<patch_tag, history_tag>,
       Tags::PatchProcs, evolution::patches::Tags::CurrentPatchTable<3>,
       evolution::patches::Tags::NextPatchTable<3>,
-      evolution::patches::Tags::TroubledElements<3>>;
+      evolution::patches::Tags::TroubledElements<3>,
+      evolution::patches::Tags::PatchesChange,
+      evolution::patches::Tags::NumberOfRepatches,
+      evolution::patches::Tags::RepatchTiming,
+      evolution::patches::Tags::OwnElementStates<3>,
+      evolution::patches::Tags::RepatchPending, Tags::FdElementDecisions>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
@@ -644,12 +792,25 @@ struct InitializePatch {
           *patch_procs = std::move(procs);
         },
         make_not_null(&box));
-    db::mutate<evolution::patches::Tags::CurrentPatchTable<3>>(
-        [](const auto current_table, const auto& initial_table) {
-          *current_table = initial_table;
+    db::mutate<evolution::patches::Tags::CurrentPatchTable<3>,
+               evolution::patches::Tags::PatchesChange,
+               evolution::patches::Tags::NumberOfRepatches,
+               evolution::patches::Tags::RepatchPending>(
+        [&cache, &array_index](
+            const auto current_table, const gsl::not_null<bool*> patches_change,
+            const gsl::not_null<size_t*> number_of_repatches,
+            const gsl::not_null<bool*> repatch_pending,
+            const auto& initial_table, const auto& refinement) {
+          *current_table = detail::starting_table(
+              initial_table, Parallel::get<domain::Tags::Domain<3>>(cache),
+              refinement, array_index == 0);
+          *patches_change = false;
+          *number_of_repatches = 0;
+          *repatch_pending = false;
         },
         make_not_null(&box),
-        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box));
+        db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box),
+        db::get<domain::Tags::InitialRefinementLevels<3>>(box));
     const auto& patch_table =
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
     detail::print_patch(patch_table, cache, array_index);
@@ -710,6 +871,12 @@ struct RebuildPatch {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (db::get<evolution::patches::Tags::RepatchPending>(box)) {
+      ERROR("Patch " << array_index
+                     << " restarts from a checkpoint written between "
+                        "EvaluateAmrCriteria and AdjustDomain, i.e. while the "
+                        "patches were being rebuilt, which isn't supported.");
+    }
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index,
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box));
@@ -744,19 +911,39 @@ struct RebuildFromElementStates {
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
     const auto& new_table =
         db::get<evolution::patches::Tags::NextPatchTable<3>>(box);
+    double start = sys::wall_time();
     // The elements that change between DG and FD
     const auto reconstruction_method =
         db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box)
             .reconstruction_method();
+    const size_t number_of_grid_points =
+        evolution::patches::PatchTable<3>::number_of_points(
+            {new_table.method(patch), new_table.dg_mesh(patch)});
     for (auto& message : received) {
       for (auto& element : message.elements) {
+        const auto old_method =
+            old_table.method(old_table.location(element.id)->patch);
+        if (old_method == new_table.method(patch)) {
+          continue;
+        }
         evolution::dg::subcell::fd_patch::convert_element_state(
-            make_not_null(&element), message.history_bookkeeping,
-            old_table.method(old_table.location(element.id)->patch),
+            make_not_null(&element), message.history_bookkeeping, old_method,
             new_table.method(patch), new_table.dg_mesh(patch),
             reconstruction_method);
+        detail::recover_primitives<OrderedListOfPrimitiveRecoverySchemes>(
+            make_not_null(&element), number_of_grid_points,
+            db::get<hydro::Tags::GrmhdEquationOfState>(box),
+            db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(
+                box));
       }
     }
+    evolution::patches::add_repatch_timing(make_not_null(&box), "convert",
+                                           start);
+    start = sys::wall_time();
+    // The old patch goes first, so that the two don't take memory at once
+    db::mutate<patch_tag>(
+        [](const auto patch_ptr) { *patch_ptr = typename patch_tag::type{}; },
+        make_not_null(&box));
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index, new_table);
     db::mutate<patch_tag>(
@@ -764,6 +951,8 @@ struct RebuildFromElementStates {
           *patch_ptr = std::move(new_patch);
         },
         make_not_null(&box));
+    evolution::patches::add_repatch_timing(make_not_null(&box), "build", start);
+    start = sys::wall_time();
     [&]<typename... StateTags>(tmpl::list<StateTags...> /*meta*/) {
       db::mutate<evolution::patches::history_tag<DbTagsList>, StateTags...>(
           [&](const auto history, const auto... state) {
@@ -776,6 +965,8 @@ struct RebuildFromElementStates {
           },
           make_not_null(&box));
     }(evolution::patches::state_tags<patch_tag>{});
+    evolution::patches::add_repatch_timing(make_not_null(&box), "import",
+                                           start);
     db::mutate<evolution::patches::Tags::CurrentPatchTable<3>>(
         [](const auto current_table, const auto& next_table) {
           *current_table = next_table;
@@ -804,13 +995,13 @@ struct ToggleFdElementsOutsideRadius {
         db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
     const auto& current_table =
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     const char* const radius_text =
+        // NOLINTNEXTLINE(concurrency-mt-unsafe)
         std::getenv("SPECTRE_REPATCH_TOGGLE_RADIUS");
     if (radius_text == nullptr) {
       return current_table;
     }
-    const double radius = std::atof(radius_text);
+    const double radius = std::strtod(radius_text, nullptr);
     const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
     const auto& refinement =
         db::get<domain::Tags::InitialRefinementLevels<3>>(box);

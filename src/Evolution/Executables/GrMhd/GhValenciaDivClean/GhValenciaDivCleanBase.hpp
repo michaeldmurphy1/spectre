@@ -723,6 +723,21 @@ struct GhValenciaDivCleanTemplateBase<
   using dg_registration_list =
       tmpl::list<observers::Actions::RegisterEventsWithObservers>;
 
+#if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES)
+  // The patches may be rebuilt from the initial data (`EvaluateAmrCriteria`
+  // and `AdjustDomain`, see `evolution::patches::Actions::FinishRepatch`)
+  static constexpr auto default_phase_order = std::array<Parallel::Phase, 10>{
+      { Parallel::Phase::Initialization,
+        Parallel::Phase::RegisterWithElementDataReader,
+        Parallel::Phase::Register,
+        Parallel::Phase::ImportInitialData,
+        Parallel::Phase::InitializeInitialDataDependentQuantities,
+        Parallel::Phase::EvaluateAmrCriteria,
+        Parallel::Phase::AdjustDomain,
+        Parallel::Phase::InitializeTimeStepperHistory,
+        Parallel::Phase::Evolve,
+        Parallel::Phase::Exit }};
+#else
   static constexpr auto default_phase_order = std::array<Parallel::Phase, 8>{
       {Parallel::Phase::Initialization,
        Parallel::Phase::RegisterWithElementDataReader,
@@ -730,6 +745,7 @@ struct GhValenciaDivCleanTemplateBase<
        Parallel::Phase::InitializeInitialDataDependentQuantities,
        Parallel::Phase::InitializeTimeStepperHistory, Parallel::Phase::Evolve,
        Parallel::Phase::Exit}};
+#endif
 
   struct SubcellOptions {
     using evolved_vars_tags = typename system::variables_tag::tags_list;
@@ -999,6 +1015,9 @@ struct GhValenciaDivCleanTemplateBase<
   // `grmhd::GhValenciaDivClean::dg_patch::Patch`)
   using fd_patch_tag = grmhd::GhValenciaDivClean::patches::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
+  using repatching_policy =
+      grmhd::GhValenciaDivClean::patches::Actions::Repatching<
+          ordered_list_of_primitive_recovery_schemes>;
   using fd_patch_step_actions = tmpl::list<
       evolution::patches::Actions::SendBoundaryData<fd_patch_tag,
                                                     dg_element_array_component>,
@@ -1056,38 +1075,39 @@ struct GhValenciaDivCleanTemplateBase<
               tmpl::list<evolution::patches::Actions::RegisterWithObservers<
                              fd_patch_tag>,
                          Parallel::Actions::TerminatePhase>>,
-          // The patches are rebuilt from the states of their elements
-          // (`VisitAndReturn(EvaluateAmrCriteria)` and then
-          // `VisitAndReturn(AdjustDomain)` in the phase changes): first they
-          // deregister their elements from the observers and evaluate the
-          // troubled-cell indicator, then they move elements between them
-          // and register again
+          // The patches are rebuilt from the states of their elements, once
+          // before the evolution (in the default phase order) and with
+          // `VisitAndReturn(EvaluateAmrCriteria)` and then
+          // `VisitAndReturn(AdjustDomain)` in the phase changes: first they
+          // evaluate the troubled-cell indicator and compute the new patch
+          // table, and deregister their elements from the observers if
+          // elements move, then they move elements between them and register
+          // again
           Parallel::PhaseActions<
               Parallel::Phase::EvaluateAmrCriteria,
               tmpl::list<
-                  evolution::patches::Actions::RegisterWithObservers<
-                      fd_patch_tag,
-                      observers::Actions::DeregisterContributorWithObserver>,
                   evolution::patches::Actions::SendTroubledElements<
-                      grmhd::GhValenciaDivClean::patches::Actions::
-                          TroubledCellIndicator<
-                              ordered_list_of_primitive_recovery_schemes>>,
+                      repatching_policy>,
                   evolution::patches::Actions::ReceiveTroubledElements<
-                      volume_dim>,
+                      volume_dim, repatching_policy>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          fd_patch_tag, observers::Actions::
+                                            DeregisterContributorWithObserver>>,
                   Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::AdjustDomain,
               tmpl::list<
-                  evolution::patches::Actions::SendElementStates<
-                      fd_patch_tag, grmhd::GhValenciaDivClean::patches::
-                                        Actions::ReassignElements>,
+                  evolution::patches::Actions::SendElementStates<fd_patch_tag>,
                   evolution::patches::Actions::ReceiveElementStates<
                       volume_dim, fd_patch_tag,
                       grmhd::GhValenciaDivClean::patches::Actions::
                           RebuildFromElementStates<
                               ordered_list_of_primitive_recovery_schemes>>,
-                  evolution::patches::Actions::RegisterWithObservers<
-                      fd_patch_tag>,
+                  evolution::patches::Actions::IfPatchesChange<
+                      evolution::patches::Actions::RegisterWithObservers<
+                          fd_patch_tag>>,
+                  evolution::patches::Actions::FinishRepatch<repatching_policy>,
                   Parallel::Actions::TerminatePhase>>,
           // The observers don't keep the registrations across checkpoints
           Parallel::PhaseActions<

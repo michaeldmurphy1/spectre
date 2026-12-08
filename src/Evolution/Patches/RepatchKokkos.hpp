@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
@@ -23,12 +24,12 @@
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
-#include "Time/Tags/TimeStepId.hpp"
-#include "Time/TimeStepId.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/System/ParallelInfo.hpp"
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -36,10 +37,10 @@ namespace evolution::patches {
 namespace Tags {
 /// The inbox of a patch for the states of the elements that patches send it
 /// when the patches are rebuilt (see `Actions::SendElementStates`), keyed by
-/// `TimeStepId`
+/// the number of the rebuild (`Tags::NumberOfRepatches`)
 template <size_t Dim>
 struct ElementStatesInbox {
-  using temporal_id = TimeStepId;
+  using temporal_id = size_t;
   using stored_type = ElementStates<Dim>;
   using type = std::map<temporal_id, std::vector<stored_type>>;
 
@@ -56,7 +57,7 @@ struct ElementStatesInbox {
     const std::string pad(padding_size, ' ');
     ss << pad << "ElementStatesInbox:\n";
     for (const auto& [temporal_id_of_data, messages] : inbox) {
-      ss << pad << " Temporal id: " << temporal_id_of_data << "\n";
+      ss << pad << " Rebuild: " << temporal_id_of_data << "\n";
       for (const auto& message : messages) {
         ss << pad << "  From patch " << message.source_patch << ": "
            << message.elements.size() << " elements\n";
@@ -68,11 +69,11 @@ struct ElementStatesInbox {
 
 /// The inbox of a patch for the elements that the troubled-cell indicator
 /// marked in each patch before the patches are rebuilt (see
-/// `Actions::SendTroubledElements`), keyed by `TimeStepId`: the sending patch
-/// and its troubled elements
+/// `Actions::SendTroubledElements`), keyed by the number of the rebuild
+/// (`Tags::NumberOfRepatches`): the sending patch and its troubled elements
 template <size_t Dim>
 struct TroubledElementsInbox {
-  using temporal_id = TimeStepId;
+  using temporal_id = size_t;
   using stored_type = std::pair<size_t, std::vector<ElementId<Dim>>>;
   using type = std::map<temporal_id, std::vector<stored_type>>;
 
@@ -89,7 +90,7 @@ struct TroubledElementsInbox {
     const std::string pad(padding_size, ' ');
     ss << pad << "TroubledElementsInbox:\n";
     for (const auto& [temporal_id_of_data, messages] : inbox) {
-      ss << pad << " Temporal id: " << temporal_id_of_data << ", "
+      ss << pad << " Rebuild: " << temporal_id_of_data << ", "
          << messages.size() << " patches\n";
     }
     return ss.str();
@@ -102,16 +103,117 @@ template <size_t Dim>
 struct TroubledElements : db::SimpleTag {
   using type = std::unordered_set<ElementId<Dim>>;
 };
+
+/// Whether rebuilding the patches moves elements between them (see
+/// `Actions::ReceiveTroubledElements`); if not, the patches stay as they are
+struct PatchesChange : db::SimpleTag {
+  using type = bool;
+};
+
+/// Whether the patches have evaluated the troubled-cell indicator and computed
+/// the table after the rebuild (`Actions::ReceiveTroubledElements`), but not
+/// rebuilt yet (`Actions::FinishRepatch`)
+struct RepatchPending : db::SimpleTag {
+  using type = bool;
+};
+
+/// How many times the patches have been through the rebuild (see
+/// `Actions::FinishRepatch`), including the one before the evolution. Keys
+/// the messages of the rebuild, since the time step isn't set before the
+/// evolution.
+struct NumberOfRepatches : db::SimpleTag {
+  using type = size_t;
+};
+
+/// The states of the elements that a patch keeps when the patches are rebuilt
+/// (see `Actions::SendElementStates`), which it doesn't send to itself
+template <size_t Dim>
+struct OwnElementStates : db::SimpleTag {
+  using type = std::vector<ElementStates<Dim>>;
+};
+
+/// The wall time of each stage of rebuilding the patches, in seconds, printed
+/// by `Actions::FinishRepatch`
+struct RepatchTiming : db::SimpleTag {
+  using type = std::vector<std::pair<std::string, double>>;
+};
 }  // namespace Tags
+
+/// Add the wall time since `start` (see `sys::wall_time()`) of the stage
+/// `name` of rebuilding the patches to `Tags::RepatchTiming`
+template <typename DbTagsList>
+void add_repatch_timing(const gsl::not_null<db::DataBox<DbTagsList>*> box,
+                        std::string name, const double start) {
+  db::mutate<Tags::RepatchTiming>(
+      [&name, &start](const auto timing) {
+        timing->emplace_back(std::move(name), sys::wall_time() - start);
+      },
+      box);
+}
+
+/// Whether the patches move elements between them in this rebuild: always
+/// during the evolution, and before it (the first rebuild, which the default
+/// phase order runs, see `Actions::FinishRepatch`) if
+/// `Policy::repatch_initially()`
+template <typename Policy, typename DbTagsList>
+bool repatching(const db::DataBox<DbTagsList>& box) {
+  return db::get<Tags::NumberOfRepatches>(box) > 0 or
+         Policy::repatch_initially();
+}
+
+/// The largest number of bytes of element states in a message between patches
+/// (see `Actions::SendElementStates`): 1 GiB, or the environment variable
+/// `SPECTRE_REPATCH_MAX_MESSAGE_BYTES` (for tests). Charm++ messages must be
+/// smaller than 2 GB: the generated code sizes them with an `int`.
+inline size_t max_message_bytes() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const text = std::getenv("SPECTRE_REPATCH_MAX_MESSAGE_BYTES");
+  return text == nullptr
+             ? size_t{1} << 30
+             : static_cast<size_t>(std::strtoull(text, nullptr, 10));
+}
+
+/// A hash of the elements of each patch in a patch table, to check that all
+/// patches computed the same table
+template <size_t Dim>
+size_t elements_hash(const PatchTable<Dim>& table) {
+  size_t result = table.number_of_patches();
+  for (size_t patch = 0; patch < table.number_of_patches(); ++patch) {
+    for (const auto& id : table.element_ids(patch)) {
+      result = result * 1000003 ^ (std::hash<ElementId<Dim>>{}(id) + patch);
+    }
+  }
+  return result;
+}
+
+/// Whether two patch tables hold the same elements in each patch
+template <size_t Dim>
+bool same_elements(const PatchTable<Dim>& lhs, const PatchTable<Dim>& rhs) {
+  if (lhs.number_of_patches() != rhs.number_of_patches()) {
+    return false;
+  }
+  for (size_t patch = 0; patch < lhs.number_of_patches(); ++patch) {
+    if (lhs.element_ids(patch) != rhs.element_ids(patch)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 namespace Actions {
 /*!
  * \brief Send the elements of the patch that the troubled-cell indicator
- * marks, `Indicator::apply(box, cache, array_index)`, to all patches, to be
- * received by `ReceiveTroubledElements`, so that every patch can compute the
- * patch table after the patches are rebuilt.
+ * marks, `Policy::troubled_elements(box, cache, array_index)`, to all patches,
+ * to be received by `ReceiveTroubledElements`, so that every patch can compute
+ * the patch table after the patches are rebuilt.
+ *
+ * \details The `Policy` of rebuilding the patches also gives the table after
+ * the rebuild (`Policy::next_table(box, cache, array_index)`, see
+ * `ReceiveTroubledElements`) and whether the patches move elements before the
+ * evolution (`Policy::repatch_initially()`, see `repatching()`). If they don't,
+ * the actions of the rebuild do nothing.
  */
-template <typename Indicator>
+template <typename Policy>
 struct SendTroubledElements {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -121,25 +223,52 @@ struct SendTroubledElements {
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     constexpr size_t dim = Metavariables::volume_dim;
-    std::vector<ElementId<dim>> troubled =
-        Indicator::apply(box, cache, array_index);
+    db::mutate<Tags::RepatchTiming>([](const auto timing) { timing->clear(); },
+                                    make_not_null(&box));
+    if (not repatching<Policy>(box)) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    if (db::get<Tags::RepatchPending>(box)) {
+      ERROR("Patch " << array_index
+                     << " evaluates the troubled-cell indicator to rebuild the "
+                        "patches again before they were rebuilt: the phase "
+                        "changes must visit EvaluateAmrCriteria and then "
+                        "AdjustDomain.");
+    }
+    db::mutate<Tags::RepatchPending>(
+        [](const gsl::not_null<bool*> pending) { *pending = true; },
+        make_not_null(&box));
+    const double start = sys::wall_time();
+    const std::vector<ElementId<dim>> troubled =
+        Policy::troubled_elements(box, cache, array_index);
+    add_repatch_timing(make_not_null(&box), "TCI", start);
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
-    const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
+    const size_t rebuild = db::get<Tags::NumberOfRepatches>(box);
     const size_t number_of_patches =
         db::get<Tags::CurrentPatchTable<dim>>(box).number_of_patches();
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       Parallel::receive_data<Tags::TroubledElementsInbox<dim>>(
-          patch_proxy[static_cast<int>(patch)], time_step_id,
+          patch_proxy[static_cast<int>(patch)], rebuild,
           std::pair{static_cast<size_t>(array_index), troubled});
     }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };
 
-/// Wait for the troubled elements of all patches (see `SendTroubledElements`)
-/// and store them in `Tags::TroubledElements`
-template <size_t Dim>
+/*!
+ * \brief Wait for the troubled elements of all patches (see
+ * `SendTroubledElements`), store them in `Tags::TroubledElements`, and compute
+ * the patch table after the rebuild, `Policy::next_table(make_not_null(&box),
+ * cache, array_index)` (which may keep its own state in the DataBox), in
+ * `Tags::NextPatchTable`.
+ *
+ * \details Every patch computes the same table, which must have as many
+ * patches as the `PatchElementArray` (the patches stay, elements move between
+ * them). `Tags::PatchesChange` is whether any element moves; if not, the rest
+ * of the rebuild does nothing (see `IfPatchesChange`).
+ */
+template <size_t Dim, typename Policy>
 struct ReceiveTroubledElements {
   using inbox_tags = tmpl::list<Tags::TroubledElementsInbox<Dim>>;
 
@@ -147,15 +276,19 @@ struct ReceiveTroubledElements {
             typename ActionList, typename ParallelComponent>
   static Parallel::iterable_action_return_t apply(
       db::DataBox<DbTagsList>& box, tuples::TaggedTuple<InboxTags...>& inboxes,
-      const Parallel::GlobalCache<Metavariables>& /*cache*/,
-      const int /*array_index*/, ActionList /*meta*/,
-      const ParallelComponent* const /*meta*/) {
+      const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
+      ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (not repatching<Policy>(box)) {
+      db::mutate<Tags::PatchesChange>(
+          [](const gsl::not_null<bool*> change) { *change = false; },
+          make_not_null(&box));
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
     auto& inbox = tuples::get<Tags::TroubledElementsInbox<Dim>>(inboxes);
-    const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
-    const auto messages = inbox.find(time_step_id);
+    const auto messages = inbox.find(db::get<Tags::NumberOfRepatches>(box));
+    const auto& table = db::get<Tags::CurrentPatchTable<Dim>>(box);
     if (messages == inbox.end() or
-        messages->second.size() <
-            db::get<Tags::CurrentPatchTable<Dim>>(box).number_of_patches()) {
+        messages->second.size() < table.number_of_patches()) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
     db::mutate<Tags::TroubledElements<Dim>>(
@@ -167,6 +300,91 @@ struct ReceiveTroubledElements {
         },
         make_not_null(&box));
     inbox.erase(messages);
+    const double start = sys::wall_time();
+    auto next_table =
+        Policy::next_table(make_not_null(&box), cache, array_index);
+    if (next_table.number_of_patches() != table.number_of_patches()) {
+      ERROR("Rebuilding the patches would change their number from "
+            << table.number_of_patches() << " to "
+            << next_table.number_of_patches()
+            << ", which isn't supported (the patches stay, only elements "
+               "move between them).");
+    }
+    const bool change = not same_elements(next_table, table);
+    db::mutate<Tags::NextPatchTable<Dim>, Tags::PatchesChange>(
+        [&next_table, &change](const auto next_table_ptr,
+                               const gsl::not_null<bool*> change_ptr) {
+          *next_table_ptr = std::move(next_table);
+          *change_ptr = change;
+        },
+        make_not_null(&box));
+    add_repatch_timing(make_not_null(&box), "table", start);
+    return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+  }
+};
+
+/// Run `Action` (an iterable action without inboxes) if the rebuild of the
+/// patches moves elements between them (`Tags::PatchesChange`), e.g. to
+/// deregister and register their elements with the observers
+template <typename Action>
+struct IfPatchesChange {
+  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
+            typename ActionList, typename ParallelComponent>
+  static Parallel::iterable_action_return_t apply(
+      db::DataBox<DbTagsList>& box,
+      const tuples::TaggedTuple<InboxTags...>& inboxes,
+      Parallel::GlobalCache<Metavariables>& cache, const int array_index,
+      const ActionList meta, const ParallelComponent* const component) {
+    if (not db::get<Tags::PatchesChange>(box)) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    const double start = sys::wall_time();
+    auto result =
+        Action::apply(box, inboxes, cache, array_index, meta, component);
+    add_repatch_timing(make_not_null(&box), "observers", start);
+    return result;
+  }
+};
+
+/*!
+ * \brief The end of rebuilding the patches: print the wall time of its
+ * stages on this patch (`Tags::RepatchTiming`), and count the rebuild
+ * (`Tags::NumberOfRepatches`; the default phase order runs one before the
+ * evolution, see `repatching()`).
+ */
+template <typename Policy>
+struct FinishRepatch {
+  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
+            typename ActionList, typename ParallelComponent>
+  static Parallel::iterable_action_return_t apply(
+      db::DataBox<DbTagsList>& box,
+      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
+      const Parallel::GlobalCache<Metavariables>& /*cache*/,
+      const int array_index, ActionList /*meta*/,
+      const ParallelComponent* const /*meta*/) {
+    if (repatching<Policy>(box)) {
+      if (not db::get<Tags::RepatchPending>(box)) {
+        ERROR("Patch " << array_index
+                       << " finishes rebuilding the patches without having "
+                          "evaluated the troubled-cell indicator: the phase "
+                          "changes must visit EvaluateAmrCriteria and then "
+                          "AdjustDomain.");
+      }
+      db::mutate<Tags::RepatchPending>(
+          [](const gsl::not_null<bool*> pending) { *pending = false; },
+          make_not_null(&box));
+      std::stringstream timing{};
+      for (const auto& [stage, seconds] : db::get<Tags::RepatchTiming>(box)) {
+        timing << ", " << stage << " " << seconds << " s";
+      }
+      Parallel::printf(
+          "Repatch timing of patch %d (%s)%s\n", array_index,
+          db::get<Tags::PatchesChange>(box) ? "rebuilt" : "unchanged",
+          timing.str());
+    }
+    db::mutate<Tags::NumberOfRepatches>(
+        [](const gsl::not_null<size_t*> number) { ++(*number); },
+        make_not_null(&box));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };
@@ -174,16 +392,18 @@ struct ReceiveTroubledElements {
 /*!
  * \brief Send the states of the patch's elements (their batched state and
  * time stepper history, see `export_element_states()`) to the patches that
- * hold them after the patches are rebuilt, to be received by
- * `ReceiveElementStates`.
+ * hold them after the patches are rebuilt (`Tags::NextPatchTable`, see
+ * `ReceiveTroubledElements`), to be received by `ReceiveElementStates`.
  *
- * \details The patch table after the rebuild is
- * `NewTable::apply(box, cache, array_index)`, which every patch must compute
- * the same, and is kept in `Tags::NextPatchTable` until the rebuild. It must
- * have as many patches as the `PatchElementArray` (the patches stay, elements
- * move between them). The states go through the host and messages.
+ * \details The states go through the host. The patch keeps the states of the
+ * elements that stay in it (`Tags::OwnElementStates`) instead of sending them
+ * to itself, and sends the others to each patch in messages of at most
+ * `max_message_bytes()` (Charm++ messages must be smaller than 2 GB, and a
+ * message to a local array member may still be packed, see
+ * `Parallel::detail::max_inline_entry_methods_reached()`). Does nothing if no
+ * element moves (`Tags::PatchesChange`).
  */
-template <typename PatchTag, typename NewTable>
+template <typename PatchTag>
 struct SendElementStates {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -192,23 +412,14 @@ struct SendElementStates {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (not db::get<Tags::PatchesChange>(box)) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
     constexpr size_t dim = Metavariables::volume_dim;
     const auto patch = static_cast<size_t>(array_index);
     const auto& table = db::get<Tags::CurrentPatchTable<dim>>(box);
-    auto next_table = NewTable::apply(box, cache, array_index);
-    db::mutate<Tags::NextPatchTable<dim>>(
-        [&next_table](const auto next_table_ptr) {
-          *next_table_ptr = std::move(next_table);
-        },
-        make_not_null(&box));
     const auto& new_table = db::get<Tags::NextPatchTable<dim>>(box);
-    if (new_table.number_of_patches() != table.number_of_patches()) {
-      ERROR("Rebuilding the patches would change their number from "
-            << table.number_of_patches() << " to "
-            << new_table.number_of_patches()
-            << ", which isn't supported (the patches stay, only elements "
-               "move between them).");
-    }
+    const double start = sys::wall_time();
     // The state is copied to the host after the work on the device
     Parallel::device_execution_space().fence();
     auto states = with_state<PatchTag>(box, [&](const auto&... state) {
@@ -216,40 +427,71 @@ struct SendElementStates {
                                         db::get<history_tag<DbTagsList>>(box),
                                         state...);
     });
-    std::map<size_t, ElementStates<dim>> messages{};
+    const auto& bookkeeping =
+        db::get<history_tag<DbTagsList>>(box).bookkeeping();
+    const size_t next_table_hash = elements_hash(new_table);
+    // The messages to each patch, each with at most `max_bytes` of states
+    const size_t max_bytes = max_message_bytes();
+    std::map<size_t, std::vector<ElementStates<dim>>> messages{};
+    std::map<size_t, size_t> last_message_bytes{};
     for (auto& state : states) {
       const auto location = new_table.location(state.id);
       if (not location.has_value()) {
         ERROR("The element " << state.id
                              << " isn't in a patch after the rebuild");
       }
-      auto& message = messages[location->patch];
-      message.elements.push_back(std::move(state));
+      const size_t bytes = number_of_bytes(state);
+      auto& to_destination = messages[location->patch];
+      auto& message_bytes = last_message_bytes[location->patch];
+      if (to_destination.empty() or
+          (location->patch != patch and message_bytes + bytes > max_bytes and
+           not to_destination.back().elements.empty())) {
+        auto& message = to_destination.emplace_back();
+        message.source_patch = patch;
+        message.next_table_hash = next_table_hash;
+        message.history_bookkeeping = bookkeeping;
+        message_bytes = 0;
+      }
+      to_destination.back().elements.push_back(std::move(state));
+      message_bytes += bytes;
     }
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
-    const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
-    for (auto& [destination, message] : messages) {
-      message.source_patch = patch;
-      message.history_bookkeeping =
-          db::get<history_tag<DbTagsList>>(box).bookkeeping();
-      Parallel::receive_data<Tags::ElementStatesInbox<dim>>(
-          patch_proxy[static_cast<int>(destination)], time_step_id,
-          std::move(message));
+    const size_t rebuild = db::get<Tags::NumberOfRepatches>(box);
+    for (auto& [destination, to_destination] : messages) {
+      for (auto& message : to_destination) {
+        message.number_of_messages = to_destination.size();
+      }
+      if (destination == patch) {
+        db::mutate<Tags::OwnElementStates<dim>>(
+            [&to_destination](const auto own) {
+              *own = std::move(to_destination);
+            },
+            make_not_null(&box));
+        continue;
+      }
+      for (auto& message : to_destination) {
+        Parallel::receive_data<Tags::ElementStatesInbox<dim>>(
+            patch_proxy[static_cast<int>(destination)], rebuild,
+            std::move(message));
+      }
     }
+    add_repatch_timing(make_not_null(&box), "export", start);
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };
 
 /*!
  * \brief Wait for the states of the patch's elements from the patches that
- * held them (see `SendElementStates`), then rebuild the patch from them with
+ * held them (see `SendElementStates`), then rebuild the patch from them and
+ * the states it kept (`Tags::OwnElementStates`) with
  * `Rebuild::apply(box, cache, array_index, received)`.
  *
  * \details `Rebuild` builds the patch of the system with the
  * `Tags::NextPatchTable`, fills its state and history with
  * `import_element_states()` (converting the elements that change between DG
- * and FD) and makes the next table the `Tags::CurrentPatchTable`.
+ * and FD) and makes the next table the `Tags::CurrentPatchTable`. Does
+ * nothing if no element moves (`Tags::PatchesChange`).
  */
 template <size_t Dim, typename PatchTag, typename Rebuild>
 struct ReceiveElementStates {
@@ -261,32 +503,71 @@ struct ReceiveElementStates {
       db::DataBox<DbTagsList>& box, tuples::TaggedTuple<InboxTags...>& inboxes,
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (not db::get<Tags::PatchesChange>(box)) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
     const auto patch = static_cast<size_t>(array_index);
     const auto& table = db::get<Tags::CurrentPatchTable<Dim>>(box);
     const auto& new_table = db::get<Tags::NextPatchTable<Dim>>(box);
+    // The other patches that send states to this one
     std::set<size_t> sources{};
     for (const auto& id : new_table.element_ids(patch)) {
-      sources.insert(table.location(id)->patch);
+      const size_t source = table.location(id)->patch;
+      if (source != patch) {
+        sources.insert(source);
+      }
     }
     auto& inbox = tuples::get<Tags::ElementStatesInbox<Dim>>(inboxes);
-    const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
-    const auto messages = inbox.find(time_step_id);
-    // A patch without elements after the rebuild gets no messages
-    if (sources.empty()) {
-      Rebuild::apply(box, cache, array_index,
-                     std::vector<ElementStates<Dim>>{});
-      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    const auto messages = inbox.find(db::get<Tags::NumberOfRepatches>(box));
+    if (not sources.empty()) {
+      if (messages == inbox.end()) {
+        return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+      }
+      // The messages received from each source, and how many it sends
+      std::map<size_t, std::pair<size_t, size_t>> received_from{};
+      const size_t next_table_hash = elements_hash(new_table);
+      for (const auto& message : messages->second) {
+        if (message.next_table_hash != next_table_hash) {
+          ERROR("Patch " << message.source_patch << " computed a different "
+                         << "patch table after the rebuild than patch " << patch
+                         << ". All patches must compute the same table, e.g. "
+                            "with the same environment variables.");
+        }
+        if (not sources.contains(message.source_patch)) {
+          ERROR("Patch " << patch << " received element states from patch "
+                         << message.source_patch
+                         << ", which holds none of its elements");
+        }
+        auto& [received, expected] = received_from[message.source_patch];
+        ++received;
+        expected = message.number_of_messages;
+      }
+      for (const size_t source : sources) {
+        const auto it = received_from.find(source);
+        if (it == received_from.end() or it->second.first < it->second.second) {
+          return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+        }
+        if (it->second.first > it->second.second) {
+          ERROR("Patch " << patch << " received " << it->second.first
+                         << " messages of element states from patch " << source
+                         << " instead of " << it->second.second);
+        }
+      }
     }
-    if (messages == inbox.end() or messages->second.size() < sources.size()) {
-      return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+    std::vector<ElementStates<Dim>> received{};
+    db::mutate<Tags::OwnElementStates<Dim>>(
+        [&received](const auto own) {
+          received = std::move(*own);
+          own->clear();
+        },
+        make_not_null(&box));
+    if (messages != inbox.end()) {
+      for (auto& message : messages->second) {
+        received.push_back(std::move(message));
+      }
+      inbox.erase(messages);
     }
-    if (messages->second.size() > sources.size()) {
-      ERROR("Patch " << patch << " received the element states of "
-                     << messages->second.size() << " patches instead of "
-                     << sources.size());
-    }
-    Rebuild::apply(box, cache, array_index, std::move(messages->second));
-    inbox.erase(messages);
+    Rebuild::apply(box, cache, array_index, std::move(received));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };

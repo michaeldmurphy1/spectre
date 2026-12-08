@@ -102,12 +102,11 @@ struct TroubledCellIndicator {
     const size_t points = evolution::patches::PatchTable<3>::number_of_points(
         {.method = method, .dg_mesh = dg_mesh});
     Parallel::device_execution_space().fence();
+    // The indicator only needs the state, not the time stepper history
     const auto states = evolution::patches::with_state<patch_tag>(
         box, [&](const auto&... state) {
-          return evolution::patches::export_element_states<3>(
-              table.element_ids(patch),
-              db::get<evolution::patches::history_tag<DbTagsList>>(box),
-              state...);
+          return evolution::patches::export_element_batches<3>(
+              table.element_ids(patch), state...);
         });
     const auto& eos = db::get<hydro::Tags::GrmhdEquationOfState>(box);
     const auto& tci_options =
@@ -125,9 +124,16 @@ struct TroubledCellIndicator {
         continue;
       }
       Variables<subcell::evolved_tags_on_device> vars(points);
+      typename System::primitive_variables_tag::type prims(points);
+      if (state.state.at(0).size() != vars.size() or
+          state.state.at(1).size() != prims.size()) {
+        ERROR("The state of the element "
+              << state.id << " has " << state.state.at(0).size() << " and "
+              << state.state.at(1).size() << " values instead of "
+              << vars.size() << " and " << prims.size());
+      }
       std::copy(state.state.at(0).begin(), state.state.at(0).end(),
                 vars.data());
-      typename System::primitive_variables_tag::type prims(points);
       std::copy(state.state.at(1).begin(), state.state.at(1).end(),
                 prims.data());
       const auto& tilde_d = get<ValenciaDivClean::Tags::TildeD>(vars);

@@ -44,10 +44,12 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
+#include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -252,6 +254,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
                    << ". Restarts from checkpoints must use the same "
                       "processors and nodes.");
   }
+  // The outboxes of the patch's previous build (see `RebuildFromElementStates`)
+  // go: the new patch publishes the ones it has. The other patches read them
+  // when they first exchange data, after all patches are built.
+  evolution::patches::withdraw_device_outboxes(patch);
+  evolution::dg::dg_patch::withdraw_published_faces(patch);
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
@@ -739,7 +746,9 @@ struct InitializePatch {
       evolution::patches::Tags::TroubledElements<3>,
       evolution::patches::Tags::PatchesChange,
       evolution::patches::Tags::NumberOfRepatches,
-      evolution::patches::Tags::RepatchTiming, Tags::FdElementDecisions>;
+      evolution::patches::Tags::RepatchTiming,
+      evolution::patches::Tags::OwnElementStates<3>,
+      evolution::patches::Tags::RepatchPending, Tags::FdElementDecisions>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
@@ -784,16 +793,19 @@ struct InitializePatch {
         make_not_null(&box));
     db::mutate<evolution::patches::Tags::CurrentPatchTable<3>,
                evolution::patches::Tags::PatchesChange,
-               evolution::patches::Tags::NumberOfRepatches>(
+               evolution::patches::Tags::NumberOfRepatches,
+               evolution::patches::Tags::RepatchPending>(
         [&cache, &array_index](
             const auto current_table, const gsl::not_null<bool*> patches_change,
             const gsl::not_null<size_t*> number_of_repatches,
+            const gsl::not_null<bool*> repatch_pending,
             const auto& initial_table, const auto& refinement) {
           *current_table = detail::starting_table(
               initial_table, Parallel::get<domain::Tags::Domain<3>>(cache),
               refinement, array_index == 0);
           *patches_change = false;
           *number_of_repatches = 0;
+          *repatch_pending = false;
         },
         make_not_null(&box),
         db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box),
@@ -857,6 +869,12 @@ struct RebuildPatch {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (db::get<evolution::patches::Tags::RepatchPending>(box)) {
+      ERROR("Patch " << array_index
+                     << " restarts from a checkpoint written between "
+                        "EvaluateAmrCriteria and AdjustDomain, i.e. while the "
+                        "patches were being rebuilt, which isn't supported.");
+    }
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index,
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box));

@@ -49,6 +49,13 @@ class Registry {
     return it->second;
   }
 
+  void withdraw(const size_t patch) {
+    const std::scoped_lock lock{mutex_};
+    std::erase_if(outboxes_, [&patch](const auto& entry) {
+      return entry.first.first == patch;
+    });
+  }
+
   void clear() {
     const std::scoped_lock lock{mutex_};
     outboxes_.clear();
@@ -81,6 +88,10 @@ void publish_device_outbox(const size_t patch, const std::string& name,
 DeviceOutbox published_device_outbox(const size_t patch,
                                      const std::string& name) {
   return Registry::instance().published(patch, name);
+}
+
+void withdraw_device_outboxes(const size_t patch) {
+  Registry::instance().withdraw(patch);
 }
 
 DeviceBlockCopies::DeviceBlockCopies(const Kokkos::DefaultExecutionSpace& exec,

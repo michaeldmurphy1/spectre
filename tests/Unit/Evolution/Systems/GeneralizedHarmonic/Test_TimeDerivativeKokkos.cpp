@@ -4,12 +4,16 @@
 #include "Framework/TestingFramework.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <optional>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
+#include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Tags.hpp"
@@ -123,10 +127,13 @@ Variables<return_tags> apply_on_host(
   return result;
 }
 
+// The `results` and `arguments` are `PatchVariables` (element-major) or the
+// `views` of a `FlatBatch` (component-major), which both give the tensors of
+// component views with `get<Tags::PatchView<Tag>>`
+template <typename Results, typename Arguments>
 void apply_on_device(const gsl::not_null<Device*> time_derivative,
                      const Kokkos::DefaultExecutionSpace& exec,
-                     const PatchVariables<return_tags>& results,
-                     const PatchVariables<argument_tags>& arguments,
+                     const Results& results, const Arguments& arguments,
                      const bool moving_mesh,
                      const std::optional<gh::gauges::DampedHarmonicOnDevice>&
                          gauge = std::nullopt) {
@@ -223,38 +230,106 @@ void test_same_as_time_derivative(
   }
 }
 
-// Benchmarks of the time derivative on the device for the FD elements of the
-// BNS runs: 504 elements of 17^3 cells. They only run when the test is run
-// directly (ctest skips benchmarks), e.g.
+// Benchmarks of the time derivative on the device in two layouts of the
+// batches of all elements. They only run when the test is run directly (ctest
+// skips benchmarks), e.g.
 //   Test_GeneralizedHarmonic "Unit.Evolution.Systems.Gh.TimeDerivative.Kokkos"
 //     --benchmark-samples 20
-// "copy" reads the same arguments and writes the same results with almost no
-// arithmetic, which is the lower bound set by the memory bandwidth.
+// - element-major: `PatchVariables`, storage (point, component, element), so
+//   the data of each element is contiguous;
+// - flat (component-major): storage (point, element, component), so each
+//   tensor component is contiguous over all points of all elements.
+// In both, the points of a (component, element) pair are contiguous. The
+// layouts differ in where warps cross element boundaries and in the stride
+// between components. The time derivative's internal cache stays
+// element-major in both.
+// "copy" reads all arguments and writes all results with almost no arithmetic,
+// which is the lower bound set by the memory bandwidth.
+//
+// The sizes have about 2.5M points each: (a) the FD elements of the BNS runs,
+// 504 elements of 17^3 cells; (b) DG volumes, 7230 elements of 7^3 points;
+// (c) DG faces, 50600 elements of 7^2 points. The environment variables
+// `SPECTRE_LAYOUT_BENCHMARK_SIZES` (e.g. "ac"), `..._VARIANTS` (e.g. "static",
+// of "static", "moving" and "copy") and `..._LAYOUTS` (e.g. "flat", of
+// "element-major" and "flat") restrict which benchmarks run, e.g. for a
+// profiler.
+struct BenchmarkSize {
+  std::string name;
+  size_t number_of_elements;
+  size_t number_of_points;
+};
+
+const std::vector<BenchmarkSize>& benchmark_sizes() {
+  static const std::vector<BenchmarkSize> sizes{
+      {"a", 504, size_t{17} * 17 * 17},
+      {"b", 7230, size_t{7} * 7 * 7},
+      {"c", 50600, size_t{7} * 7}};
+  return sizes;
+}
+
+// Whether the environment variable `name` is unset or contains `value`
+bool selected(const char* const name, const std::string& value) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const selection = std::getenv(name);
+  return selection == nullptr or
+         std::string{selection}.find(value) != std::string::npos;
+}
+
+// The batches of the `Tags` of all elements in the flat layout: the storage
+// (point, element, component) and the component views (point, element) of
+// each tensor
+template <typename TagsList>
+struct FlatBatch;
+
+template <typename... Tags>
+struct FlatBatch<tmpl::list<Tags...>> {
+  Kokkos::View<double***, Kokkos::LayoutLeft> storage{};
+  tuples::TaggedTuple<::Tags::PatchView<Tags>...> views{};
+
+  FlatBatch() = default;
+  FlatBatch(const Kokkos::DefaultExecutionSpace& exec,
+            const size_t number_of_points, const size_t number_of_elements)
+      : storage(
+            Kokkos::view_alloc(exec, "FlatBatch"), number_of_points,
+            number_of_elements,
+            Variables<tmpl::list<Tags...>>::number_of_independent_components) {
+    size_t component = 0;
+    tmpl::for_each<tmpl::list<Tags...>>(
+        [this, &component]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+          auto& tensor = get<::Tags::PatchView<Tag>>(views);
+          for (size_t i = 0; i < tensor.size(); ++i) {
+            tensor[i] = Kokkos::subview(storage, Kokkos::ALL(), Kokkos::ALL(),
+                                        component);
+            ++component;
+          }
+        });
+  }
+};
+
 struct BenchmarkData {
-  static constexpr size_t number_of_elements = 504;
-  static constexpr size_t number_of_points = size_t{17} * 17 * 17;
   PatchVariables<argument_tags> arguments{};
   PatchVariables<return_tags> results{};
+  FlatBatch<argument_tags> flat_arguments{};
+  FlatBatch<return_tags> flat_results{};
   Device time_derivative{};
 };
 
-BenchmarkData make_benchmark_data() {
+// The same arguments in all elements, in both layouts
+BenchmarkData make_benchmark_data(const BenchmarkSize& size) {
   const Kokkos::DefaultExecutionSpace exec{};
   BenchmarkData result{};
-  // The same arguments in all elements
   MAKE_GENERATOR(generator);
-  const auto element_arguments = make_arguments(
-      make_not_null(&generator), BenchmarkData::number_of_points);
+  const auto element_arguments =
+      make_arguments(make_not_null(&generator), size.number_of_points);
   PatchVariables<argument_tags, Kokkos::HostSpace> host_element{
-      BenchmarkData::number_of_points, 1};
+      size.number_of_points, 1};
   Variables<argument_tags> host_view{};
   set_data_ref_to_element(make_not_null(&host_view), host_element, 0);
   host_view = element_arguments;
-  PatchVariables<argument_tags> device_element{
-      exec, BenchmarkData::number_of_points, 1};
+  PatchVariables<argument_tags> device_element{exec, size.number_of_points, 1};
   deep_copy(exec, make_not_null(&device_element), host_element);
-  result.arguments = PatchVariables<argument_tags>{
-      exec, BenchmarkData::number_of_points, BenchmarkData::number_of_elements};
+  result.arguments = PatchVariables<argument_tags>{exec, size.number_of_points,
+                                                   size.number_of_elements};
   const auto source = device_element.view();
   const auto destination = result.arguments.view();
   Kokkos::parallel_for(
@@ -267,68 +342,157 @@ BenchmarkData make_benchmark_data() {
                     const size_t element) {
         destination(point, component, element) = source(point, component, 0);
       });
-  result.results = PatchVariables<return_tags>{
-      exec, BenchmarkData::number_of_points, BenchmarkData::number_of_elements};
+  result.results = PatchVariables<return_tags>{exec, size.number_of_points,
+                                               size.number_of_elements};
+  result.flat_arguments = FlatBatch<argument_tags>{exec, size.number_of_points,
+                                                   size.number_of_elements};
+  result.flat_results = FlatBatch<return_tags>{exec, size.number_of_points,
+                                               size.number_of_elements};
+  const auto flat = result.flat_arguments.storage;
+  Kokkos::parallel_for(
+      "copy to the flat layout",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
+          exec, {0, 0, 0},
+          {destination.extent(0), destination.extent(1),
+           destination.extent(2)}),
+      KOKKOS_LAMBDA(const size_t point, const size_t component,
+                    const size_t element) {
+        flat(point, element, component) =
+            destination(point, component, element);
+      });
   exec.fence();
   return result;
+}
+
+// Sums all components of the `source` into every component of the
+// `destination`, indexed (point, component, element) in the element-major
+// layout and (point, element, component) in the flat layout, with the
+// component loop inside each thread
+template <bool Flat>
+struct CopyKernel {
+  Kokkos::View<double***, Kokkos::LayoutLeft> source;
+  Kokkos::View<double***, Kokkos::LayoutLeft> destination;
+
+  KOKKOS_FUNCTION static double& entry(
+      const Kokkos::View<double***, Kokkos::LayoutLeft>& view,
+      const size_t point, const size_t component, const size_t element) {
+    if constexpr (Flat) {
+      return view(point, element, component);
+    } else {
+      return view(point, component, element);
+    }
+  }
+
+  KOKKOS_FUNCTION void operator()(const size_t point,
+                                  const size_t element) const {
+    double sum = 0.0;
+    for (size_t i = 0; i < source.extent(Flat ? 2 : 1); ++i) {
+      sum += entry(source, point, i, element);
+    }
+    for (size_t i = 0; i < destination.extent(Flat ? 2 : 1); ++i) {
+      entry(destination, point, i, element) = sum;
+    }
+  }
+};
+
+template <bool Flat>
+void copy_on_device(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const size_t number_of_points, const size_t number_of_elements) {
+  Kokkos::parallel_for(
+      "copy",
+      Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
+          exec, {0, 0}, {number_of_points, number_of_elements}),
+      CopyKernel<Flat>{source, destination});
 }
 
 void benchmark_on_device() {
   // Catch's statistics of the samples can raise floating point exceptions
   const ScopedFpeState disable_fpes{false};
-  // Made by the first benchmark that runs (none run in ctest), and freed
-  // before Kokkos is finalized
-  std::optional<BenchmarkData> benchmark_data_storage{};
-  const auto benchmark_data = [&benchmark_data_storage]() -> BenchmarkData& {
-    if (not benchmark_data_storage.has_value()) {
-      benchmark_data_storage = make_benchmark_data();
+  // Made for each size by its first benchmark that runs (none run in ctest),
+  // and freed before the next size and before Kokkos is finalized
+  std::optional<std::pair<std::string, BenchmarkData>> benchmark_data_storage{};
+  const auto benchmark_data =
+      [&benchmark_data_storage](const BenchmarkSize& size) -> BenchmarkData& {
+    if (not benchmark_data_storage.has_value() or
+        benchmark_data_storage->first != size.name) {
+      benchmark_data_storage.reset();
+      benchmark_data_storage.emplace(size.name, make_benchmark_data(size));
     }
-    return *benchmark_data_storage;
+    return benchmark_data_storage->second;
   };
-  for (const bool moving_mesh : {false, true}) {
-    BENCHMARK_ADVANCED(moving_mesh
-                           ? "GH time derivative, moving mesh, 504 elements of "
-                             "17^3 cells"
-                           : "GH time derivative, 504 elements of 17^3 cells")
-    (Catch::Benchmark::Chronometer meter) {
-      const Kokkos::DefaultExecutionSpace exec{};
-      auto& data = benchmark_data();
-      // Allocate the cache before measuring
-      apply_on_device(make_not_null(&data.time_derivative), exec, data.results,
-                      data.arguments, moving_mesh);
-      exec.fence();
-      meter.measure([&]() {
-        apply_on_device(make_not_null(&data.time_derivative), exec,
-                        data.results, data.arguments, moving_mesh);
-        exec.fence();
-      });
-    };
-  }
-  BENCHMARK_ADVANCED("copy, 504 elements of 17^3 cells")
-  (Catch::Benchmark::Chronometer meter) {
-    const Kokkos::DefaultExecutionSpace exec{};
-    const auto& data = benchmark_data();
-    const auto source = data.arguments.view();
-    const auto destination = data.results.view();
-    const size_t number_of_points = source.extent(0);
-    const size_t number_of_elements = source.extent(2);
-    meter.measure([&]() {
-      Kokkos::parallel_for(
-          "copy",
-          Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
-              exec, {0, 0}, {number_of_points, number_of_elements}),
-          KOKKOS_LAMBDA(const size_t point, const size_t element) {
-            double sum = 0.0;
-            for (size_t i = 0; i < source.extent(1); ++i) {
-              sum += source(point, i, element);
+  for (const auto& size : benchmark_sizes()) {
+    if (not selected("SPECTRE_LAYOUT_BENCHMARK_SIZES", size.name)) {
+      continue;
+    }
+    const std::string elements =
+        ", " + size.name + ": " + std::to_string(size.number_of_elements) +
+        " elements of " + std::to_string(size.number_of_points) + " points, ";
+    for (const bool flat : {false, true}) {
+      const std::string layout = flat ? "flat" : "element-major";
+      if (not selected("SPECTRE_LAYOUT_BENCHMARK_LAYOUTS", layout)) {
+        continue;
+      }
+      const auto name = [&elements, &layout](const std::string& variant) {
+        std::string result = variant;
+        result += elements;
+        result += layout;
+        return result;
+      };
+      for (const bool moving_mesh : {false, true}) {
+        if (not selected("SPECTRE_LAYOUT_BENCHMARK_VARIANTS",
+                         moving_mesh ? "moving" : "static")) {
+          continue;
+        }
+        BENCHMARK_ADVANCED(name(moving_mesh
+                                    ? "GH time derivative, moving mesh"
+                                    : "GH time derivative, static mesh"))
+        (Catch::Benchmark::Chronometer meter) {
+          const Kokkos::DefaultExecutionSpace exec{};
+          auto& data = benchmark_data(size);
+          const auto apply = [&]() {
+            if (flat) {
+              apply_on_device(make_not_null(&data.time_derivative), exec,
+                              data.flat_results.views,
+                              data.flat_arguments.views, moving_mesh);
+            } else {
+              apply_on_device(make_not_null(&data.time_derivative), exec,
+                              data.results, data.arguments, moving_mesh);
             }
-            for (size_t i = 0; i < destination.extent(1); ++i) {
-              destination(point, i, element) = sum;
-            }
+          };
+          // Allocate the cache before measuring
+          apply();
+          exec.fence();
+          meter.measure([&]() {
+            apply();
+            exec.fence();
           });
-      exec.fence();
-    });
-  };
+        };
+      }
+      if (not selected("SPECTRE_LAYOUT_BENCHMARK_VARIANTS", "copy")) {
+        continue;
+      }
+      BENCHMARK_ADVANCED(name("copy"))
+      (Catch::Benchmark::Chronometer meter) {
+        const Kokkos::DefaultExecutionSpace exec{};
+        auto& data = benchmark_data(size);
+        meter.measure([&]() {
+          if (flat) {
+            copy_on_device<true>(
+                exec, data.flat_arguments.storage, data.flat_results.storage,
+                size.number_of_points, size.number_of_elements);
+          } else {
+            copy_on_device<false>(exec, data.arguments.view(),
+                                  data.results.view(), size.number_of_points,
+                                  size.number_of_elements);
+          }
+          exec.fence();
+        });
+      };
+    }
+  }
 }
 }  // namespace
 

@@ -29,18 +29,25 @@ namespace evolution::patches {
  * (e.g. the evolved and primitive variables), each in the layout of a
  * `Variables` (by component, then grid point), and `history` the data of the
  * element in each slot of the time stepper history of the patch.
+ * `state_on_other_grid` is whether the `state` is on the grid of the other
+ * method (DG or FD) than that of the patch that sends the element, e.g. the
+ * initial data on the FD grid that an element starting on DG keeps (see
+ * `Tags::StatesOnOtherGrid`); the `history` is always on the grid of the
+ * sending patch.
  */
 template <size_t Dim>
 struct ElementState {
   ElementId<Dim> id{};
   std::vector<std::vector<double>> state{};
   std::vector<std::vector<double>> history{};
+  bool state_on_other_grid = false;
 
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p) {
     p | id;
     p | state;
     p | history;
+    p | state_on_other_grid;
   }
 };
 

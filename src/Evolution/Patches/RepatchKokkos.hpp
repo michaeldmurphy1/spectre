@@ -10,6 +10,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -70,11 +72,13 @@ struct ElementStatesInbox {
 /// The inbox of a patch for the elements that the troubled-cell indicator
 /// marked in each patch before the patches are rebuilt (see
 /// `Actions::SendTroubledElements`), keyed by the number of the rebuild
-/// (`Tags::NumberOfRepatches`): the sending patch and its troubled elements
+/// (`Tags::NumberOfRepatches`): the sending patch, its troubled elements, and
+/// whether it keeps states on the grid of the other method
+/// (`Tags::StatesOnOtherGrid`)
 template <size_t Dim>
 struct TroubledElementsInbox {
   using temporal_id = size_t;
-  using stored_type = std::pair<size_t, std::vector<ElementId<Dim>>>;
+  using stored_type = std::tuple<size_t, std::vector<ElementId<Dim>>, bool>;
   using type = std::map<temporal_id, std::vector<stored_type>>;
 
   static bool insert_into_inbox(const gsl::not_null<type*> inbox,
@@ -130,6 +134,20 @@ struct NumberOfRepatches : db::SimpleTag {
 template <size_t Dim>
 struct OwnElementStates : db::SimpleTag {
   using type = std::vector<ElementStates<Dim>>;
+};
+
+/// For elements of the patch, their state (the batches, see
+/// `ElementState::state`) on the grid of the other method (DG or FD), which
+/// the patch sends instead of its state at the next rebuild (see
+/// `Actions::SendElementStates`), e.g. the initial data on the FD grid of
+/// elements that start on DG, whose state on the DG grid only holds their
+/// place until then. If a patch keeps any, the patches are rebuilt even if no
+/// element moves (see `Actions::ReceiveTroubledElements`). Cleared at every
+/// rebuild.
+template <size_t Dim>
+struct StatesOnOtherGrid : db::SimpleTag {
+  using type =
+      std::unordered_map<ElementId<Dim>, std::vector<std::vector<double>>>;
 };
 
 /// The wall time of each stage of rebuilding the patches, in seconds, printed
@@ -247,10 +265,13 @@ struct SendTroubledElements {
     const size_t rebuild = db::get<Tags::NumberOfRepatches>(box);
     const size_t number_of_patches =
         db::get<Tags::CurrentPatchTable<dim>>(box).number_of_patches();
+    const bool keeps_states_on_other_grid =
+        not db::get<Tags::StatesOnOtherGrid<dim>>(box).empty();
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       Parallel::receive_data<Tags::TroubledElementsInbox<dim>>(
           patch_proxy[static_cast<int>(patch)], rebuild,
-          std::pair{static_cast<size_t>(array_index), troubled});
+          std::tuple{static_cast<size_t>(array_index), troubled,
+                     keeps_states_on_other_grid});
     }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
@@ -265,8 +286,9 @@ struct SendTroubledElements {
  *
  * \details Every patch computes the same table, which must have as many
  * patches as the `PatchArray` (the patches stay, elements move between them).
- * `Tags::PatchesChange` is whether any element moves; if not, the rest of the
- * rebuild does nothing (see `IfPatchesChange`).
+ * `Tags::PatchesChange` is whether any element moves (or a patch keeps states
+ * on the grid of the other method, `Tags::StatesOnOtherGrid`); if not, the
+ * rest of the rebuild does nothing (see `IfPatchesChange`).
  */
 template <size_t Dim, typename Policy>
 struct ReceiveTroubledElements {
@@ -291,11 +313,15 @@ struct ReceiveTroubledElements {
         messages->second.size() < table.number_of_patches()) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
+    bool states_on_other_grid = false;
     db::mutate<Tags::TroubledElements<Dim>>(
-        [&messages](const auto troubled) {
+        [&messages, &states_on_other_grid](const auto troubled) {
           troubled->clear();
-          for (const auto& [patch, elements] : messages->second) {
+          for (const auto& [patch, elements, keeps_states_on_other_grid] :
+               messages->second) {
             troubled->insert(elements.begin(), elements.end());
+            states_on_other_grid =
+                states_on_other_grid or keeps_states_on_other_grid;
           }
         },
         make_not_null(&box));
@@ -310,7 +336,8 @@ struct ReceiveTroubledElements {
             << ", which isn't supported (the patches stay, only elements "
                "move between them).");
     }
-    const bool change = not same_elements(next_table, table);
+    const bool change =
+        states_on_other_grid or not same_elements(next_table, table);
     db::mutate<Tags::NextPatchTable<Dim>, Tags::PatchesChange>(
         [&next_table, &change](const auto next_table_ptr,
                                const gsl::not_null<bool*> change_ptr) {
@@ -348,9 +375,10 @@ struct IfPatchesChange {
 
 /*!
  * \brief The end of rebuilding the patches: print the wall time of its
- * stages on this patch (`Tags::RepatchTiming`), and count the rebuild
- * (`Tags::NumberOfRepatches`; the default phase order runs one before the
- * evolution, see `repatching()`).
+ * stages on this patch (`Tags::RepatchTiming`), drop the states on the grid of
+ * the other method that the patch kept for it (`Tags::StatesOnOtherGrid`), and
+ * count the rebuild (`Tags::NumberOfRepatches`; the default phase order runs
+ * one before the evolution, see `repatching()`).
  */
 template <typename Policy>
 struct FinishRepatch {
@@ -382,8 +410,13 @@ struct FinishRepatch {
           db::get<Tags::PatchesChange>(box) ? "rebuilt" : "unchanged",
           timing.str());
     }
-    db::mutate<Tags::NumberOfRepatches>(
-        [](const gsl::not_null<size_t*> number) { ++(*number); },
+    db::mutate<Tags::StatesOnOtherGrid<Metavariables::volume_dim>,
+               Tags::NumberOfRepatches>(
+        [](const auto states_on_other_grid,
+           const gsl::not_null<size_t*> number) {
+          states_on_other_grid->clear();
+          ++(*number);
+        },
         make_not_null(&box));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
@@ -395,7 +428,10 @@ struct FinishRepatch {
  * hold them after the patches are rebuilt (`Tags::NextPatchTable`, see
  * `ReceiveTroubledElements`), to be received by `ReceiveElementStates`.
  *
- * \details The states go through the host. The patch keeps the states of the
+ * \details The states go through the host. An element whose state the patch
+ * kept on the grid of the other method (`Tags::StatesOnOtherGrid`) goes with
+ * that state (see `ElementState::state_on_other_grid`). The patch keeps the
+ * states of the
  * elements that stay in it (`Tags::OwnElementStates`) instead of sending them
  * to itself, and sends the others to each patch in messages of at most
  * `max_message_bytes()` (Charm++ messages must be smaller than 2 GB, and a
@@ -429,6 +465,13 @@ struct SendElementStates {
     });
     const auto& bookkeeping =
         db::get<history_tag<DbTagsList>>(box).bookkeeping();
+    typename Tags::StatesOnOtherGrid<dim>::type states_on_other_grid{};
+    db::mutate<Tags::StatesOnOtherGrid<dim>>(
+        [&states_on_other_grid](const auto kept) {
+          states_on_other_grid = std::move(*kept);
+          kept->clear();
+        },
+        make_not_null(&box));
     const size_t next_table_hash = elements_hash(new_table);
     // The messages to each patch, each with at most `max_bytes` of states
     const size_t max_bytes = max_message_bytes();
@@ -439,6 +482,11 @@ struct SendElementStates {
       if (not location.has_value()) {
         ERROR("The element " << state.id
                              << " isn't in a patch after the rebuild");
+      }
+      if (const auto on_other_grid = states_on_other_grid.find(state.id);
+          on_other_grid != states_on_other_grid.end()) {
+        state.state = std::move(on_other_grid->second);
+        state.state_on_other_grid = true;
       }
       const size_t bytes = number_of_bytes(state);
       auto& to_destination = messages[location->patch];

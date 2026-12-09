@@ -126,11 +126,14 @@ void test_element_states() {
   received[1].source_patch = 7;
   received[1].history_bookkeeping = history.bookkeeping();
   received[1].elements = {states[1]};
+  received[0].elements[1].state_on_other_grid = true;
   test_serialization(received[0].history_bookkeeping);
   const auto serialized = serialize_and_deserialize(received[0]);
   CHECK(serialized.elements.size() == 2);
   CHECK(serialized.elements[1].state == states[2].state);
   CHECK(serialized.elements[1].history == states[2].history);
+  CHECK_FALSE(serialized.elements[0].state_on_other_grid);
+  CHECK(serialized.elements[1].state_on_other_grid);
 
   // A patch with the elements in another order
   const std::vector<size_t> order{2, 0, 1};

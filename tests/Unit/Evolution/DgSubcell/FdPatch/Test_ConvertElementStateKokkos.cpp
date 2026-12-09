@@ -55,10 +55,10 @@ void test_convert() {
   const auto original = state;
 
   // DG to FD: the projection of each component
-  convert_element_state(
+  CHECK(convert_element_state(
       make_not_null(&state), bookkeeping, Method::DiscontinuousGalerkin,
       Method::FiniteDifference, dg_mesh,
-      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim);
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim));
   const auto project = [&dg_mesh, &subcell_mesh](const DataVector& u) {
     return evolution::dg::subcell::fd::project(u, dg_mesh,
                                                subcell_mesh.extents());
@@ -75,10 +75,10 @@ void test_convert() {
         std::vector<double>(2 * subcell_mesh.number_of_grid_points(), 0.0));
 
   // FD to DG: back to the DG polynomials
-  convert_element_state(
+  CHECK(convert_element_state(
       make_not_null(&state), bookkeeping, Method::FiniteDifference,
       Method::DiscontinuousGalerkin, dg_mesh,
-      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim);
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim));
   for (size_t batch = 0; batch < 2; ++batch) {
     CHECK_ITERABLE_APPROX(state.state[batch], original.state[batch]);
   }
@@ -89,11 +89,42 @@ void test_convert() {
 
   // Nothing to convert
   const auto unchanged = state;
-  convert_element_state(
+  CHECK_FALSE(convert_element_state(
       make_not_null(&state), bookkeeping, Method::DiscontinuousGalerkin,
       Method::DiscontinuousGalerkin, dg_mesh,
-      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim);
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim));
   CHECK(state.state == unchanged.state);
+  CHECK(state.history == unchanged.history);
+
+  // A state on the FD grid of an element in a DG patch
+  auto on_fd_grid = original;
+  on_fd_grid.state = {concatenate({project(u0), project(u1)}),
+                      concatenate({project(u2)})};
+  on_fd_grid.state_on_other_grid = true;
+  // To FD: only the history is converted
+  auto to_fd = on_fd_grid;
+  CHECK_FALSE(convert_element_state(
+      make_not_null(&to_fd), bookkeeping, Method::DiscontinuousGalerkin,
+      Method::FiniteDifference, dg_mesh,
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim));
+  CHECK_FALSE(to_fd.state_on_other_grid);
+  CHECK(to_fd.state == on_fd_grid.state);
+  CHECK_ITERABLE_APPROX(to_fd.history[0],
+                        concatenate({project(u1), project(u2)}));
+  CHECK(to_fd.history[2] ==
+        std::vector<double>(2 * subcell_mesh.number_of_grid_points(), 0.0));
+  // Staying on DG: only the state is converted
+  auto to_dg = on_fd_grid;
+  CHECK(convert_element_state(
+      make_not_null(&to_dg), bookkeeping, Method::DiscontinuousGalerkin,
+      Method::DiscontinuousGalerkin, dg_mesh,
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim));
+  CHECK_FALSE(to_dg.state_on_other_grid);
+  for (size_t batch = 0; batch < 2; ++batch) {
+    CHECK_ITERABLE_APPROX(to_dg.state[batch], original.state[batch]);
+  }
+  CHECK(to_dg.history == original.history);
+
   CHECK_THROWS_WITH(
       ([&state, &bookkeeping, &dg_mesh]() {
         auto bad = state;

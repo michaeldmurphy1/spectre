@@ -354,7 +354,14 @@ auto DgPatchElements::host_inertial_geometry(
     const size_t slot, const double time,
     const ::domain::FunctionsOfTimeMap& functions_of_time) const
     -> HostGeometry {
-  const auto logical_coordinates = ::logical_coordinates(dg_mesh());
+  return host_inertial_geometry(slot, time, functions_of_time, dg_mesh());
+}
+
+auto DgPatchElements::host_inertial_geometry(
+    const size_t slot, const double time,
+    const ::domain::FunctionsOfTimeMap& functions_of_time,
+    const Mesh<3>& mesh) const -> HostGeometry {
+  const auto logical_coordinates = ::logical_coordinates(mesh);
   const ElementMap<3, Frame::Grid>& element_map = element_maps()[slot];
   const auto grid_coordinates = element_map(logical_coordinates);
   const auto inverse_jacobian_logical_to_grid =
@@ -383,7 +390,7 @@ auto DgPatchElements::host_inertial_geometry(
   ::domain::Tags::ElementToInertialInverseJacobian<3>::function(
       make_not_null(&inverse_jacobian), inverse_jacobian_logical_to_grid,
       grid_to_inertial_quantities);
-  HostGeometry result{dg_mesh().number_of_grid_points()};
+  HostGeometry result{mesh.number_of_grid_points()};
   get<::domain::Tags::Coordinates<3, Frame::Inertial>>(result) =
       inertial_coordinates;
   get<::domain::Tags::InverseJacobian<3, Frame::ElementLogical,

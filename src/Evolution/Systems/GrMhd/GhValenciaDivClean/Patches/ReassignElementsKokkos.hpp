@@ -66,7 +66,10 @@ namespace grmhd::GhValenciaDivClean::patches::Actions {
  * of the subcell options) for the elements of DG patches, and on the FD grid
  * (`grmhd::ValenciaDivClean::subcell::TciOnFdGrid`, with the exponent plus 1)
  * for those of FD patches. Only the elements that may use subcell (those in
- * FD patches initially) are evaluated.
+ * FD patches initially) are evaluated. An element whose state the patch keeps
+ * on the grid of the other method is evaluated there (see
+ * `evolution::patches::Tags::StatesOnOtherGrid`, e.g. the initial data on the
+ * FD grid of an element that starts on DG, see `InitializePatch`).
  *
  * \details A prototype for rebuilding the patches as elements change between
  * DG and FD (see `evolution::patches::Actions::SendTroubledElements`). The
@@ -90,19 +93,17 @@ struct TroubledCellIndicator {
     const auto& initial_table =
         db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
     const auto may_use_subcell = [&initial_table](const ElementId<3>& id) {
-      const auto location = initial_table.location(id);
-      return location.has_value() and
-             initial_table.method(location->patch) == Method::FiniteDifference;
+      return detail::may_use_subcell(initial_table, id);
     };
     if (not alg::any_of(table.element_ids(patch), may_use_subcell)) {
       return {};
     }
-    const Method method = table.method(patch);
+    const Method patch_method = table.method(patch);
     const Mesh<3>& dg_mesh = table.dg_mesh(patch);
     const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(
         dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
-    const size_t points = evolution::patches::PatchTable<3>::number_of_points(
-        {.method = method, .dg_mesh = dg_mesh});
+    const auto& states_on_other_grid =
+        db::get<evolution::patches::Tags::StatesOnOtherGrid<3>>(box);
     Parallel::device_execution_space().fence();
     // The indicator only needs the state, not the time stepper history
     const auto states = evolution::patches::with_state<patch_tag>(
@@ -125,19 +126,28 @@ struct TroubledCellIndicator {
       if (not may_use_subcell(state.id)) {
         continue;
       }
+      const auto on_other_grid = states_on_other_grid.find(state.id);
+      const bool other_grid = on_other_grid != states_on_other_grid.end();
+      Method method = patch_method;
+      if (other_grid) {
+        method = patch_method == Method::FiniteDifference
+                     ? Method::DiscontinuousGalerkin
+                     : Method::FiniteDifference;
+      }
+      const auto& data = other_grid ? on_other_grid->second : state.state;
+      const size_t points = evolution::patches::PatchTable<3>::number_of_points(
+          {.method = method, .dg_mesh = dg_mesh});
       Variables<subcell::evolved_tags_on_device> vars(points);
       typename System::primitive_variables_tag::type prims(points);
-      if (state.state.at(0).size() != vars.size() or
-          state.state.at(1).size() != prims.size()) {
+      if (data.at(0).size() != vars.size() or
+          data.at(1).size() != prims.size()) {
         ERROR("The state of the element "
-              << state.id << " has " << state.state.at(0).size() << " and "
-              << state.state.at(1).size() << " values instead of "
-              << vars.size() << " and " << prims.size());
+              << state.id << " has " << data.at(0).size() << " and "
+              << data.at(1).size() << " values instead of " << vars.size()
+              << " and " << prims.size());
       }
-      std::copy(state.state.at(0).begin(), state.state.at(0).end(),
-                vars.data());
-      std::copy(state.state.at(1).begin(), state.state.at(1).end(),
-                prims.data());
+      std::copy(data.at(0).begin(), data.at(0).end(), vars.data());
+      std::copy(data.at(1).begin(), data.at(1).end(), prims.data());
       const auto& tilde_d = get<ValenciaDivClean::Tags::TildeD>(vars);
       const auto& tilde_ye = get<ValenciaDivClean::Tags::TildeYe>(vars);
       const auto& tilde_tau = get<ValenciaDivClean::Tags::TildeTau>(vars);
@@ -187,7 +197,7 @@ struct TroubledCellIndicator {
         counts << " " << status << ": " << count;
       }
       Parallel::printf("TCI of patch %zu (%s): troubled by status%s\n", patch,
-                       get_output(method), counts.str());
+                       get_output(patch_method), counts.str());
     }
     return result;
   }

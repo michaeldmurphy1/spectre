@@ -323,34 +323,43 @@ BenchmarkData make_benchmark_data(const BenchmarkSize& size) {
 // layout and (point, element, component) in the flat layout, with the
 // component loop inside each thread
 template <bool Flat>
+struct CopyKernel {
+  Kokkos::View<double***, Kokkos::LayoutLeft> source;
+  Kokkos::View<double***, Kokkos::LayoutLeft> destination;
+
+  KOKKOS_FUNCTION static double& entry(
+      const Kokkos::View<double***, Kokkos::LayoutLeft>& view,
+      const size_t point, const size_t component, const size_t element) {
+    if constexpr (Flat) {
+      return view(point, element, component);
+    } else {
+      return view(point, component, element);
+    }
+  }
+
+  KOKKOS_FUNCTION void operator()(const size_t point,
+                                  const size_t element) const {
+    double sum = 0.0;
+    for (size_t i = 0; i < source.extent(Flat ? 2 : 1); ++i) {
+      sum += entry(source, point, i, element);
+    }
+    for (size_t i = 0; i < destination.extent(Flat ? 2 : 1); ++i) {
+      entry(destination, point, i, element) = sum;
+    }
+  }
+};
+
+template <bool Flat>
 void copy_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& source,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
     const size_t number_of_points, const size_t number_of_elements) {
-  const size_t source_components = source.extent(Flat ? 2 : 1);
-  const size_t destination_components = destination.extent(Flat ? 2 : 1);
   Kokkos::parallel_for(
       "copy",
       Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
           exec, {0, 0}, {number_of_points, number_of_elements}),
-      KOKKOS_LAMBDA(const size_t point, const size_t element) {
-        double sum = 0.0;
-        for (size_t i = 0; i < source_components; ++i) {
-          if constexpr (Flat) {
-            sum += source(point, element, i);
-          } else {
-            sum += source(point, i, element);
-          }
-        }
-        for (size_t i = 0; i < destination_components; ++i) {
-          if constexpr (Flat) {
-            destination(point, element, i) = sum;
-          } else {
-            destination(point, i, element) = sum;
-          }
-        }
-      });
+      CopyKernel<Flat>{source, destination});
 }
 
 void benchmark_on_device() {

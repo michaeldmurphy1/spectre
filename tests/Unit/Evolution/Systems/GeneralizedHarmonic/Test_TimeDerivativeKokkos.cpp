@@ -389,15 +389,20 @@ void benchmark_on_device() {
       if (not selected("SPECTRE_LAYOUT_BENCHMARK_LAYOUTS", layout)) {
         continue;
       }
+      const auto name = [&elements, &layout](const std::string& variant) {
+        std::string result = variant;
+        result += elements;
+        result += layout;
+        return result;
+      };
       for (const bool moving_mesh : {false, true}) {
         if (not selected("SPECTRE_LAYOUT_BENCHMARK_VARIANTS",
                          moving_mesh ? "moving" : "static")) {
           continue;
         }
-        BENCHMARK_ADVANCED(
-            std::string{moving_mesh ? "GH time derivative, moving mesh"
-                                    : "GH time derivative, static mesh"} +
-            elements + layout)
+        BENCHMARK_ADVANCED(name(moving_mesh
+                                    ? "GH time derivative, moving mesh"
+                                    : "GH time derivative, static mesh"))
         (Catch::Benchmark::Chronometer meter) {
           const Kokkos::DefaultExecutionSpace exec{};
           auto& data = benchmark_data(size);
@@ -423,7 +428,7 @@ void benchmark_on_device() {
       if (not selected("SPECTRE_LAYOUT_BENCHMARK_VARIANTS", "copy")) {
         continue;
       }
-      BENCHMARK_ADVANCED("copy" + elements + layout)
+      BENCHMARK_ADVANCED(name("copy"))
       (Catch::Benchmark::Chronometer meter) {
         const Kokkos::DefaultExecutionSpace exec{};
         auto& data = benchmark_data(size);

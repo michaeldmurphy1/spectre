@@ -179,13 +179,20 @@ class DgPatchElements : public evolution::patches::PatchElements {
                            ::domain::Tags::InverseJacobian<
                                3, Frame::ElementLogical, Frame::Inertial>>>;
 
+  /// @{
   /// The inertial coordinates and the inverse Jacobian from the logical to
-  /// the inertial frame at the DG grid points of the element in `slot` at the
+  /// the inertial frame at the DG grid points of the element in `slot` (or the
+  /// points of another `mesh` of the element, e.g. its subcell mesh) at the
   /// `time`, computed on the host as the compute tags of an element compute
   /// them (see `evolution::dg::Initialization::Domain`)
   HostGeometry host_inertial_geometry(
       size_t slot, double time,
       const ::domain::FunctionsOfTimeMap& functions_of_time) const;
+  HostGeometry host_inertial_geometry(
+      size_t slot, double time,
+      const ::domain::FunctionsOfTimeMap& functions_of_time,
+      const Mesh<3>& mesh) const;
+  /// @}
 
   /// The directions of the faces of the elements (see `face_directions()`)
   const std::vector<Direction<3>>& face_directions() const {

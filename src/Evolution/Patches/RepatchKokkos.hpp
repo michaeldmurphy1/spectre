@@ -35,6 +35,10 @@
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
+#ifdef KOKKOS_ENABLE_CUDA
+#include <cuda_runtime_api.h>
+#endif  // KOKKOS_ENABLE_CUDA
+
 namespace evolution::patches {
 namespace Tags {
 /// The inbox of a patch for the states of the elements that patches send it
@@ -169,6 +173,21 @@ void add_repatch_timing(const gsl::not_null<db::DataBox<DbTagsList>*> box,
       box);
 }
 
+/// The free and total memory in bytes of the GPU of this thread, or
+/// `std::nullopt` without a GPU (e.g. with the Serial backend)
+inline std::optional<std::pair<size_t, size_t>> device_memory_info() {
+#ifdef KOKKOS_ENABLE_CUDA
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+    return std::nullopt;
+  }
+  return std::pair{free_bytes, total_bytes};
+#else
+  return std::nullopt;
+#endif  // KOKKOS_ENABLE_CUDA
+}
+
 /// Whether the patches move elements between them in this rebuild: always
 /// during the evolution, and before it (the first rebuild, which the default
 /// phase order runs, see `Actions::FinishRepatch`) if
@@ -223,7 +242,8 @@ namespace Actions {
  * \brief Send the elements of the patch that the troubled-cell indicator
  * marks, `Policy::troubled_elements(box, cache, array_index)`, to all patches,
  * to be received by `ReceiveTroubledElements`, so that every patch can compute
- * the patch table after the patches are rebuilt.
+ * the patch table after the patches are rebuilt. Patch 0 prints the memory of
+ * its GPU (see `device_memory_info()`) before the rebuild.
  *
  * \details The `Policy` of rebuilding the patches also gives the table after
  * the rebuild (`Policy::next_table(box, cache, array_index)`, see
@@ -256,6 +276,19 @@ struct SendTroubledElements {
     db::mutate<Tags::RepatchPending>(
         [](const gsl::not_null<bool*> pending) { *pending = true; },
         make_not_null(&box));
+    // The memory of the layout since the last rebuild, after its patches
+    // stepped (or set up their initial data)
+    if (const auto memory = device_memory_info();
+        array_index == 0 and memory.has_value()) {
+      constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+      Parallel::printf(
+          "Device memory before repatch %zu: %.2f GiB used, %.2f GiB free of "
+          "%.2f GiB\n",
+          db::get<Tags::NumberOfRepatches>(box),
+          static_cast<double>(memory->second - memory->first) / gib,
+          static_cast<double>(memory->first) / gib,
+          static_cast<double>(memory->second) / gib);
+    }
     const double start = sys::wall_time();
     const std::vector<ElementId<dim>> troubled =
         Policy::troubled_elements(box, cache, array_index);

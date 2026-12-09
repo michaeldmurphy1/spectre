@@ -504,7 +504,8 @@ InitialDataGrid initial_data_grid(
   const auto& patch_elements = patch.patch_elements();
   patch.prepare_element_boxes(Parallel::device_execution_space(), time,
                               functions_of_time);
-  InitialDataGrid result{patch_elements.subcell_mesh(), {}, {}};
+  InitialDataGrid result{
+      .mesh = patch_elements.subcell_mesh(), .slots = {}, .geometry = {}};
   for (size_t slot = 0; slot < patch_elements.number_of_elements(); ++slot) {
     result.slots.push_back(slot);
     const auto cell_geometry = patch_elements.host_inertial_cell_geometry(slot);
@@ -530,7 +531,8 @@ InitialDataGrid initial_data_grid(
     const double time, const domain::FunctionsOfTimeMap& functions_of_time,
     const Mesh<3>& mesh, std::vector<size_t> slots) {
   const auto& patch_elements = patch.patch_elements();
-  InitialDataGrid result{mesh, std::move(slots), {}};
+  InitialDataGrid result{
+      .mesh = mesh, .slots = std::move(slots), .geometry = {}};
   for (const size_t slot : result.slots) {
     result.geometry.push_back(patch_elements.host_inertial_geometry(
         slot, time, functions_of_time, mesh));
@@ -754,6 +756,7 @@ std::vector<Variables<initial_data_tags>> initial_data_on_grid(
                                             *numeric_initial_data);
   }
   std::vector<Variables<initial_data_tags>> result{};
+  result.reserve(grid.slots.size());
   for (size_t index = 0; index < grid.slots.size(); ++index) {
     result.push_back(initial_data_of_element<Metavariables>(
         box, cache, patch_elements, grid, index));

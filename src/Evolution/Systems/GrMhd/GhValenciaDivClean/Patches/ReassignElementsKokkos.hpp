@@ -126,11 +126,12 @@ struct TroubledCellIndicator {
       }
       const auto on_other_grid = states_on_other_grid.find(state.id);
       const bool other_grid = on_other_grid != states_on_other_grid.end();
-      const Method method = other_grid
-                                ? (patch_method == Method::FiniteDifference
-                                       ? Method::DiscontinuousGalerkin
-                                       : Method::FiniteDifference)
-                                : patch_method;
+      Method method = patch_method;
+      if (other_grid) {
+        method = patch_method == Method::FiniteDifference
+                     ? Method::DiscontinuousGalerkin
+                     : Method::FiniteDifference;
+      }
       const auto& data = other_grid ? on_other_grid->second : state.state;
       const size_t points = evolution::patches::PatchTable<3>::number_of_points(
           {.method = method, .dg_mesh = dg_mesh});

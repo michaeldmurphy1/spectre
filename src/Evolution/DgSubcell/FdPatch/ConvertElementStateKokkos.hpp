@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <set>
 #include <vector>
 
@@ -69,12 +71,14 @@ bool convert_element_state(
     }
     const size_t components = data.size() / from_points;
     std::vector<double> result(components * to_points);
+    const gsl::span<const double> values{data.data(), data.size()};
     DataVector converted{};
     for (size_t c = 0; c < components; ++c) {
       // A non-owning view of the component
       const DataVector component(
           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-          const_cast<double*>(data.data() + c * from_points), from_points);
+          const_cast<double*>(values.subspan(c * from_points).data()),
+          from_points);
       if (to == Method::FiniteDifference) {
         fd::project(make_not_null(&converted), component, dg_mesh,
                     subcell_mesh.extents());
@@ -82,8 +86,9 @@ bool convert_element_state(
         fd::reconstruct(make_not_null(&converted), component, dg_mesh,
                         subcell_mesh.extents(), reconstruction_method);
       }
-      std::copy(converted.begin(), converted.end(),
-                result.begin() + static_cast<std::ptrdiff_t>(c * to_points));
+      std::ranges::copy(converted,
+                        std::next(result.begin(),
+                                  static_cast<std::ptrdiff_t>(c * to_points)));
     }
     return result;
   };

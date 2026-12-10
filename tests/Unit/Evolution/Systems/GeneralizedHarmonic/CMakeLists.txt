@@ -4,6 +4,10 @@
 add_subdirectory(GaugeSourceFunctions)
 add_subdirectory(Python)
 
+if (SPECTRE_KOKKOS)
+  add_subdirectory(TimeDerivativeTenex)
+endif()
+
 set(LIBRARY "Test_GeneralizedHarmonic")
 
 set(LIBRARY_SOURCES

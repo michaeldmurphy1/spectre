@@ -161,6 +161,17 @@ DgPatchElements::DgPatchElements(
             on_device ? mesh : patch_table.dg_mesh(location->patch);
         mortar_size = ::dg::mortar_size(element.id(), neighbor_id,
                                         direction.dimension(), orientation);
+        // The neighbor's face must be ours: with a coarser neighbor (h
+        // refinement) our mortar is our whole face, but the neighbor has
+        // several neighbors on its face, so it exchanges its data in messages
+        // (see `HostFaces`), and so must we
+        const auto neighbor_mortar_size = ::dg::mortar_size(
+            neighbor_id, element.id(), neighbor_direction.dimension(),
+            orientation.inverse_map());
+        const bool same_face =
+            alg::all_of(neighbor_mortar_size, [](const auto segment) {
+              return segment == Spectral::SegmentSize::Full;
+            });
         const Mesh<2> neighbor_face_mesh = orient_mesh_on_slice(
             neighbor_mesh.on_interface(neighbor_direction.dimension()),
             neighbor_direction.dimension(), orientation.inverse_map());
@@ -172,14 +183,14 @@ DgPatchElements::DgPatchElements(
         }
         // In the patch: no projection onto the mortar on either side, as
         // `internal_mortar_data` decides
-        on_device = on_device and mortar_mesh.has_value() and
+        on_device = on_device and same_face and mortar_mesh.has_value() and
                     not Spectral::needs_projection(interface_mesh, *mortar_mesh,
                                                    mortar_size) and
                     interface_mesh.number_of_grid_points() ==
                         neighbor_face_mesh.number_of_grid_points();
         // Between patches: each side projects its data onto the mortar if
         // needed, as `HostFaces` does, but the neighbors overlap fully
-        exchanged = exchanged and mortar_mesh.has_value() and
+        exchanged = exchanged and same_face and mortar_mesh.has_value() and
                     alg::all_of(mortar_size, [](const auto segment) {
                       return segment == Spectral::SegmentSize::Full;
                     });

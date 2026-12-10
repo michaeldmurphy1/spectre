@@ -214,6 +214,70 @@ void test_device_faces() {
   }
 }
 
+// With h refinement across the block boundaries (block 0 refined once), the
+// faces between elements of different refinement exchange their data in
+// messages on both sides, as `HostFaces` does: the fine side's mortar is its
+// whole face, but the coarse side has several neighbors on its face. The
+// other faces exchange their data in device memory, in a patch or between
+// patches of the process.
+void test_refined_neighbors() {
+  const auto domain_creator = creator();
+  const auto domain = domain_creator.create_domain();
+  std::vector<std::array<size_t, 3>> refinement(8, {{0, 0, 0}});
+  refinement[0] = {{1, 1, 1}};
+  const auto level = [](const ElementId<3>& id) {
+    return id.segment_id(0).refinement_level();
+  };
+  const Kokkos::DefaultExecutionSpace exec{};
+  for (const std::optional<size_t> max_elements_per_patch :
+       {std::optional<size_t>{}, std::optional<size_t>{1}}) {
+    const PatchTable<3> patch_table{
+        domain.blocks(), refinement,
+        [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+          return PatchTable<3>::Kind{
+              .method = evolution::patches::Method::DiscontinuousGalerkin,
+              .dg_mesh = domain::create_initial_mesh(
+                  domain_creator.initial_extents(), element,
+                  Spectral::Basis::Legendre,
+                  Spectral::Quadrature::GaussLobatto)};
+        },
+        max_elements_per_patch};
+    const std::vector<bool> local_patches(patch_table.number_of_patches(),
+                                          true);
+    size_t host_faces = 0;
+    for (size_t patch = 0; patch < patch_table.number_of_patches(); ++patch) {
+      const DgPatchElements elements{
+          exec, domain, patch_table, patch, refinement, 0.0, {}, local_patches};
+      const auto& ids = elements.element_ids();
+      for (const auto& [slot, face] : elements.host_faces()) {
+        const Direction<3>& direction = elements.face_directions()[face];
+        const auto& neighbors =
+            elements.elements()[slot].neighbors().at(direction);
+        CHECK(level(*neighbors.begin()) != level(ids[slot]));
+        ++host_faces;
+      }
+      for (const auto& exchanged : elements.exchanged_faces()) {
+        CHECK(level(exchanged.neighbor) == level(ids[exchanged.slot]));
+      }
+      for (size_t face = 0; face < elements.face_directions().size(); ++face) {
+        const auto on_device = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, elements.device_faces(face).on_device);
+        const auto neighbor_slot = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, elements.device_faces(face).neighbor_slot);
+        for (size_t slot = 0; slot < ids.size(); ++slot) {
+          if (on_device(slot)) {
+            CHECK(level(ids[static_cast<size_t>(neighbor_slot(slot))]) ==
+                  level(ids[slot]));
+          }
+        }
+      }
+    }
+    // The 8 fine elements have 3 faces each on other blocks, and the 3 blocks
+    // next to block 0 in one dimension touch it on 2 faces (periodic)
+    CHECK(host_faces == 8 * 3 + 3 * 2);
+  }
+}
+
 // With one element per patch, all faces are processed on the host, and the
 // neighbors' data that arrives is the data at the same points
 void test_host_faces() {
@@ -1462,6 +1526,7 @@ void test_nonconforming_faces() {
 
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution]") {
   test_device_faces();
+  test_refined_neighbors();
   test_host_faces();
   test_fd_neighbor_faces();
   test_exchanged_faces();

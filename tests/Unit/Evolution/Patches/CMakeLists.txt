@@ -21,6 +21,8 @@ if (SPECTRE_KOKKOS)
     Test_PatchVariantKokkos.cpp
     Test_SavedBatchesKokkos.cpp
     )
+  # A separate executable, so that the benchmark builds quickly
+  add_subdirectory(BatchLayout)
 endif()
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")

@@ -275,6 +275,14 @@ class DampedHarmonic final : public GaugeCondition {
       const tnsr::I<DataVector, SpatialDim, Frame::Inertial>& inertial_coords)
       const;
 
+  /// The options, e.g. to evaluate the gauge on the device (see
+  /// `gh::gauges::DampedHarmonicOnDevice`)
+  /// @{
+  double spatial_decay_width() const { return spatial_decay_width_; }
+  const std::array<double, 3>& amplitudes() const { return amplitudes_; }
+  const std::array<int, 3>& exponents() const { return exponents_; }
+  /// @}
+
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p) override;
 

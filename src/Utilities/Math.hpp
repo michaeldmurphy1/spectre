@@ -13,6 +13,7 @@
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ForceInline.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 #include "Utilities/MakeWithValue.hpp"
 #include "Utilities/Requires.hpp"
 #include "Utilities/TypeTraits.hpp"
@@ -211,7 +212,7 @@ constexpr T sgn(const T& val) {
 
 /// \ingroup UtilitiesGroup
 /// \brief Raises a double to the integer power n.
-inline double integer_pow(const double x, const int e) {
+KOKKOS_INLINE_FUNCTION double integer_pow(const double x, const int e) {
   ASSERT(e >= 0, "Negative powers are not implemented");
   int ecount = e;
   int bitcount = 1;

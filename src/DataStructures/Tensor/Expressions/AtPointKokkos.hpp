@@ -221,21 +221,19 @@ class AtPoint {
 /// \brief The grid point `point` of element `element` of a batch of tensors,
 /// for use in tensor expressions (see `tenex::AtPoint`)
 ///
-/// In debug builds this checks that the point is in bounds for all components
-/// (instead of Kokkos' bounds checks at every access, see `tenex::AtPoint`).
+/// In debug builds this checks that the point is in bounds (instead of Kokkos'
+/// bounds checks at every access, see `tenex::AtPoint`). It checks the first
+/// component only, because all components have the same layout (see
+/// `tenex::AtPoint`): checking all of them in every thread made the GH
+/// time derivative ~1.35 times slower.
 template <typename BatchTensor>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION AtPoint<BatchTensor> at_point(
     const BatchTensor& tensor, const size_t point, const size_t element) {
-#ifdef SPECTRE_DEBUG
-  for (size_t i = 0; i < BatchTensor::size(); ++i) {
-    ASSERT(point < tensor[i].extent(0) and element < tensor[i].extent(1),
-           "Grid point " << point << " of element " << element
-                         << " is out of bounds for component " << i
-                         << " of the batch, which has extents ("
-                         << tensor[i].extent(0) << ", " << tensor[i].extent(1)
-                         << ").");
-  }
-#endif  // SPECTRE_DEBUG
+  ASSERT(point < tensor[0].extent(0) and element < tensor[0].extent(1),
+         "Grid point " << point << " of element " << element
+                       << " is out of bounds for the batch, which has extents ("
+                       << tensor[0].extent(0) << ", " << tensor[0].extent(1)
+                       << ").");
   return {tensor, point, element};
 }
 

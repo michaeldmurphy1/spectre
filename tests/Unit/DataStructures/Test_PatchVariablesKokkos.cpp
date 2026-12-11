@@ -77,6 +77,27 @@ void test_layout_and_elements() {
   }
 }
 
+// A single grid point of a patch in device memory is copied to the host
+void test_extract_point_to_host() {
+  const PatchVariables<tags> patch{num_points, num_elements};
+  fill_on_device(patch);
+  const Kokkos::DefaultExecutionSpace exec{};
+  for (size_t e = 0; e < num_elements; ++e) {
+    for (size_t i = 0; i < num_points; ++i) {
+      CAPTURE(e);
+      CAPTURE(i);
+      const Scalar<double> scalar = extract_point_to_host(
+          exec, get<Tags::PatchView<ScalarTag>>(patch), i, e);
+      CHECK(get(scalar) == value(i, 0, e));
+      const tnsr::I<double, 3> vector = extract_point_to_host(
+          exec, get<Tags::PatchView<VectorTag>>(patch), i, e);
+      for (size_t d = 0; d < 3; ++d) {
+        CHECK(vector.get(d) == value(i, d + 1, e));
+      }
+    }
+  }
+}
+
 void test_host_patch() {
   const PatchVariables<tags, Kokkos::HostSpace> host_patch{num_points,
                                                            num_elements};
@@ -164,8 +185,9 @@ void test_serialization() {
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.DataStructures.PatchVariables",
-                  "[DataStructures][Unit]") {
+                  "[DataStructures][Unit][Kokkos]") {
   test_layout_and_elements();
+  test_extract_point_to_host();
   test_host_patch();
   test_nan_init();
   test_serialization();

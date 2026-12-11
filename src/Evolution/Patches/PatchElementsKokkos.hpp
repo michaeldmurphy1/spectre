@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ template <typename SourceFrame, typename TargetFrame, size_t Dim>
 class CoordinateMapBase;
 }  // namespace domain
 namespace evolution::patches {
+enum class Method : uint8_t;
 template <size_t Dim>
 class PatchTable;
 }  // namespace evolution::patches
@@ -62,10 +64,13 @@ class PatchElements {
 
   /// Set up the elements of the patch `patch` of `patch_table` and their
   /// maps. Allocates the device maps on `exec` (see `update_device_maps()`).
+  /// ERRORs if the patch isn't evolved with the `method` of the derived
+  /// class.
   PatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
       const PatchTable<3>& patch_table, size_t patch,
-      const std::vector<std::array<size_t, 3>>& initial_refinement_levels);
+      const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
+      Method method);
 
   /// The index of the patch in the `PatchTable`
   size_t patch() const { return patch_; }

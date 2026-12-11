@@ -21,6 +21,7 @@
 #include "DataStructures/Tensor/Symmetry.hpp"
 #include "Utilities/ForceInline.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -365,6 +366,10 @@ struct ContractedType<UncontractedTensorExpression, DataType,
   using type = TensorExpression<UncontractedTensorExpression, DataType,
                                 symmetry, index_list, tensorindex_list>;
 };
+
+/// Whether the expression `T` is an `OuterProduct`
+template <typename T>
+concept OuterProductExpression = T::is_outer_product;
 }  // namespace detail
 
 /*!
@@ -556,10 +561,9 @@ struct TensorContract
   /// involves many tensor operations.
   static constexpr bool evaluate_terms_separately = leg_length == 0;
 
-  explicit TensorContract(
+  constexpr explicit TensorContract(
       const TensorExpression<T, X, Symm, IndexList, ArgsList>& t)
       : t_(~t) {}
-  ~TensorContract() override = default;
 
   /// \brief Assert that the LHS tensor of the equation does not also appear in
   /// this expression's subtree
@@ -714,8 +718,8 @@ struct TensorContract
   /// of the uncontracted operand expression to sum
   /// \return the next highest multi-index between the components being summed
   /// in the contraction
-  SPECTRE_ALWAYS_INLINE static std::array<size_t,
-                                          num_uncontracted_tensor_indices>
+  SPECTRE_ALWAYS_INLINE static constexpr std::array<
+      size_t, num_uncontracted_tensor_indices>
   get_next_highest_multi_index_to_sum(
       const std::array<size_t, num_uncontracted_tensor_indices>&
           uncontracted_multi_index) {
@@ -904,6 +908,60 @@ struct TensorContract
         t_, get_highest_multi_index_to_sum(contracted_multi_index));
   }
 
+  /// \brief The uncontracted multi-indices of the terms that are summed to
+  /// get the component at the contracted multi-index
+  /// `contracted_multi_index`, in the order `compute_contraction` visits them
+  static constexpr std::array<
+      std::array<size_t, num_uncontracted_tensor_indices>, num_terms_summed>
+  multi_indices_to_sum(
+      const std::array<size_t, num_tensor_indices>& contracted_multi_index) {
+    std::array<std::array<size_t, num_uncontracted_tensor_indices>,
+               num_terms_summed>
+        result{};
+    result[0] = get_highest_multi_index_to_sum(contracted_multi_index);
+    for (size_t i = 1; i < num_terms_summed; ++i) {
+      gsl::at(result, i) =
+          get_next_highest_multi_index_to_sum(gsl::at(result, i - 1));
+    }
+    return result;
+  }
+
+  /// The value of the component at the compile-time multi-index `MultiIndex`,
+  /// with the terms summed in the same order as in `compute_contraction`
+  template <std::array<size_t, num_tensor_indices> MultiIndex>
+  SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION decltype(auto) get() const {
+    return sum_terms<MultiIndex>(std::make_index_sequence<num_terms_summed>{});
+  }
+
+ private:
+  // The uncontracted multi-indices of the terms to sum for the component at
+  // the contracted multi-index `MultiIndex`
+  template <std::array<size_t, num_tensor_indices> MultiIndex>
+  static constexpr std::array<
+      std::array<size_t, num_uncontracted_tensor_indices>, num_terms_summed>
+      terms = multi_indices_to_sum(MultiIndex);
+
+  // (((t_{n-1} + t_{n-2}) + ...) + t_0) with t_k the k-th term to sum
+  template <std::array<size_t, num_tensor_indices> MultiIndex, size_t... Ks>
+  SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION decltype(auto) sum_terms(
+      std::index_sequence<Ks...> /*meta*/) const {
+    if constexpr (detail::OuterProductExpression<T>) {
+      // Multiply the operands of the product here exactly as
+      // `OuterProduct::get` does, so that the compiler doesn't instantiate
+      // `T::get` for every term
+      return (... + (t_.left()
+                         .template get<T::get_op1_multi_index(
+                             terms<MultiIndex>[num_terms_summed - 1 - Ks])>() *
+                     t_.right()
+                         .template get<T::get_op2_multi_index(
+                             terms<MultiIndex>[num_terms_summed - 1 - Ks])>()));
+    } else {
+      return (... +
+              t_.template get<terms<MultiIndex>[num_terms_summed - 1 - Ks]>());
+    }
+  }
+
+ public:
   /// \brief Computes the result of an internal leg of the contraction
   ///
   /// \details

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -17,10 +18,14 @@
 #include <type_traits>
 #include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/ApplyPointwiseOnDeviceKokkos.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/DeviceArgumentsKokkos.hpp"
+#include "DataStructures/Index.hpp"
+#include "DataStructures/Matrix.hpp"
+#include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
@@ -46,11 +51,15 @@
 //
 // The data of `components` tensor components of `elements` elements with
 // `points` grid points each is indexed (point, component, element) in one of
-// three layouts, which differ only in the strides:
+// four layouts, which differ only in the strides:
 // - element-major: as `PatchVariables`, strides (1, points, points *
 //   components), so the data of each element is contiguous;
 // - flat: as a flat `Variables` of all points of all elements, strides (1,
 //   points * elements, points), so each component is contiguous;
+// - flat-skewed: flat, but each component starts at a multiple of 128 bytes
+//   and the stride between components is never a multiple of a large power of
+//   two (see `skewed_component_stride`), which avoids that the components a
+//   thread reads map to the same cache sets and memory channels;
 // - padded: element-major, but each (component, element) run of points starts
 //   at a multiple of 16 doubles (128 bytes), which separates the effect of the
 //   alignment of the runs from that of the stride between components.
@@ -80,7 +89,26 @@
 // - pointwise: "gh_time_derivative" (`gh::TimeDerivativeOnDevice`, static
 //   mesh; its internal cache stays element-major), "compute_fluxes" and
 //   "conservative_from_primitive" (ValenciaDivClean, through
-//   `apply_pointwise_on_device`'s functor).
+//   `apply_pointwise_on_device`'s functor), also at face sizes;
+// - sparse: "sparse_m<m>" reads m components of a wide batch of 20 or 50 (as
+//   kernels that use a few tags of a large batch), with the L2 cache flushed
+//   before each run;
+// - gather: "gather_element_order" and "gather_component_order" copy elements
+//   in a random order with one thread per value (as the data movement between
+//   elements, faces and patches);
+// - stencil: "stencil_x" and "stencil_z", a 7-point stencil along the first or
+//   last dimension of cubes (as the FD reconstruction and derivatives);
+// - matrix: "matrix_first_..." and "matrix_last_...", a matrix applied in the
+//   first or last dimension of faces and cubes with one thread per value (as
+//   interpolations, projections and filters);
+// - projection: "projection", the production `DeviceApplyMatrices` from
+//   extent^3 to (2 extent - 1)^3 points;
+// - norms: "norms", the sum of squares of each component over the batch.
+// Kernels a flat layout allows to write without splitting the index into grid
+// point and element ("..._native") run that version in the flat layouts and
+// the usual one in the others; kernels whose threads run over components come
+// in two thread orders ("..._element_order", "..._component_order"), so that
+// each layout can be compared with the kernel that suits it.
 // The streaming, mdrange, reduction, faces and logical_derivatives
 // experiments sweep the number of components with a fixed amount of input
 // data (`..._GIGABYTES`, default 1, much larger than the L2 cache), the others
@@ -88,16 +116,16 @@
 //
 // Other environment variables (all `SPECTRE_BATCH_LAYOUT_...`):
 // `POINTS_PER_ELEMENT`, `COMPONENTS`, `KERNELS`, `LAYOUTS` (comma separated
-// values or substrings that restrict the configurations), `REPEATS` (timed
+// values that restrict the configurations), `REPEATS` (timed
 // runs per layout, default 21), `WARMUPS` (default 3), `PASSES` (repetitions
 // of everything, default 2), `CHECK` (0 skips the comparison of the layouts,
 // e.g. for a profiler) and `OUTPUT` (the CSV file, default
 // batch_layout.csv). The timed runs of the layouts are interleaved, with the
 // order rotated each round, so that drifts of the clock affect all equally.
 namespace {
-enum class Layout { ElementMajor, Flat, Padded };
+enum class Layout { ElementMajor, Flat, FlatSkewed, Padded };
 constexpr std::array all_layouts{Layout::ElementMajor, Layout::Flat,
-                                 Layout::Padded};
+                                 Layout::FlatSkewed, Layout::Padded};
 constexpr size_t number_of_layouts = all_layouts.size();
 
 std::string layout_name(const Layout layout) {
@@ -106,6 +134,8 @@ std::string layout_name(const Layout layout) {
       return "element-major";
     case Layout::Flat:
       return "flat";
+    case Layout::FlatSkewed:
+      return "flat-skewed";
     case Layout::Padded:
       return "padded";
     default:
@@ -119,6 +149,14 @@ using ConstStridedView = Kokkos::View<const double***, Kokkos::LayoutStride>;
 // The points of a (component, element) run in the padded layout: a multiple
 // of 16 doubles (128 bytes)
 size_t padded_points(const size_t points) { return (points + 15) / 16 * 16; }
+
+// The stride between components in the skewed flat layout: each component
+// starts at a multiple of 128 bytes, and the stride is 384 bytes more, so that
+// it is never a multiple of a large power of two (which would map the
+// components a thread reads to the same cache sets and memory channels)
+size_t skewed_component_stride(const size_t points) {
+  return padded_points(points) + 48;
+}
 
 // The data of a batch in one of the layouts, as a strided view indexed
 // (point, component, element) of one allocation
@@ -137,6 +175,10 @@ struct Batch {
       case Layout::Flat:
         strides = {1, points * elements, points};
         size = points * components * elements;
+        break;
+      case Layout::FlatSkewed:
+        strides = {1, skewed_component_stride(points * elements), points};
+        size = skewed_component_stride(points * elements) * components;
         break;
       case Layout::Padded:
         strides = {1, padded_points(points),
@@ -161,6 +203,24 @@ struct Batch {
   Kokkos::View<double*> allocation{};
   StridedView view{};
 };
+
+using Strided2D = Kokkos::View<double**, Kokkos::LayoutStride>;
+using ConstStrided2D = Kokkos::View<const double**, Kokkos::LayoutStride>;
+
+bool is_flat(const Layout layout) {
+  return layout == Layout::Flat or layout == Layout::FlatSkewed;
+}
+
+// A batch in a flat layout as a view indexed (point of all elements,
+// component), which kernels index without splitting the point index into
+// grid point and element
+Strided2D flat_view(const Batch& batch) {
+  ASSERT(is_flat(batch.layout), "Only flat batches have a flat view");
+  return Strided2D{
+      batch.allocation.data(),
+      Kokkos::LayoutStride(batch.points() * batch.elements(), 1,
+                           batch.components(), batch.view.stride(1))};
+}
 
 // The tensors of component views (point, element) of the `Tags`, which are
 // the components of the `batch` from `first_component` on in their order
@@ -388,6 +448,174 @@ struct FaceGather {
   }
 };
 
+// The kernels below that a flat layout allows to write differently use the
+// flat index directly ("native", no split into grid point and element), or run
+// their threads over (point, component, element) in either order of the last
+// two ("element order" follows element-major memory, "component order" flat
+// memory), so that each layout can be measured with the kernel that suits it.
+
+// `SumBroadcast` on flat batches, indexed by the flat index
+struct SumBroadcastNative {
+  ConstStrided2D source;
+  Strided2D destination;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    double sum = 0.0;
+    for (size_t c = 0; c < source.extent(1); ++c) {
+      sum += source(k, c);
+    }
+    for (size_t c = 0; c < destination.extent(1); ++c) {
+      destination(k, c) = sum;
+    }
+  }
+};
+
+// y = 2 x + y over the whole allocation, as a time stepper can update all
+// values of a batch in any layout
+struct AxpyStorage {
+  Kokkos::View<const double*> x;
+  Kokkos::View<double*> y;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    y(k) = 2.0 * x(k) + y(k);
+  }
+};
+
+// Reads every `step`-th component of a wide batch (as a kernel that uses a
+// few tags of a large batch) and writes them to a narrow batch
+struct SparseRead {
+  ConstStridedView wide;
+  StridedView narrow;
+  size_t step;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const size_t points = wide.extent(0);
+    const size_t i = k % points;
+    const size_t e = k / points;
+    for (size_t j = 0; j < narrow.extent(1); ++j) {
+      narrow(i, j, e) = 2.0 * wide(i, j * step, e);
+    }
+  }
+};
+
+struct SparseReadNative {
+  ConstStrided2D wide;
+  Strided2D narrow;
+  size_t step;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    for (size_t j = 0; j < narrow.extent(1); ++j) {
+      narrow(k, j) = 2.0 * wide(k, j * step);
+    }
+  }
+};
+
+// The (point, component, element) of thread `k` over `extents`, in element
+// order or component order
+template <bool ComponentOrder>
+KOKKOS_FUNCTION Kokkos::Array<size_t, 3> thread_index(const size_t k,
+                                                      const size_t points,
+                                                      const size_t components,
+                                                      const size_t elements) {
+  if constexpr (ComponentOrder) {
+    return {k % points, k / (points * elements), (k / points) % elements};
+  } else {
+    return {k % points, (k / points) % components, k / (points * components)};
+  }
+}
+
+// Copies the elements `permutation` of `source` to `destination`, one thread
+// per value (as the gathers and scatters of elements and faces by slot)
+template <bool ComponentOrder>
+struct Gather {
+  ConstStridedView source;
+  StridedView destination;
+  Kokkos::View<const size_t*> permutation;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const auto [i, c, e] = thread_index<ComponentOrder>(
+        k, destination.extent(0), destination.extent(1), destination.extent(2));
+    destination(i, c, e) = source(i, c, permutation(e));
+  }
+};
+
+// A 6th-order centered difference along one dimension of cubes of `extent`
+// points per dimension (one-sided at the boundaries of each element), as the
+// FD reconstruction and derivative stencils, one thread per grid point
+struct Stencil {
+  ConstStridedView u;
+  StridedView result;
+  size_t extent;
+  size_t dimension_stride;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    constexpr Kokkos::Array<double, 7> weights{
+        -1.0 / 60.0, 3.0 / 20.0,  -3.0 / 4.0, 0.0,
+        3.0 / 4.0,   -3.0 / 20.0, 1.0 / 60.0};
+    const size_t points = u.extent(0);
+    const size_t i = k % points;
+    const size_t e = k / points;
+    const size_t a = (i / dimension_stride) % extent;
+    const size_t base = i - a * dimension_stride;
+    // The stencil is shifted inside the element at its boundaries
+    const size_t first = a < 3 ? 0 : (a + 4 > extent ? extent - 7 : a - 3);
+    for (size_t c = 0; c < u.extent(1); ++c) {
+      double sum = 0.0;
+      for (size_t s = 0; s < 7; ++s) {
+        sum += weights[s] * u(base + (first + s) * dimension_stride, c, e);
+      }
+      result(i, c, e) = sum;
+    }
+  }
+};
+
+// The matrix `matrix` applied in one dimension (`dimension_stride`) of the
+// elements, one thread per value (as the interpolations, projections and
+// filters)
+template <bool ComponentOrder>
+struct MatrixInDimension {
+  ConstStridedView source;
+  StridedView destination;
+  Kokkos::View<const double**, Kokkos::LayoutRight> matrix;
+  size_t extent;
+  size_t dimension_stride;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const auto [i, c, e] = thread_index<ComponentOrder>(
+        k, destination.extent(0), destination.extent(1), destination.extent(2));
+    const size_t a = (i / dimension_stride) % extent;
+    const size_t base = i - a * dimension_stride;
+    double sum = 0.0;
+    for (size_t j = 0; j < extent; ++j) {
+      sum += matrix(a, j) * source(base + j * dimension_stride, c, e);
+    }
+    destination(i, c, e) = sum;
+  }
+};
+
+// The sum of the squares of component `c` over all points of all elements (as
+// the norms of observations)
+struct ComponentSumOfSquares {
+  ConstStridedView u;
+  size_t c;
+  KOKKOS_FUNCTION void operator()(const size_t k, double& sum) const {
+    const size_t points = u.extent(0);
+    const double value = u(k % points, c, k / points);
+    sum += value * value;
+  }
+};
+
+struct ComponentSumOfSquaresNative {
+  ConstStrided2D u;
+  size_t c;
+  KOKKOS_FUNCTION void operator()(const size_t k, double& sum) const {
+    const double value = u(k, c);
+    sum += value * value;
+  }
+};
+
+// Writes a buffer larger than the L2 cache, so that the next kernel starts
+// with a cold cache
+struct Flush {
+  Kokkos::View<double*> buffer;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    buffer(k) = static_cast<double>(k);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Settings, timing and output
 
@@ -431,11 +659,28 @@ struct Settings {
   // functions
   size_t total_points = size_t{1} << 21;
   // The sizes
-  std::vector<size_t> sizes{36, 49, 64, 125, 216, 343, 512, 3375, 4913};
+  std::vector<size_t> sizes{36,  49,   64,   125,  216, 343,
+                            512, 1331, 2197, 3375, 4913};
   std::vector<size_t> cube_extents{5, 6, 7, 8, 15, 17};
   std::vector<size_t> derivative_extents{5, 6, 7, 8};
   std::vector<size_t> component_counts{1, 2, 5, 10, 20, 50, 150};
   std::vector<size_t> mdrange_sizes{49, 343, 4913};
+  std::vector<size_t> pointwise_sizes{16,  25,  36,   49,   64,  216,
+                                      343, 512, 1331, 2197, 4913};
+  // The sparse, gather, norms experiments
+  std::vector<size_t> kernel_sizes{36, 49, 64, 216, 343, 512, 1331, 2197};
+  std::vector<size_t> kernel_components{5, 50};
+  std::vector<size_t> sparse_components{20, 50};
+  std::vector<size_t> sparse_reads{1, 4, 10};
+  // The sparse reads read this many bytes, from wide batches of at most
+  // `sparse_wide_bytes`, with the L2 cache flushed before each run
+  double sparse_read_bytes = 2.68435456e8;
+  double sparse_wide_bytes = 4.294967296e9;
+  std::vector<size_t> stencil_extents{7, 8, 11, 13, 17};
+  std::vector<size_t> matrix_extents{6, 7, 8};
+  std::vector<size_t> projection_extents{6, 7};
+  // 128 MiB, more than twice the L2 cache of a GH200
+  size_t flush_doubles = size_t{1} << 24;
   std::string output = "batch_layout.csv";
 
   bool runs(const std::string& experiment) const {
@@ -455,7 +700,7 @@ struct Settings {
   }
   bool selected(const std::string& kernel, const size_t points,
                 const size_t number_of_components) const {
-    return matches(kernels, kernel, false) and
+    return matches(kernels, kernel, true) and
            matches(points_per_element, std::to_string(points), true) and
            matches(components, std::to_string(number_of_components), true);
   }
@@ -489,6 +734,8 @@ Settings benchmark_settings() {
   settings.passes = static_cast<size_t>(number("PASSES", 2.0));
   settings.check = number("CHECK", 1.0) != 0.0;
   settings.sweep_bytes = number("GIGABYTES", 1.073741824) * 1.0e9;
+  settings.sparse_read_bytes = settings.sweep_bytes / 4.0;
+  settings.sparse_wide_bytes = 4.0 * settings.sweep_bytes;
   settings.total_points = static_cast<size_t>(
       number("POINTS", static_cast<double>(settings.total_points)));
   settings.output = environment("OUTPUT").value_or(settings.output);
@@ -509,6 +756,17 @@ Settings check_settings() {
   settings.derivative_extents = {3, 4};
   settings.component_counts = {1, 3};
   settings.mdrange_sizes = {9};
+  settings.pointwise_sizes = {9, 27};
+  settings.kernel_sizes = {9, 27};
+  settings.kernel_components = {1, 3};
+  settings.sparse_components = {3, 6};
+  settings.sparse_reads = {1, 3};
+  settings.sparse_read_bytes = 8.0 * 300.0;
+  settings.sparse_wide_bytes = 8.0 * 1800.0;
+  settings.stencil_extents = {7};
+  settings.matrix_extents = {3};
+  settings.projection_extents = {3};
+  settings.flush_doubles = 1024;
   settings.output = "";
   return settings;
 }
@@ -535,6 +793,8 @@ Statistics statistics(std::vector<double> times) {
 class Recorder {
  public:
   explicit Recorder(const Settings& settings) : settings_(&settings) {
+    flush_buffer_ =
+        Kokkos::View<double*>{"batch layout flush", settings.flush_doubles};
     if (not settings.output.empty()) {
       file_.open(settings.output, std::ios::app);
       file_ << "pass,experiment,kernel,points_per_element,elements,components,"
@@ -547,14 +807,16 @@ class Recorder {
 
   // Times the `runs` of the layouts (`std::nullopt` for layouts that are not
   // selected), interleaved, and records them with the `differences` of their
-  // results from element-major
+  // results from element-major. With `flush`, the L2 cache is flushed before
+  // each timed run (not timed).
   void time(const Kokkos::DefaultExecutionSpace& exec,
             const std::string& experiment, const std::string& kernel,
             const size_t points, const size_t elements, const size_t components,
             const double bytes,
             const std::array<std::optional<std::function<void()>>,
                              number_of_layouts>& runs,
-            const std::array<double, number_of_layouts>& differences) {
+            const std::array<double, number_of_layouts>& differences,
+            const bool flush) {
     std::array<std::vector<double>, number_of_layouts> times{};
     for (size_t l = 0; l < number_of_layouts; ++l) {
       if (runs[l].has_value()) {
@@ -569,6 +831,13 @@ class Recorder {
         const size_t l = (r + j) % number_of_layouts;
         if (not runs[l].has_value()) {
           continue;
+        }
+        if (flush) {
+          Kokkos::parallel_for("batch layout flush",
+                               Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(
+                                   exec, 0, flush_buffer_.extent(0)),
+                               Flush{flush_buffer_});
+          exec.fence();
         }
         const auto start = std::chrono::steady_clock::now();
         (*runs[l])();
@@ -599,6 +868,7 @@ class Recorder {
   const Settings* settings_;
   std::ofstream file_{};
   size_t pass_ = 0;
+  Kokkos::View<double*> flush_buffer_{};
 };
 
 // The runs of the selected layouts and the differences of their results from
@@ -612,7 +882,7 @@ void time_layouts(const gsl::not_null<Recorder*> recorder,
                   const std::string& experiment, const std::string& kernel,
                   const size_t points, const size_t elements,
                   const size_t components, const double bytes, const Run& run,
-                  const Difference& difference) {
+                  const Difference& difference, const bool flush = false) {
   std::array<std::optional<std::function<void()>>, number_of_layouts> runs{};
   std::array<double, number_of_layouts> differences{};
   for (size_t l = 0; l < number_of_layouts; ++l) {
@@ -629,7 +899,7 @@ void time_layouts(const gsl::not_null<Recorder*> recorder,
     }
   }
   recorder->time(exec, experiment, kernel, points, elements, components, bytes,
-                 runs, differences);
+                 runs, differences, flush);
 }
 
 // The batches of all layouts
@@ -659,8 +929,10 @@ void streaming(const gsl::not_null<Recorder*> recorder,
                const Kokkos::DefaultExecutionSpace& exec, const bool mdrange) {
   const std::string experiment = mdrange ? "mdrange" : "streaming";
   const std::vector<std::string> kernels =
-      mdrange ? std::vector<std::string>{"sum_broadcast_mdrange"}
-              : std::vector<std::string>{"sum_broadcast", "axpy"};
+      mdrange
+          ? std::vector<std::string>{"sum_broadcast_mdrange"}
+          : std::vector<std::string>{"sum_broadcast", "sum_broadcast_native",
+                                     "axpy", "axpy_storage"};
   for (const auto& kernel : kernels) {
     for (const size_t points :
          mdrange ? settings.mdrange_sizes : settings.sizes) {
@@ -684,11 +956,26 @@ void streaming(const gsl::not_null<Recorder*> recorder,
         const auto run = [&](const size_t l) {
           const auto& input = gsl::at(inputs, l).view;
           const auto& output = gsl::at(outputs, l).view;
+          const auto layout = gsl::at(inputs, l).layout;
           if (kernel == "axpy") {
             Kokkos::parallel_for("batch layout axpy",
                                  Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(
                                      exec, 0, points * elements),
                                  Axpy{input, output});
+          } else if (kernel == "axpy_storage") {
+            Kokkos::parallel_for(
+                "batch layout axpy_storage",
+                Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(
+                    exec, 0, gsl::at(outputs, l).allocation.extent(0)),
+                AxpyStorage{gsl::at(inputs, l).allocation,
+                            gsl::at(outputs, l).allocation});
+          } else if (kernel == "sum_broadcast_native" and is_flat(layout)) {
+            Kokkos::parallel_for(
+                "batch layout sum_broadcast_native",
+                Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(
+                    exec, 0, points * elements),
+                SumBroadcastNative{flat_view(gsl::at(inputs, l)),
+                                   flat_view(gsl::at(outputs, l))});
           } else if (mdrange) {
             Kokkos::parallel_for("batch layout sum_broadcast_mdrange",
                                  Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
@@ -707,10 +994,12 @@ void streaming(const gsl::not_null<Recorder*> recorder,
         };
         const double values = static_cast<double>(points * elements) *
                               static_cast<double>(components);
-        time_layouts(recorder, settings, exec, experiment, kernel, points,
-                     elements, components,
-                     8.0 * values * (kernel == "axpy" ? 3.0 : 2.0), run,
-                     difference);
+        time_layouts(
+            recorder, settings, exec, experiment, kernel, points, elements,
+            components,
+            8.0 * values *
+                (kernel == "axpy" or kernel == "axpy_storage" ? 3.0 : 2.0),
+            run, difference);
       }
     }
   }
@@ -953,7 +1242,7 @@ void pointwise_function(const gsl::not_null<Recorder*> recorder,
   using argument_tags = typename Function::argument_tags;
   constexpr size_t result_components = number_of_components<return_tags>;
   constexpr size_t argument_components = number_of_components<argument_tags>;
-  for (const size_t points : settings.sizes) {
+  for (const size_t points : settings.pointwise_sizes) {
     if (not settings.selected(kernel, points, argument_components)) {
       continue;
     }
@@ -996,7 +1285,7 @@ void gh_time_derivative(const gsl::not_null<Recorder*> recorder,
   const std::string kernel = "gh_time_derivative";
   constexpr size_t result_components = number_of_components<gh_return_tags>;
   constexpr size_t argument_components = number_of_components<gh_argument_tags>;
-  for (const size_t points : settings.sizes) {
+  for (const size_t points : settings.pointwise_sizes) {
     if (not settings.selected(kernel, points, argument_components)) {
       continue;
     }
@@ -1039,6 +1328,341 @@ void gh_time_derivative(const gsl::not_null<Recorder*> recorder,
   }
 }
 
+// Kernels that read a few components of a wide batch, with the L2 cache
+// flushed before each run
+void sparse(const gsl::not_null<Recorder*> recorder, const Settings& settings,
+            const Kokkos::DefaultExecutionSpace& exec) {
+  for (const size_t components : settings.sparse_components) {
+    for (const size_t reads : settings.sparse_reads) {
+      if (reads > components) {
+        continue;
+      }
+      const size_t step = components / reads;
+      for (const bool native : {false, true}) {
+        const std::string kernel =
+            (native ? "sparse_native_m" : "sparse_m") + std::to_string(reads);
+        for (const size_t points : settings.kernel_sizes) {
+          if (not settings.selected(kernel, points, components)) {
+            continue;
+          }
+          const double total_points = std::min(
+              settings.sparse_read_bytes / (8.0 * static_cast<double>(reads)),
+              settings.sparse_wide_bytes /
+                  (8.0 * static_cast<double>(components)));
+          const size_t elements = elements_for(total_points, points);
+          auto wide = make_batches(exec, points, components, elements);
+          auto narrow = make_batches(exec, points, reads, elements);
+          for (size_t l = 0; l < number_of_layouts; ++l) {
+            fill(exec, gsl::at(wide, l));
+          }
+          exec.fence();
+          const auto run = [&](const size_t l) {
+            const Kokkos::RangePolicy<Kokkos::IndexType<size_t>> policy(
+                exec, 0, points * elements);
+            if (native and is_flat(gsl::at(wide, l).layout)) {
+              Kokkos::parallel_for(
+                  "batch layout sparse_native", policy,
+                  SparseReadNative{flat_view(gsl::at(wide, l)),
+                                   flat_view(gsl::at(narrow, l)), step});
+            } else {
+              Kokkos::parallel_for("batch layout sparse", policy,
+                                   SparseRead{gsl::at(wide, l).view,
+                                              gsl::at(narrow, l).view, step});
+            }
+          };
+          const auto difference = [&](const size_t l) {
+            return max_difference(exec, gsl::at(narrow, l), narrow[0]);
+          };
+          time_layouts(recorder, settings, exec, "sparse", kernel, points,
+                       elements, components,
+                       2.0 * 8.0 * static_cast<double>(points * elements) *
+                           static_cast<double>(reads),
+                       run, difference, true);
+        }
+      }
+    }
+  }
+}
+
+// Gathers of elements by a random permutation, as the data movement between
+// elements, faces and patches
+void gather(const gsl::not_null<Recorder*> recorder, const Settings& settings,
+            const Kokkos::DefaultExecutionSpace& exec,
+            const gsl::not_null<std::mt19937*> generator) {
+  for (const bool component_order : {false, true}) {
+    const std::string kernel =
+        component_order ? "gather_component_order" : "gather_element_order";
+    for (const size_t points : settings.kernel_sizes) {
+      for (const size_t components : settings.kernel_components) {
+        if (not settings.selected(kernel, points, components)) {
+          continue;
+        }
+        const size_t elements = elements_for(
+            settings.sweep_bytes / (8.0 * static_cast<double>(components)),
+            points);
+        auto sources = make_batches(exec, points, components, elements);
+        auto destinations = make_batches(exec, points, components, elements);
+        for (size_t l = 0; l < number_of_layouts; ++l) {
+          fill(exec, gsl::at(sources, l));
+        }
+        std::vector<size_t> host_permutation(elements);
+        std::iota(host_permutation.begin(), host_permutation.end(), size_t{0});
+        std::shuffle(host_permutation.begin(), host_permutation.end(),
+                     *generator);
+        const Kokkos::View<size_t*> permutation{"batch layout permutation",
+                                                elements};
+        Kokkos::deep_copy(exec, permutation,
+                          Kokkos::View<const size_t*, Kokkos::HostSpace,
+                                       Kokkos::MemoryUnmanaged>{
+                              host_permutation.data(), elements});
+        exec.fence();
+        const auto run = [&](const size_t l) {
+          const Kokkos::RangePolicy<Kokkos::IndexType<size_t>> policy(
+              exec, 0, points * components * elements);
+          if (component_order) {
+            Kokkos::parallel_for(
+                "batch layout gather", policy,
+                Gather<true>{gsl::at(sources, l).view,
+                             gsl::at(destinations, l).view, permutation});
+          } else {
+            Kokkos::parallel_for(
+                "batch layout gather", policy,
+                Gather<false>{gsl::at(sources, l).view,
+                              gsl::at(destinations, l).view, permutation});
+          }
+        };
+        const auto difference = [&](const size_t l) {
+          return max_difference(exec, gsl::at(destinations, l),
+                                destinations[0]);
+        };
+        time_layouts(recorder, settings, exec, "gather", kernel, points,
+                     elements, components,
+                     2.0 * 8.0 * static_cast<double>(points * elements) *
+                         static_cast<double>(components),
+                     run, difference);
+      }
+    }
+  }
+}
+
+// FD-like stencils along the first and last dimension of cubes
+void stencil(const gsl::not_null<Recorder*> recorder, const Settings& settings,
+             const Kokkos::DefaultExecutionSpace& exec) {
+  for (const bool last_dimension : {false, true}) {
+    const std::string kernel = last_dimension ? "stencil_z" : "stencil_x";
+    for (const size_t extent : settings.stencil_extents) {
+      ASSERT(extent >= 7, "The stencil needs 7 points per dimension");
+      const size_t points = extent * extent * extent;
+      for (const size_t components : settings.kernel_components) {
+        if (not settings.selected(kernel, points, components)) {
+          continue;
+        }
+        const size_t elements = elements_for(
+            settings.sweep_bytes / (8.0 * static_cast<double>(components)),
+            points);
+        auto inputs = make_batches(exec, points, components, elements);
+        auto outputs = make_batches(exec, points, components, elements);
+        for (size_t l = 0; l < number_of_layouts; ++l) {
+          fill(exec, gsl::at(inputs, l));
+        }
+        exec.fence();
+        const auto run = [&](const size_t l) {
+          Kokkos::parallel_for(
+              "batch layout stencil",
+              Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0,
+                                                             points * elements),
+              Stencil{gsl::at(inputs, l).view, gsl::at(outputs, l).view, extent,
+                      last_dimension ? extent * extent : 1});
+        };
+        const auto difference = [&](const size_t l) {
+          return max_difference(exec, gsl::at(outputs, l), outputs[0]);
+        };
+        time_layouts(recorder, settings, exec, "stencil", kernel, points,
+                     elements, components,
+                     2.0 * 8.0 * static_cast<double>(points * elements) *
+                         static_cast<double>(components),
+                     run, difference);
+      }
+    }
+  }
+}
+
+// A matrix in the first or last dimension of faces (2D) and cubes (3D), one
+// thread per value in element order or component order
+void matrix(const gsl::not_null<Recorder*> recorder, const Settings& settings,
+            const Kokkos::DefaultExecutionSpace& exec,
+            const gsl::not_null<std::mt19937*> generator) {
+  std::uniform_real_distribution<> distribution(-1.0, 1.0);
+  for (const size_t dimensions : {2, 3}) {
+    for (const size_t extent : settings.matrix_extents) {
+      const size_t points =
+          dimensions == 2 ? extent * extent : extent * extent * extent;
+      const Kokkos::View<double**, Kokkos::LayoutRight> matrix_values{
+          "batch layout matrix", extent, extent};
+      const auto host_matrix = Kokkos::create_mirror_view(matrix_values);
+      for (size_t a = 0; a < extent; ++a) {
+        for (size_t b = 0; b < extent; ++b) {
+          host_matrix(a, b) = distribution(*generator);
+        }
+      }
+      Kokkos::deep_copy(matrix_values, host_matrix);
+      for (const bool last_dimension : {false, true}) {
+        for (const bool component_order : {false, true}) {
+          const std::string kernel =
+              std::string{last_dimension ? "matrix_last" : "matrix_first"} +
+              (component_order ? "_component_order" : "_element_order");
+          for (const size_t components : settings.kernel_components) {
+            if (not settings.selected(kernel, points, components)) {
+              continue;
+            }
+            const size_t elements = elements_for(
+                settings.sweep_bytes / (8.0 * static_cast<double>(components)),
+                points);
+            auto inputs = make_batches(exec, points, components, elements);
+            auto outputs = make_batches(exec, points, components, elements);
+            for (size_t l = 0; l < number_of_layouts; ++l) {
+              fill(exec, gsl::at(inputs, l));
+            }
+            exec.fence();
+            const size_t dimension_stride =
+                last_dimension ? points / extent : 1;
+            const auto run = [&](const size_t l) {
+              const Kokkos::RangePolicy<Kokkos::IndexType<size_t>> policy(
+                  exec, 0, points * components * elements);
+              if (component_order) {
+                Kokkos::parallel_for(
+                    "batch layout matrix", policy,
+                    MatrixInDimension<true>{
+                        gsl::at(inputs, l).view, gsl::at(outputs, l).view,
+                        matrix_values, extent, dimension_stride});
+              } else {
+                Kokkos::parallel_for(
+                    "batch layout matrix", policy,
+                    MatrixInDimension<false>{
+                        gsl::at(inputs, l).view, gsl::at(outputs, l).view,
+                        matrix_values, extent, dimension_stride});
+              }
+            };
+            const auto difference = [&](const size_t l) {
+              return max_difference(exec, gsl::at(outputs, l), outputs[0]);
+            };
+            time_layouts(recorder, settings, exec, "matrix", kernel, points,
+                         elements, components,
+                         2.0 * 8.0 * static_cast<double>(points * elements) *
+                             static_cast<double>(components),
+                         run, difference);
+          }
+        }
+      }
+    }
+  }
+}
+
+// The production `DeviceApplyMatrices` projecting cubes of `extent`^3 points
+// to (2 `extent` - 1)^3 points in three kernels (as the DG to FD projection),
+// whose intermediate buffers are element-major in all layouts
+void projection(const gsl::not_null<Recorder*> recorder,
+                const Settings& settings,
+                const Kokkos::DefaultExecutionSpace& exec,
+                const gsl::not_null<std::mt19937*> generator) {
+  const std::string kernel = "projection";
+  std::uniform_real_distribution<> distribution(-1.0, 1.0);
+  for (const size_t extent : settings.projection_extents) {
+    const size_t points = extent * extent * extent;
+    const size_t fine_extent = 2 * extent - 1;
+    Matrix matrix_values(fine_extent, extent);
+    for (size_t a = 0; a < fine_extent; ++a) {
+      for (size_t b = 0; b < extent; ++b) {
+        matrix_values(a, b) = distribution(*generator);
+      }
+    }
+    DeviceApplyMatrices apply_matrices{
+        {matrix_values, matrix_values, matrix_values},
+        Index<3>{extent, extent, extent}};
+    const size_t fine_points = fine_extent * fine_extent * fine_extent;
+    for (const size_t components : settings.kernel_components) {
+      if (not settings.selected(kernel, points, components)) {
+        continue;
+      }
+      // A quarter of the input of the sweeps, since the result is larger
+      const size_t elements = elements_for(
+          settings.sweep_bytes / (32.0 * static_cast<double>(components)),
+          points);
+      auto inputs = make_batches(exec, points, components, elements);
+      auto outputs = make_batches(exec, fine_points, components, elements);
+      for (size_t l = 0; l < number_of_layouts; ++l) {
+        fill(exec, gsl::at(inputs, l));
+      }
+      exec.fence();
+      const auto run = [&](const size_t l) {
+        apply_matrices.apply(exec, gsl::at(outputs, l).view,
+                             gsl::at(inputs, l).view);
+      };
+      const auto difference = [&](const size_t l) {
+        return max_difference(exec, gsl::at(outputs, l), outputs[0]);
+      };
+      time_layouts(recorder, settings, exec, "projection", kernel, points,
+                   elements, components,
+                   8.0 *
+                       static_cast<double>((points + fine_points) * elements) *
+                       static_cast<double>(components),
+                   run, difference);
+    }
+  }
+}
+
+// The sum of squares of each component over all points of all elements, one
+// reduction per component
+void norms(const gsl::not_null<Recorder*> recorder, const Settings& settings,
+           const Kokkos::DefaultExecutionSpace& exec) {
+  for (const bool native : {false, true}) {
+    const std::string kernel = native ? "norms_native" : "norms";
+    for (const size_t points : settings.kernel_sizes) {
+      for (const size_t components : settings.kernel_components) {
+        if (not settings.selected(kernel, points, components)) {
+          continue;
+        }
+        const size_t elements = elements_for(
+            settings.sweep_bytes / (8.0 * static_cast<double>(components)),
+            points);
+        auto inputs = make_batches(exec, points, components, elements);
+        std::array<Kokkos::View<double*>, number_of_layouts> results{};
+        for (size_t l = 0; l < number_of_layouts; ++l) {
+          fill(exec, gsl::at(inputs, l));
+          gsl::at(results, l) =
+              Kokkos::View<double*>{"batch layout norms", components};
+        }
+        exec.fence();
+        const auto run = [&](const size_t l) {
+          const Kokkos::RangePolicy<Kokkos::IndexType<size_t>> policy(
+              exec, 0, points * elements);
+          for (size_t c = 0; c < components; ++c) {
+            const auto result = Kokkos::subview(gsl::at(results, l), c);
+            if (native and is_flat(gsl::at(inputs, l).layout)) {
+              Kokkos::parallel_reduce(
+                  "batch layout norms", policy,
+                  ComponentSumOfSquaresNative{flat_view(gsl::at(inputs, l)), c},
+                  result);
+            } else {
+              Kokkos::parallel_reduce(
+                  "batch layout norms", policy,
+                  ComponentSumOfSquares{gsl::at(inputs, l).view, c}, result);
+            }
+          }
+        };
+        const auto difference = [&](const size_t l) {
+          return max_difference(exec, gsl::at(results, l), results[0]);
+        };
+        time_layouts(recorder, settings, exec, "norms", kernel, points,
+                     elements, components,
+                     8.0 * static_cast<double>(points * elements) *
+                         static_cast<double>(components),
+                     run, difference);
+      }
+    }
+  }
+}
+
 void run_experiments(const Settings& settings) {
   // NaNs and overflow in the synthetic data don't matter for the timing
   const ScopedFpeState disable_fpes{false};
@@ -1061,6 +1685,27 @@ void run_experiments(const Settings& settings) {
     }
     if (settings.runs("derivatives")) {
       derivatives(make_not_null(&recorder), settings, exec);
+    }
+    if (settings.runs("sparse")) {
+      sparse(make_not_null(&recorder), settings, exec);
+    }
+    if (settings.runs("gather")) {
+      gather(make_not_null(&recorder), settings, exec,
+             make_not_null(&generator));
+    }
+    if (settings.runs("stencil")) {
+      stencil(make_not_null(&recorder), settings, exec);
+    }
+    if (settings.runs("matrix")) {
+      matrix(make_not_null(&recorder), settings, exec,
+             make_not_null(&generator));
+    }
+    if (settings.runs("projection")) {
+      projection(make_not_null(&recorder), settings, exec,
+                 make_not_null(&generator));
+    }
+    if (settings.runs("norms")) {
+      norms(make_not_null(&recorder), settings, exec);
     }
     if (settings.runs("pointwise")) {
       gh_time_derivative(make_not_null(&recorder), settings, exec,

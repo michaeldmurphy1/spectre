@@ -13,6 +13,10 @@ set(LIBRARY_SOURCES
   Test_Tags.cpp
   )
 
+if (SPECTRE_KOKKOS)
+  list(APPEND LIBRARY_SOURCES Test_GaugeOnDeviceKokkos.cpp)
+endif()
+
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")
 
 target_link_libraries(
@@ -20,6 +24,7 @@ target_link_libraries(
   PRIVATE
   CoordinateMaps
   DataStructures
+  DataStructuresHelpers
   Domain
   DomainCreators
   FunctionsOfTime

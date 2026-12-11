@@ -7,6 +7,7 @@
 
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 
 namespace gh {
 namespace gauges {
@@ -27,9 +28,9 @@ namespace DampedHarmonicGauge_detail {
  * literature, e.g. \cite Deppe2018uye. We absorb that in \f$\sigma_r\f$.
  */
 template <typename DataType, size_t SpatialDim, typename Frame>
-void spatial_weight_function(gsl::not_null<Scalar<DataType>*> weight,
-                             const tnsr::I<DataType, SpatialDim, Frame>& coords,
-                             double sigma_r);
+KOKKOS_FUNCTION void spatial_weight_function(
+    gsl::not_null<Scalar<DataType>*> weight,
+    const tnsr::I<DataType, SpatialDim, Frame>& coords, double sigma_r);
 
 /*
  * Spacetime derivatives of the spatial weight function that enters the
@@ -46,7 +47,7 @@ void spatial_weight_function(gsl::not_null<Scalar<DataType>*> weight,
  * spatial, the time derivative is always zero.
  */
 template <typename DataType, size_t SpatialDim, typename Frame>
-void spacetime_deriv_of_spatial_weight_function(
+KOKKOS_FUNCTION void spacetime_deriv_of_spatial_weight_function(
     gsl::not_null<tnsr::a<DataType, SpatialDim, Frame>*> d4_weight,
     const tnsr::I<DataType, SpatialDim, Frame>& coords, double sigma_r,
     const Scalar<DataType>& weight_function);
@@ -57,10 +58,9 @@ void spacetime_deriv_of_spatial_weight_function(
  * Calculates:  \f$ logF = \mathrm{log}(\gamma^p/\alpha) \f$.
  */
 template <typename DataType>
-void log_factor_metric_lapse(gsl::not_null<Scalar<DataType>*> logfac,
-                             const Scalar<DataType>& lapse,
-                             const Scalar<DataType>& sqrt_det_spatial_metric,
-                             double exponent);
+KOKKOS_FUNCTION void log_factor_metric_lapse(
+    gsl::not_null<Scalar<DataType>*> logfac, const Scalar<DataType>& lapse,
+    const Scalar<DataType>& sqrt_det_spatial_metric, double exponent);
 
 template <typename DataType>
 Scalar<DataType> log_factor_metric_lapse(

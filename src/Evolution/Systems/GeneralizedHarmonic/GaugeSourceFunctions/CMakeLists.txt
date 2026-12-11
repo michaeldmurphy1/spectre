@@ -9,6 +9,7 @@ spectre_target_sources(
   DampedWaveHelpers.cpp
   DhGaugeParameters.cpp
   Dispatch.cpp
+  GaugeOnDeviceKokkos.cpp
   Gauges.cpp
   HalfPiPhiTwoNormals.cpp
   Harmonic.cpp
@@ -22,13 +23,18 @@ spectre_target_headers(
   HEADERS
   AnalyticChristoffel.hpp
   DampedHarmonic.hpp
+  DampedHarmonic.tpp
   DampedWaveHelpers.hpp
+  DampedWaveHelpers.tpp
   DhGaugeParameters.hpp
   Dispatch.hpp
   Dispatch.tpp
   Factory.hpp
+  GaugeOnDeviceKokkos.hpp
+  GaugeOnDeviceKokkos.tpp
   Gauges.hpp
   HalfPiPhiTwoNormals.hpp
+  HalfPiPhiTwoNormals.tpp
   Harmonic.hpp
   RegisterDerived.hpp
   SetPiAndPhiFromConstraints.hpp

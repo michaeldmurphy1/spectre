@@ -29,11 +29,7 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<size_t>& only_dg_block_ids,
     const bool subcell_enabled_at_external_boundary, const bool dg_patches,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs, const bool dg_patches,
-    const std::vector<std::unordered_set<Direction<Dim>>>&
-        dg_patch_external_boundaries,
-    const std::optional<size_t>& max_elements_per_dg_patch,
-    const size_t number_of_partitions) {
+    const bool dedicated_procs) {
   return evolution::patches::PatchTable<Dim>{
       blocks,
       initial_refinement_levels,
@@ -97,7 +93,7 @@ evolution::patches::PatchTable<Dim> patch_table(
         return typename evolution::patches::PatchTable<Dim>::Kind{
             evolution::patches::Method::FiniteDifference, std::move(dg_mesh)};
       },
-      max_elements_per_patch};
+      max_elements_per_patch, dedicated_procs};
 }
 
 #define DIM(data) BOOST_PP_TUPLE_ELEM(0, data)
@@ -112,11 +108,7 @@ evolution::patches::PatchTable<Dim> patch_table(
       const std::vector<size_t>& only_dg_block_ids,                      \
       bool subcell_enabled_at_external_boundary, bool dg_patches,        \
       const std::optional<size_t>& max_elements_per_patch,               \
-      bool dedicated_procs, bool dg_patches,                             \
-      const std::vector<std::unordered_set<Direction<DIM(data)>>>&       \
-          dg_patch_external_boundaries,                                  \
-      const std::optional<size_t>& max_elements_per_dg_patch,            \
-      size_t number_of_partitions);
+      bool dedicated_procs);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

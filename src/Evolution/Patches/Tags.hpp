@@ -29,4 +29,5 @@ struct MaxElementsPerPatch {
       "equal size. 'Auto' puts all of them in one patch."};
   using group = PatchesGroup;
 };
+
 }  // namespace evolution::patches::OptionTags

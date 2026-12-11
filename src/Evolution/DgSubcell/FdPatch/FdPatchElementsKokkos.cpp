@@ -48,8 +48,9 @@ FdPatchElements::FdPatchElements(
     const size_t number_of_packaged_variables,
     const size_t number_of_dg_packaged_variables,
     const size_t dg_packaged_variables_offset, const bool compute_cell_geometry)
-    : evolution::patches::PatchElements(exec, domain, patch_table, patch,
-                                        initial_refinement_levels),
+    : evolution::patches::PatchElements(
+          exec, domain, patch_table, patch, initial_refinement_levels,
+          evolution::patches::Method::FiniteDifference),
       subcell_mesh_(evolution::dg::subcell::fd::mesh(
           dg_mesh(),
           evolution::dg::auto_number_of_subcell_points_coefficients)),

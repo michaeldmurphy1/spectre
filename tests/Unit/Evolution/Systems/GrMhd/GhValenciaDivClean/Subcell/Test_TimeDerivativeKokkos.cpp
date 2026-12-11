@@ -61,6 +61,9 @@
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/GridToInertial.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/AllSolutions.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryConditions/BoundaryCondition.hpp"
@@ -281,8 +284,17 @@ void test(const gsl::not_null<std::mt19937*> generator,
           const Reconstructor& recons,
           const std::optional<double>& expansion_velocity,
           const bool div_per_cell = false,
-          const EquationsOfStateForTest& equations_of_state = polytrope()) {
+          const EquationsOfStateForTest& equations_of_state = polytrope(),
+          const bool damped_harmonic_gauge = false) {
   CAPTURE(pretty_type::short_name<Reconstructor>());
+  CAPTURE(damped_harmonic_gauge);
+  const std::unique_ptr<gh::gauges::GaugeCondition> gauge_condition =
+      damped_harmonic_gauge
+          ? std::unique_ptr<gh::gauges::GaugeCondition>(
+                std::make_unique<gh::gauges::DampedHarmonic>(
+                    5.0, std::array{1.0, 0.5, 1.5}, std::array{2, 3, 4}))
+          : std::unique_ptr<gh::gauges::GaugeCondition>(
+                std::make_unique<gh::gauges::Harmonic>());
   CAPTURE(recons.ghost_zone_size());
   CAPTURE(expansion_velocity);
   CAPTURE(div_per_cell);
@@ -507,9 +519,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
           evolution::dg::subcell::fd::ReconstructionMethod::DimByDim, false,
           ::fd::DerivativeOrder::Two, 1, 1, 1},
       damping_functions[0]->get_clone(), damping_functions[1]->get_clone(),
-      damping_functions[2]->get_clone(),
-      std::unique_ptr<gh::gauges::GaugeCondition>(
-          std::make_unique<gh::gauges::Harmonic>()),
+      damping_functions[2]->get_clone(), gauge_condition->get_clone(),
       grmhd::GhValenciaDivClean::fd::FilterOptions{spacetime_dissipation},
       fix_to_atmosphere);
   db::mutate_apply<ValenciaDivClean::ConservativeFromPrimitive>(
@@ -579,6 +589,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
       domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>;
   Variables<tmpl::list<
       inverse_jacobian_tag, domain::Tags::Coordinates<3, Frame::Grid>,
+      domain::Tags::Coordinates<3, Frame::Inertial>,
       subcell::TimeDerivativeOnDevice<
           ValenciaDivClean::BoundaryCorrections::Hll>::MeshVelocity>>
       cell_geometry_vars{number_of_cells};
@@ -587,6 +598,9 @@ void test(const gsl::not_null<std::mt19937*> generator,
       box);
   get<domain::Tags::Coordinates<3, Frame::Grid>>(cell_geometry_vars) =
       db::get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Grid>>(box);
+  get<domain::Tags::Coordinates<3, Frame::Inertial>>(cell_geometry_vars) =
+      db::get<evolution::dg::subcell::Tags::Coordinates<3, Frame::Inertial>>(
+          box);
   for (size_t i = 0; i < 3; ++i) {
     get<subcell::TimeDerivativeOnDevice<
         ValenciaDivClean::BoundaryCorrections::Hll>::MeshVelocity>(
@@ -673,7 +687,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
       dg_mesh,
       subcell::hydro_reconstructor_on_device<TheSystem>(recons),
       subcell::spacetime_reconstruction_degree<TheSystem>(recons),
-      spacetime_dissipation};
+      spacetime_dissipation,
+      gh::gauges::gauge_on_device(*gauge_condition)};
   PatchVariables<subcell::dt_tags_on_device> dt_vars{exec, number_of_cells, 1};
   DeferredPointwiseStatus<ValenciaDivClean::fd::face_atmosphere_snapshot_tags>
       face_status{exec};
@@ -690,6 +705,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
       make_not_null(&face_status), padded, hydro_ghost_variables, primitives,
       get<::Tags::PatchView<inverse_jacobian_tag>>(cell_geometry_batch),
       get<::Tags::PatchView<domain::Tags::Coordinates<3, Frame::Grid>>>(
+          cell_geometry_batch),
+      get<::Tags::PatchView<domain::Tags::Coordinates<3, Frame::Inertial>>>(
           cell_geometry_batch),
       mesh_velocity, face_geometry, cell_geometry,
       div_per_cell
@@ -766,5 +783,11 @@ SPECTRE_TEST_CASE(
        hybrid_spectral());
   test(make_not_null(&generator), fixed_monotonised_central, {}, false,
        hybrid_spectral());
+  // The damped harmonic gauge, on a static and a moving mesh
+  for (const std::optional<double> expansion_velocity :
+       {std::optional<double>{}, std::optional<double>{0.5}}) {
+    test(make_not_null(&generator), monotonised_central, expansion_velocity,
+         false, polytrope(), true);
+  }
 }
 }  // namespace grmhd::GhValenciaDivClean

@@ -234,7 +234,8 @@ TimeDerivativeOnDevice<Correction>::TimeDerivativeOnDevice(
     const Mesh<dim>& dg_mesh,
     ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor,
     const size_t spacetime_reconstruction_degree,
-    std::optional<double> spacetime_dissipation)
+    std::optional<double> spacetime_dissipation,
+    const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge)
     : number_of_elements_(number_of_elements),
       subcell_extents_(
           evolution::dg::subcell::fd::mesh(
@@ -244,6 +245,7 @@ TimeDerivativeOnDevice<Correction>::TimeDerivativeOnDevice(
       ghost_zone_size_(hydro_reconstructor.ghost_zone_size()),
       spacetime_reconstruction_degree_(spacetime_reconstruction_degree),
       spacetime_dissipation_(std::move(spacetime_dissipation)),
+      gauge_(gauge),
       grmhd_(exec, number_of_elements, dg_mesh,
              std::move(hydro_reconstructor)) {
   ASSERT(spacetime_reconstruction_degree_ / 2 + 1 <= ghost_zone_size_,
@@ -280,6 +282,8 @@ void TimeDerivativeOnDevice<Correction>::apply(
     const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
     const ::fd::device::BatchInverseJacobian<dim>& inverse_jacobian,
     const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>& grid_coordinates,
+    const Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>&
+        inertial_coordinates,
     const std::optional<Batch<MeshVelocity>>& mesh_velocity,
     const PatchVariables<evolution::dg::subcell::fd_patch::inertial_face_tags>&
         face_geometry,
@@ -372,18 +376,19 @@ void TimeDerivativeOnDevice<Correction>::apply(
       get<::Tags::PatchView<spacetime_metric_tag>>(evolved);
   const auto pi = get<::Tags::PatchView<pi_tag>>(evolved);
   const auto phi = get<::Tags::PatchView<phi_tag>>(evolved);
-  gh_.apply(exec,
-            get<::Tags::PatchView<::Tags::dt<spacetime_metric_tag>>>(*dt_vars),
-            get<::Tags::PatchView<::Tags::dt<pi_tag>>>(*dt_vars),
-            get<::Tags::PatchView<::Tags::dt<phi_tag>>>(*dt_vars),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 0>>>(derivatives_),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 1>>>(derivatives_),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 2>>>(derivatives_),
-            spacetime_metric, pi, phi,
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
-            mesh_velocity, std::nullopt, std::nullopt);
+  gh_.apply(
+      exec, get<::Tags::PatchView<::Tags::dt<spacetime_metric_tag>>>(*dt_vars),
+      get<::Tags::PatchView<::Tags::dt<pi_tag>>>(*dt_vars),
+      get<::Tags::PatchView<::Tags::dt<phi_tag>>>(*dt_vars),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 0>>>(derivatives_),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 1>>>(derivatives_),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 2>>>(derivatives_),
+      spacetime_metric, pi, phi,
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
+      mesh_velocity, gauge_,
+      gauge_.has_value() ? std::optional{inertial_coordinates} : std::nullopt);
 
   // 5. The spacetime variables at the cell centers for the GRMHD sources
   const auto& gh_cache = gh_.cache();

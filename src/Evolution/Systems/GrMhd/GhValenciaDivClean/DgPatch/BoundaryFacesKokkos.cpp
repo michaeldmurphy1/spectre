@@ -198,6 +198,7 @@ void BoundaryFaces::gather(
     const PatchVariables<subcell::dt_tags_on_device>& volume_dt,
     const PatchVariables<domain::inertial_geometry_tags<3, true>>& geometry) {
   using geometry_tags = domain::inertial_geometry_tags<3, true>;
+  gauge_gathered_ = volume_terms.gauge().has_value();
   for (size_t face = 0; face < face_directions_.size(); ++face) {
     if (conditions_in_direction_[face].empty()) {
       continue;
@@ -223,6 +224,13 @@ void BoundaryFaces::gather(
         gh::TimeDerivativeOnDevice::cache_tags, input_tags>(
         exec, faces, volume_terms.gh_cache().view(), volume_extents_, dimension,
         upper, slots);
+    if (volume_terms.gauge().has_value()) {
+      gather_tags<tmpl::list<gh::Tags::GaugeH<DataVector, 3>,
+                             gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>,
+                  gh::TimeDerivativeOnDevice::gauge_cache_tags, input_tags>(
+          exec, faces, volume_terms.gh_gauge_cache().view(), volume_extents_,
+          dimension, upper, slots);
+    }
     gather_tags<VolumeTermsOnDevice::deriv_tags,
                 VolumeTermsOnDevice::deriv_tags, input_tags>(
         exec, faces, volume_terms.derivatives().view(), volume_extents_,
@@ -406,13 +414,15 @@ void BoundaryFaces::apply(const BoundaryCorrectionOnDevice& boundary_correction,
         get<::Tags::deriv<gr::Tags::SpacetimeMetric<DataVector, 3>,
                           tmpl::size_t<3>, Frame::Inertial>>(inputs),
         get<gh::Tags::Phi<DataVector, 3>>(inputs));
-    // The harmonic gauge
-    for (auto& component : get<gh::Tags::GaugeH<DataVector, 3>>(interior)) {
-      component = 0.0;
-    }
-    for (auto& component :
-         get<gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>(interior)) {
-      component = 0.0;
+    // The harmonic gauge (otherwise they are gathered from the volume)
+    if (not gauge_gathered_) {
+      for (auto& component : get<gh::Tags::GaugeH<DataVector, 3>>(interior)) {
+        component = 0.0;
+      }
+      for (auto& component :
+           get<gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>(interior)) {
+        component = 0.0;
+      }
     }
 
     // The unit normal covector and normal vector, as the host normalizes

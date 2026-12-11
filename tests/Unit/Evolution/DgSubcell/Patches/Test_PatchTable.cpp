@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -88,18 +89,21 @@ void test_external_boundary() {
                           {{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0, 2.0, 3.0}}});
   const std::vector<std::array<size_t, 2>> refinement(9, {{1, 1}});
   const std::vector<std::array<size_t, 2>> extents(9, {{4, 4}});
-  for (const bool enabled_at_external_boundary : {true, false}) {
-    CAPTURE(enabled_at_external_boundary);
-    const auto patches = patch_table<2>(domain.blocks(), refinement, extents,
-                                        Spectral::Quadrature::GaussLobatto, {},
-                                        enabled_at_external_boundary);
-    CHECK(patches.number_of_patches() == 1);
-    // 4 elements per block. Without subcell at the external boundary, corner
-    // blocks keep 1 element, edge blocks 2 and the central block 4.
-    CHECK(patches.number_of_elements() ==
-          (enabled_at_external_boundary ? 36 : 16));
-    check_consistency(patches, domain, refinement, extents, {},
-                      enabled_at_external_boundary);
+  const auto patches =
+      patch_table<2>(domain.blocks(), refinement, extents,
+                     Spectral::Quadrature::GaussLobatto, {}, true, false);
+  // All elements in one FD patch, across the blocks
+  CHECK(patches.number_of_patches() == 1);
+  CHECK(patches.number_of_elements() == 36);
+  check_consistency(patches, domain, refinement, extents, {}, true);
+  for (const bool dg_patches : {false, true}) {
+    CHECK_THROWS_WITH(
+        patch_table<2>(domain.blocks(), refinement, extents,
+                       Spectral::Quadrature::GaussLobatto, {}, false,
+                       dg_patches),
+        Catch::Matchers::ContainsSubstring(
+            "may switch between DG and FD (it doesn't start on the subcell "
+            "grid but may use subcell), which patches don't support"));
   }
 }
 
@@ -296,71 +300,6 @@ void test_partitions() {
       CHECK((column < 10 ? 0_st : (column < 21 ? 1_st : 2_st)) == patch);
     }
   }
-}
-
-// Elements that may use subcell held on DG where the DG patches support them
-void test_reassign() {
-  using evolution::dg::subcell::patches::reassign;
-  using evolution::patches::Method;
-  // Three blocks [0, 1], [1, 2] and [2, 3] (x) times [0, 1] (y) of 4 x 4
-  // elements each. The last block is DG-only, so the elements of the middle
-  // block next to it never use subcell either: they are in a DG patch with
-  // the same mesh as the FD patch of the others.
-  const auto domain = rectilinear_domain<2>(
-      Index<2>{3, 1},
-      std::array<std::vector<double>, 2>{{{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0}}});
-  const std::vector<std::array<size_t, 2>> refinement(3, {{2, 2}});
-  const std::vector<std::array<size_t, 2>> extents(3, {{4, 4}});
-  const std::vector<std::unordered_set<Direction<2>>> all_boundaries(
-      3, std::unordered_set<Direction<2>>{
-             Direction<2>::lower_xi(), Direction<2>::upper_xi(),
-             Direction<2>::lower_eta(), Direction<2>::upper_eta()});
-  const auto initial = patch_table<2>(domain.blocks(), refinement, extents,
-                                      Spectral::Quadrature::GaussLobatto, {2},
-                                      true, true, std::nullopt, all_boundaries);
-  REQUIRE(initial.number_of_patches() == 2);
-  CHECK(initial.method(0) == Method::FiniteDifference);
-  CHECK(initial.method(1) == Method::DiscontinuousGalerkin);
-  CHECK(initial.element_ids(0).size() == 28);
-  CHECK(initial.element_ids(1).size() == 20);
-  const auto id = [](const size_t block, const size_t x, const size_t y) {
-    return ElementId<2>{block, {{SegmentId{2, x}, SegmentId{2, y}}}};
-  };
-  const auto method_of = [](const auto& table, const ElementId<2>& element) {
-    return table.method(table.location(element).patch);
-  };
-  CHECK(reassign(initial, domain.blocks(), refinement, {}) == initial);
-  // An interior element, an element at the external boundary, and one whose
-  // FD neighbor is in the other block
-  const auto reassigned = reassign(initial, domain.blocks(), refinement,
-                                   {id(0, 1, 1), id(0, 2, 0), id(0, 3, 2)});
-  REQUIRE(reassigned.number_of_patches() == 2);
-  CHECK(method_of(reassigned, id(0, 1, 1)) == Method::DiscontinuousGalerkin);
-  CHECK(method_of(reassigned, id(0, 2, 0)) == Method::FiniteDifference);
-  CHECK(method_of(reassigned, id(0, 3, 2)) == Method::FiniteDifference);
-  CHECK(method_of(reassigned, id(0, 2, 1)) == Method::FiniteDifference);
-  CHECK(reassigned.element_ids(0).size() == 27);
-  CHECK(reassigned.element_ids(1).size() == 21);
-  CHECK(reassigned.number_of_elements() == 48);
-  // Two neighbors across the blocks support each other
-  const auto pair = reassign(initial, domain.blocks(), refinement,
-                             {id(0, 3, 2), id(1, 0, 2)});
-  CHECK(method_of(pair, id(0, 3, 2)) == Method::DiscontinuousGalerkin);
-  CHECK(method_of(pair, id(1, 0, 2)) == Method::DiscontinuousGalerkin);
-  // All elements that may use subcell: all but those at the external
-  // boundaries and next to the FD ones there
-  const auto all =
-      reassign(initial, domain.blocks(), refinement,
-               {initial.element_ids(0).begin(), initial.element_ids(0).end()});
-  CHECK(all.number_of_patches() == 2);
-  CHECK(all.element_ids(0).size() + all.element_ids(1).size() == 48);
-  // Without a DG patch of their mesh the elements stay FD
-  const auto only_fd =
-      patch_table<2>(domain.blocks(), refinement, extents,
-                     Spectral::Quadrature::GaussLobatto, {}, true, false);
-  REQUIRE(only_fd.number_of_patches() == 1);
-  CHECK(reassign(only_fd, domain.blocks(), refinement, {id(0, 1, 1)}) ==
-        only_fd);
 }
 
 // Elements with different DG meshes are in different patches, numbered by
@@ -594,5 +533,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.Patches.PatchTable",
                   "[Evolution][Unit]") {
   test_external_boundary();
   test_split_blocks();
+  test_different_meshes();
   test_tag();
 }

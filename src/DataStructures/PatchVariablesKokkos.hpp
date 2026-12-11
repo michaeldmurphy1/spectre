@@ -237,4 +237,31 @@ void deep_copy(const ExecSpace& exec,
   Kokkos::deep_copy(exec, destination->view(), source.view());
 }
 
+/*!
+ * \brief The tensor `patch_tensor` of a patch (e.g. from
+ * `get<Tags::PatchView<Tag>>(patch)`) at grid point `i` of element `e`, copied
+ * to the host.
+ *
+ * Only that grid point is copied, so this is cheap enough to report an error
+ * at a grid point of data that stays on the device. It waits for `exec` to
+ * complete.
+ */
+template <typename ExecSpace, typename PatchTensor>
+  requires Kokkos::is_execution_space_v<ExecSpace>
+auto extract_point_to_host(const ExecSpace& exec,
+                           const PatchTensor& patch_tensor, const size_t i,
+                           const size_t e) {
+  TensorMetafunctions::swap_type<double, PatchTensor> result{};
+  const Kokkos::View<double*, Kokkos::HostSpace> host_values{
+      "extract_point_to_host", patch_tensor.size()};
+  for (size_t component = 0; component < patch_tensor.size(); ++component) {
+    Kokkos::deep_copy(exec, Kokkos::subview(host_values, component),
+                      Kokkos::subview(patch_tensor[component], i, e));
+  }
+  exec.fence("extract_point_to_host");
+  for (size_t component = 0; component < patch_tensor.size(); ++component) {
+    result[component] = host_values(component);
+  }
+  return result;
+}
 #endif  // SPECTRE_KOKKOS

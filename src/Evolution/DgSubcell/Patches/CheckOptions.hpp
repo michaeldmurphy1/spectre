@@ -5,6 +5,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "NumericalAlgorithms/FiniteDifference/DerivativeOrder.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Time/LtsMode.hpp"
@@ -37,7 +38,8 @@ namespace evolution::dg::subcell::patches {
  *
  * The `box` is that of a patch, with the
  * `evolution::dg::subcell::Tags::SubcellOptions<3>` and the
- * `::Tags::LtsMode`.
+ * `::Tags::LtsMode`. The `cache` holds the
+ * `evolution::dg::Tags::NumberOfSubcellPointsCoefficients`.
  */
 template <typename DbTagsList, typename Metavariables>
 void check_options(const db::DataBox<DbTagsList>& box,
@@ -46,6 +48,16 @@ void check_options(const db::DataBox<DbTagsList>& box,
       db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box);
   if (not subcell_options.always_use_subcells()) {
     ERROR("Patches need AlwaysUseSubcells.");
+  }
+  if (const auto& coefficients =
+          Parallel::get<evolution::dg::Tags::NumberOfSubcellPointsCoefficients>(
+              cache);
+      coefficients !=
+      evolution::dg::auto_number_of_subcell_points_coefficients) {
+    ERROR(
+        "Patches only support the default NumberOfSubcellPoints (2N-1 FD grid "
+        "points per dimension for N DG grid points), but got the coefficients "
+        << coefficients);
   }
   if (subcell_options.finite_difference_derivative_order() !=
       ::fd::DerivativeOrder::Two) {

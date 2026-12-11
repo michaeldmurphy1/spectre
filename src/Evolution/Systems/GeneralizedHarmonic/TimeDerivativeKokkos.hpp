@@ -10,6 +10,8 @@
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
+#include "Domain/Tags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/ConstraintDampingTags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -22,8 +24,8 @@
 namespace gh {
 /*!
  * \brief The time derivative of the generalized harmonic system
- * (`gh::TimeDerivative`) with the harmonic gauge (\f$H_a = 0\f$) for a batch
- * of elements on the device.
+ * (`gh::TimeDerivative`) with the harmonic or the damped harmonic gauge for a
+ * batch of elements on the device.
  *
  * \details The kernels are written with tensor expressions in
  * `gh::time_derivative_kernels`, with the batches read and written at the grid
@@ -34,30 +36,38 @@ namespace gh {
  * `gh::TimeDerivative` on the host (see `apply()`).
  *
  * A single kernel per grid point would hold hundreds of temporaries and spill
- * to local memory. Instead the time derivative is split into three kernels,
- * which communicate through a cache in device memory that is allocated once:
+ * to local memory. Instead the time derivative is split into kernels, which
+ * communicate through a cache in device memory that is allocated once:
  * 1. the lapse, shift and inverse spatial metric, \f$\partial_t g_{ab}\f$,
  *    and from the Christoffel symbols of the first kind with the last index
  *    raised, \f$\Gamma_{ab}{}^c\f$, only what \f$\partial_t \Pi_{ab}\f$
- *    needs: their trace, the gauge constraint \f$C_a = \Gamma_{ab}{}^b\f$
- *    (for the harmonic gauge), and the contraction
+ *    needs: their trace (part of the gauge constraint
+ *    \f$C_a = H_a + \Gamma_{ab}{}^b\f$), and the contraction
  *    \f$\Gamma_{ac}{}^d \Gamma_{bd}{}^c\f$ (`ChristoffelContraction`, 10
  *    components instead of the 64 of \f$\Gamma_{ab}{}^c\f$);
- * 2. \f$\partial_t \Pi_{ab}\f$, with one thread per grid point that computes
+ * 2. for a gauge other than the harmonic gauge (\f$H_a = 0\f$), the gauge
+ *    source function \f$H_a\f$ and its spacetime derivative
+ *    \f$\partial_a H_b\f$ (see `gauges::DampedHarmonicOnDevice`), which it
+ *    adds to the gauge constraint, and the gauge terms of
+ *    \f$\partial_t \Pi_{ab}\f$ before the factor of the lapse,
+ *    \f$2 H^d \Gamma_{dab} - \partial_a H_b - \partial_b H_a\f$
+ *    (`GaugeDtPiTerm`), in a cache of their own;
+ * 3. \f$\partial_t \Pi_{ab}\f$, with one thread per grid point that computes
  *    all ten components;
- * 3. \f$\partial_t \Phi_{iab}\f$.
+ * 4. \f$\partial_t \Phi_{iab}\f$.
  *
  * To keep few values in registers, the kernels read the cached values once
  * but recompute the cheap contractions of \f$\Pi\f$ and \f$\Phi\f$ with the
  * inverse metrics where they are used instead of storing them, and the
  * components of \f$\partial_t \Pi_{ab}\f$ with time indices are evaluated
  * separately (see `gh::time_derivative_kernels`). The kernels are compiled
- * separately for moving and static meshes, so that the static case doesn't
- * reserve registers for the mesh velocity. The tensor indices are compile-time
- * constants, so the compiler keeps the values in registers. The grid points of
- * a component are contiguous in memory (see `PatchVariables`), so neighboring
- * threads read neighboring values. The results differ from `gh::TimeDerivative`
- * by roundoff, because the terms are summed in a different order (e.g. the
+ * separately for moving and static meshes and for the two gauges, so that the
+ * static mesh and the harmonic gauge don't reserve registers for the terms
+ * they don't have. The tensor indices are compile-time constants, so the
+ * compiler keeps the values in registers. The grid points of a component are
+ * contiguous in memory (see `PatchVariables`), so neighboring threads read
+ * neighboring values. The results differ from `gh::TimeDerivative` by
+ * roundoff, because the terms are summed in a different order (e.g. the
  * contraction of the Christoffel symbols is summed on its own).
  *
  * \par Performance
@@ -113,6 +123,20 @@ class TimeDerivativeOnDevice {
     using type = tnsr::aa<DataVector, dim, Frame::Inertial>;
   };
 
+  /// The gauge terms of \f$\partial_t \Pi_{ab}\f$ before the factor of the
+  /// lapse, \f$2 H^d \Gamma_{dab} - \partial_a H_b - \partial_b H_a\f$
+  struct GaugeDtPiTerm : db::SimpleTag {
+    using type = tnsr::aa<DataVector, dim, Frame::Inertial>;
+  };
+
+  /// The gauge source function, its spacetime derivative and their terms in
+  /// \f$\partial_t \Pi_{ab}\f$, which are only computed (and allocated)
+  /// for gauges other than the harmonic gauge
+  using gauge_cache_tags =
+      tmpl::list<Tags::GaugeH<DataVector, dim, Frame::Inertial>,
+                 Tags::SpacetimeDerivGaugeH<DataVector, dim, Frame::Inertial>,
+                 GaugeDtPiTerm>;
+
   /// The intermediate results in device memory
   using cache_tags =
       tmpl::list<gr::Tags::Lapse<DataVector>, gr::Tags::Shift<DataVector, dim>,
@@ -129,6 +153,11 @@ class TimeDerivativeOnDevice {
    * term \f$v^i \partial_i u\f$ that the host adds after
    * `gh::TimeDerivative` (in the evolution loop), so that the moving mesh
    * needs no extra pass over the derivatives.
+   *
+   * The `gauge` is the gauge condition (see `gauges::gauge_on_device()`):
+   * `std::nullopt` for the harmonic gauge, which needs no `inertial_coords`,
+   * or the damped harmonic gauge, which is evaluated at the
+   * `inertial_coords`.
    */
   void apply(const Kokkos::DefaultExecutionSpace& exec,
              const Batch<::Tags::dt<spacetime_metric_tag>>& dt_spacetime_metric,
@@ -142,13 +171,24 @@ class TimeDerivativeOnDevice {
              const Batch<Tags::ConstraintGamma0>& gamma0,
              const Batch<Tags::ConstraintGamma1>& gamma1,
              const Batch<Tags::ConstraintGamma2>& gamma2,
-             const std::optional<Batch<MeshVelocity>>& mesh_velocity);
+             const std::optional<Batch<MeshVelocity>>& mesh_velocity,
+             const std::optional<gauges::DampedHarmonicOnDevice>& gauge,
+             const std::optional<
+                 Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>>&
+                 inertial_coords);
 
   /// The intermediate results of the last `apply()`, e.g. for tests
   const PatchVariables<cache_tags>& cache() const { return cache_; }
 
+  /// The gauge source function and its derivative of the last `apply()`, if
+  /// the gauge isn't the harmonic gauge, e.g. for the boundary conditions
+  const PatchVariables<gauge_cache_tags>& gauge_cache() const {
+    return gauge_cache_;
+  }
+
  private:
   PatchVariables<cache_tags> cache_{};
+  PatchVariables<gauge_cache_tags> gauge_cache_{};
 };
 }  // namespace gh
 #endif  // SPECTRE_KOKKOS

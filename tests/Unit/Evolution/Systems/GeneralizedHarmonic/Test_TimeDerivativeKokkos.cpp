@@ -12,6 +12,10 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/Tags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivative.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
@@ -42,7 +46,8 @@ using argument_tags =
                Device::deriv<Device::pi_tag>, Device::deriv<Device::phi_tag>,
                Device::spacetime_metric_tag, Device::pi_tag, Device::phi_tag,
                gh::Tags::ConstraintGamma0, gh::Tags::ConstraintGamma1,
-               gh::Tags::ConstraintGamma2, Device::MeshVelocity>;
+               gh::Tags::ConstraintGamma2, Device::MeshVelocity,
+               domain::Tags::Coordinates<dim, Frame::Inertial>>;
 
 // Random arguments with a spacetime metric close to Minkowski, so that the
 // lapse is real
@@ -67,21 +72,25 @@ Variables<argument_tags> make_arguments(
   return args;
 }
 
-Variables<return_tags> apply_on_host(const Variables<argument_tags>& args,
-                                     const bool moving_mesh) {
+// The time derivative on the host, with its temporaries in `temps`
+Variables<return_tags> apply_on_host(
+    const gsl::not_null<Variables<Host::temporary_tags>*> temps,
+    const Variables<argument_tags>& args, const bool moving_mesh,
+    const gh::gauges::GaugeCondition& gauge_condition) {
   const size_t num_points = args.number_of_grid_points();
   Variables<return_tags> result{num_points};
-  Variables<Host::temporary_tags> temps{num_points};
+  temps->initialize(num_points);
   const Mesh<dim> mesh{2, Spectral::Basis::Legendre,
                        Spectral::Quadrature::GaussLobatto};
-  const tnsr::I<DataVector, dim> inertial_coords{num_points, 0.0};
+  const auto& inertial_coords =
+      get<domain::Tags::Coordinates<dim, Frame::Inertial>>(args);
   const InverseJacobian<DataVector, dim, Frame::ElementLogical, Frame::Inertial>
       inverse_jacobian{num_points, 0.0};
   [&]<typename... TempTags>(tmpl::list<TempTags...> /*meta*/) {
     Host::apply(make_not_null(&get<tmpl::at_c<return_tags, 0>>(result)),
                 make_not_null(&get<tmpl::at_c<return_tags, 1>>(result)),
                 make_not_null(&get<tmpl::at_c<return_tags, 2>>(result)),
-                make_not_null(&get<TempTags>(temps))...,
+                make_not_null(&get<TempTags>(*temps))...,
                 get<tmpl::at_c<argument_tags, 0>>(args),
                 get<tmpl::at_c<argument_tags, 1>>(args),
                 get<tmpl::at_c<argument_tags, 2>>(args),
@@ -89,8 +98,8 @@ Variables<return_tags> apply_on_host(const Variables<argument_tags>& args,
                 get<Device::pi_tag>(args), get<Device::phi_tag>(args),
                 get<gh::Tags::ConstraintGamma0>(args),
                 get<gh::Tags::ConstraintGamma1>(args),
-                get<gh::Tags::ConstraintGamma2>(args), gh::gauges::Harmonic{},
-                mesh, 0.0, inertial_coords, inverse_jacobian,
+                get<gh::Tags::ConstraintGamma2>(args), gauge_condition, mesh,
+                0.0, inertial_coords, inverse_jacobian,
                 moving_mesh ? std::optional{get<Device::MeshVelocity>(args)}
                             : std::nullopt);
   }(Host::temporary_tags{});
@@ -118,7 +127,9 @@ void apply_on_device(const gsl::not_null<Device*> time_derivative,
                      const Kokkos::DefaultExecutionSpace& exec,
                      const PatchVariables<return_tags>& results,
                      const PatchVariables<argument_tags>& arguments,
-                     const bool moving_mesh) {
+                     const bool moving_mesh,
+                     const std::optional<gh::gauges::DampedHarmonicOnDevice>&
+                         gauge = std::nullopt) {
   const auto arg = [&arguments]<typename Tag>(Tag /*meta*/) -> const auto& {
     return get<::Tags::PatchView<Tag>>(arguments);
   };
@@ -131,13 +142,22 @@ void apply_on_device(const gsl::not_null<Device*> time_derivative,
       arg(Device::pi_tag{}), arg(Device::phi_tag{}),
       arg(gh::Tags::ConstraintGamma0{}), arg(gh::Tags::ConstraintGamma1{}),
       arg(gh::Tags::ConstraintGamma2{}),
-      moving_mesh ? std::optional{arg(Device::MeshVelocity{})} : std::nullopt);
+      moving_mesh ? std::optional{arg(Device::MeshVelocity{})} : std::nullopt,
+      gauge,
+      gauge.has_value()
+          ? std::optional{arg(
+                domain::Tags::Coordinates<dim, Frame::Inertial>{})}
+          : std::nullopt);
 }
 
 // The device time derivative agrees with `gh::TimeDerivative` with the
-// harmonic gauge, for several elements with different data
-void test_same_as_time_derivative(const gsl::not_null<std::mt19937*> generator,
-                                  const bool moving_mesh) {
+// `gauge_condition`, for several elements with different data
+void test_same_as_time_derivative(
+    const gsl::not_null<std::mt19937*> generator, const bool moving_mesh,
+    const gh::gauges::GaugeCondition& gauge_condition) {
+  CAPTURE(moving_mesh);
+  CAPTURE(gauge_condition.is_harmonic());
+  const auto gauge = gh::gauges::gauge_on_device(gauge_condition);
   const Kokkos::DefaultExecutionSpace exec{};
   const size_t number_of_points = 20;
   const size_t number_of_elements = 3;
@@ -159,7 +179,7 @@ void test_same_as_time_derivative(const gsl::not_null<std::mt19937*> generator,
   // Twice, to check that the cache is reused
   for (size_t i = 0; i < 2; ++i) {
     apply_on_device(make_not_null(&time_derivative), exec, results, arguments,
-                    moving_mesh);
+                    moving_mesh, gauge);
   }
   PatchVariables<return_tags, Kokkos::HostSpace> host_results{
       number_of_points, number_of_elements};
@@ -171,8 +191,35 @@ void test_same_as_time_derivative(const gsl::not_null<std::mt19937*> generator,
   for (size_t e = 0; e < number_of_elements; ++e) {
     Variables<return_tags> device_result{};
     set_data_ref_to_element(make_not_null(&device_result), host_results, e);
-    const auto expected = apply_on_host(element_arguments[e], moving_mesh);
+    Variables<Host::temporary_tags> temps{};
+    const auto expected =
+        apply_on_host(make_not_null(&temps), element_arguments[e], moving_mesh,
+                      gauge_condition);
     CHECK_VARIABLES_CUSTOM_APPROX(device_result, expected, custom_approx);
+  }
+  if (gauge.has_value()) {
+    // The gauge source function and its derivative, e.g. for the boundary
+    // conditions
+    PatchVariables<Device::gauge_cache_tags, Kokkos::HostSpace> host_gauge{
+        number_of_points, number_of_elements};
+    deep_copy(exec, make_not_null(&host_gauge), time_derivative.gauge_cache());
+    exec.fence();
+    for (size_t e = 0; e < number_of_elements; ++e) {
+      Variables<Device::gauge_cache_tags> device_gauge{};
+      set_data_ref_to_element(make_not_null(&device_gauge), host_gauge, e);
+      Variables<Host::temporary_tags> temps{};
+      apply_on_host(make_not_null(&temps), element_arguments[e], moving_mesh,
+                    gauge_condition);
+      CHECK_ITERABLE_CUSTOM_APPROX(
+          (get<gh::Tags::GaugeH<DataVector, dim>>(device_gauge)),
+          (get<gh::Tags::GaugeH<DataVector, dim>>(temps)), custom_approx);
+      CHECK_ITERABLE_CUSTOM_APPROX(
+          (get<gh::Tags::SpacetimeDerivGaugeH<DataVector, dim>>(device_gauge)),
+          (get<gh::Tags::SpacetimeDerivGaugeH<DataVector, dim>>(temps)),
+          custom_approx);
+    }
+  } else {
+    CHECK(time_derivative.gauge_cache().number_of_elements() == 0);
   }
 }
 
@@ -288,7 +335,13 @@ void benchmark_on_device() {
 SPECTRE_TEST_CASE("Unit.Evolution.Systems.Gh.TimeDerivative.Kokkos",
                   "[Unit][Evolution][Kokkos]") {
   MAKE_GENERATOR(generator);
-  test_same_as_time_derivative(make_not_null(&generator), false);
-  test_same_as_time_derivative(make_not_null(&generator), true);
+  const gh::gauges::DampedHarmonic damped_harmonic{
+      2.0, {{1.0, 0.5, 1.5}}, {{2, 3, 4}}};
+  for (const bool moving_mesh : {false, true}) {
+    test_same_as_time_derivative(make_not_null(&generator), moving_mesh,
+                                 gh::gauges::Harmonic{});
+    test_same_as_time_derivative(make_not_null(&generator), moving_mesh,
+                                 damped_harmonic);
+  }
   benchmark_on_device();
 }

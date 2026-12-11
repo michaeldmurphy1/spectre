@@ -11,7 +11,9 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Tensor/Expressions/AtPointKokkos.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.tpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKernels.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
@@ -46,6 +48,13 @@ struct Arguments {
   Batch<Class::ChristoffelContraction> christoffel_contraction;
   Batch<Tags::GaugeConstraint<DataVector, dim, Frame::Inertial>>
       gauge_constraint;
+  // The gauge, if not the harmonic gauge
+  gauges::DampedHarmonicOnDevice gauge;
+  Batch<domain::Tags::Coordinates<dim, Frame::Inertial>> inertial_coords;
+  Batch<Tags::GaugeH<DataVector, dim, Frame::Inertial>> gauge_h;
+  Batch<Tags::SpacetimeDerivGaugeH<DataVector, dim, Frame::Inertial>>
+      d4_gauge_h;
+  Batch<Class::GaugeDtPiTerm> gauge_dt_pi_term;
   size_t number_of_points;
 };
 
@@ -95,19 +104,59 @@ struct MetricKernel {
   }
 };
 
-template <bool HasMeshVelocity>
+// Evaluates the gauge source function and its derivative (stored in the
+// gauge cache) and their terms in the GH equations
+struct GaugeKernel {
+  Arguments args;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const Point at{k, args.number_of_points};
+    tnsr::aa<double, dim> spacetime_metric{};
+    tnsr::aa<double, dim> pi{};
+    tnsr::iaa<double, dim> phi{};
+    tnsr::I<double, dim> coords{};
+    tenex::evaluate<ti::a, ti::b>(make_not_null(&spacetime_metric),
+                                  at(args.spacetime_metric)(ti::a, ti::b));
+    tenex::evaluate<ti::a, ti::b>(make_not_null(&pi),
+                                  at(args.pi)(ti::a, ti::b));
+    tenex::evaluate<ti::i, ti::a, ti::b>(make_not_null(&phi),
+                                         at(args.phi)(ti::i, ti::a, ti::b));
+    tenex::evaluate<ti::I>(make_not_null(&coords),
+                           at(args.inertial_coords)(ti::I));
+    tnsr::a<double, dim> gauge_h{};
+    tnsr::ab<double, dim> d4_gauge_h{};
+    args.gauge(make_not_null(&gauge_h), make_not_null(&d4_gauge_h),
+               spacetime_metric, pi, phi, coords);
+    tenex::evaluate<ti::a>(at(args.gauge_h), gauge_h(ti::a));
+    tenex::evaluate<ti::a, ti::b>(at(args.d4_gauge_h),
+                                  d4_gauge_h(ti::a, ti::b));
+    kernels::Temporaries<double> temps{1};
+    kernels::gauge_kernel<double>(
+        make_not_null(&temps), at(args.gauge_constraint),
+        at(args.gauge_dt_pi_term), gauge_h, d4_gauge_h, pi, phi, at(args.lapse),
+        at(args.shift), at(args.inverse_spatial_metric));
+  }
+};
+
+template <bool HasMeshVelocity, bool HasGauge>
 struct DtPiKernel {
   Arguments args;
   KOKKOS_FUNCTION void operator()(const size_t k) const {
     const Point at{k, args.number_of_points};
     kernels::Temporaries<double> temps{1};
+    const auto gauge_dt_pi_term = [&]() {
+      if constexpr (HasGauge) {
+        return at(args.gauge_dt_pi_term);
+      } else {
+        return kernels::Unused{};
+      }
+    }();
     kernels::dt_pi_kernel<double>(
         make_not_null(&temps), at(args.dt_pi), at(args.spacetime_metric),
         at(args.pi), at(args.phi), at(args.d_spacetime_metric), at(args.d_pi),
         at(args.d_phi), at(args.gamma0), at(args.gamma1), at(args.gamma2),
         at(args.lapse), at(args.shift), at(args.inverse_spatial_metric),
         at(args.christoffel_contraction), at(args.gauge_constraint),
-        mesh_velocity<HasMeshVelocity>(args, at));
+        mesh_velocity<HasMeshVelocity>(args, at), gauge_dt_pi_term);
   }
 };
 
@@ -126,7 +175,7 @@ struct DtPhiKernel {
   }
 };
 
-template <bool HasMeshVelocity>
+template <bool HasMeshVelocity, bool HasGauge>
 void launch_kernels(const Kokkos::DefaultExecutionSpace& exec,
                     const Arguments& args, const size_t total) {
   // At most 168 registers per thread (3 blocks of 128 threads per
@@ -137,9 +186,14 @@ void launch_kernels(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::metric",
                        Capped(exec, 0, total),
                        MetricKernel<HasMeshVelocity>{.args = args});
+  if constexpr (HasGauge) {
+    Kokkos::parallel_for("gh::TimeDerivativeOnDevice::gauge",
+                         Kokkos::RangePolicy<>(exec, 0, total),
+                         GaugeKernel{.args = args});
+  }
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::dt_pi",
                        Capped(exec, 0, total),
-                       DtPiKernel<HasMeshVelocity>{.args = args});
+                       DtPiKernel<HasMeshVelocity, HasGauge>{.args = args});
   Kokkos::parallel_for("gh::TimeDerivativeOnDevice::dt_phi",
                        Kokkos::RangePolicy<>(exec, 0, total),
                        DtPhiKernel<HasMeshVelocity>{.args = args});
@@ -158,15 +212,27 @@ void TimeDerivativeOnDevice::apply(
     const Batch<Tags::ConstraintGamma0>& gamma0,
     const Batch<Tags::ConstraintGamma1>& gamma1,
     const Batch<Tags::ConstraintGamma2>& gamma2,
-    const std::optional<Batch<MeshVelocity>>& mesh_velocity) {
+    const std::optional<Batch<MeshVelocity>>& mesh_velocity,
+    const std::optional<gauges::DampedHarmonicOnDevice>& gauge,
+    const std::optional<Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>>&
+        inertial_coords) {
   const Kokkos::Profiling::ScopedRegion region{
       "gh::TimeDerivativeOnDevice::apply"};
+  if (gauge.has_value() and not inertial_coords.has_value()) {
+    ERROR("The damped harmonic gauge needs the inertial coordinates.");
+  }
   const size_t number_of_points = get<0, 0>(spacetime_metric).extent(0);
   const size_t number_of_elements = get<0, 0>(spacetime_metric).extent(1);
   if (cache_.number_of_grid_points() != number_of_points or
       cache_.number_of_elements() != number_of_elements) {
     cache_ =
         PatchVariables<cache_tags>{exec, number_of_points, number_of_elements};
+  }
+  if (gauge.has_value() and
+      (gauge_cache_.number_of_grid_points() != number_of_points or
+       gauge_cache_.number_of_elements() != number_of_elements)) {
+    gauge_cache_ = PatchVariables<gauge_cache_tags>{exec, number_of_points,
+                                                    number_of_elements};
   }
   const Arguments args{
       .dt_spacetime_metric = dt_spacetime_metric,
@@ -191,12 +257,28 @@ void TimeDerivativeOnDevice::apply(
           get<::Tags::PatchView<ChristoffelContraction>>(cache_),
       .gauge_constraint = get<::Tags::PatchView<
           Tags::GaugeConstraint<DataVector, dim, Frame::Inertial>>>(cache_),
+      .gauge = gauge.value_or(gauges::DampedHarmonicOnDevice{}),
+      .inertial_coords = inertial_coords.value_or(
+          Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>{}),
+      .gauge_h = get<
+          ::Tags::PatchView<Tags::GaugeH<DataVector, dim, Frame::Inertial>>>(
+          gauge_cache_),
+      .d4_gauge_h = get<::Tags::PatchView<
+          Tags::SpacetimeDerivGaugeH<DataVector, dim, Frame::Inertial>>>(
+          gauge_cache_),
+      .gauge_dt_pi_term = get<::Tags::PatchView<GaugeDtPiTerm>>(gauge_cache_),
       .number_of_points = number_of_points};
   const size_t total = number_of_points * number_of_elements;
   if (mesh_velocity.has_value()) {
-    launch_kernels<true>(exec, args, total);
+    if (gauge.has_value()) {
+      launch_kernels<true, true>(exec, args, total);
+    } else {
+      launch_kernels<true, false>(exec, args, total);
+    }
+  } else if (gauge.has_value()) {
+    launch_kernels<false, true>(exec, args, total);
   } else {
-    launch_kernels<false>(exec, args, total);
+    launch_kernels<false, false>(exec, args, total);
   }
 }
 }  // namespace gh

@@ -204,7 +204,7 @@ void VolumeTermsOnDevice::apply(
             get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
             get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
             get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
-            mesh_velocity);
+            mesh_velocity, std::nullopt, std::nullopt);
 
   // 4. The spacetime variables that the GRMHD fluxes and sources need
   const auto& gh_cache = gh_.cache();

@@ -6,13 +6,15 @@
 #include <cstddef>
 #include <optional>
 #include <random>
+#include <utility>
 
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Tags.hpp"
-
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivative.hpp"
@@ -75,13 +77,15 @@ Variables<argument_tags> make_arguments(
   return args;
 }
 
-// `gh::TimeDerivative` with the harmonic gauge, with the advection term that
-// the evolution loop adds for a moving mesh
+// `gh::TimeDerivative`, with the advection term that the evolution loop adds
+// for a moving mesh, and its temporaries in `temps`
 Variables<return_tags> apply_time_derivative(
-    const Variables<argument_tags>& args, const bool moving_mesh) {
+    const gsl::not_null<Variables<Host::temporary_tags>*> temps,
+    const Variables<argument_tags>& args, const bool moving_mesh,
+    const gh::gauges::GaugeCondition& gauge_condition) {
   const size_t num_points = args.number_of_grid_points();
   Variables<return_tags> result{num_points};
-  Variables<Host::temporary_tags> temps{num_points};
+  temps->initialize(num_points);
   const Mesh<dim> mesh{2, Spectral::Basis::Legendre,
                        Spectral::Quadrature::GaussLobatto};
   const InverseJacobian<DataVector, dim, Frame::ElementLogical, Frame::Inertial>
@@ -91,14 +95,14 @@ Variables<return_tags> apply_time_derivative(
         make_not_null(&get<::Tags::dt<spacetime_metric_tag>>(result)),
         make_not_null(&get<::Tags::dt<pi_tag>>(result)),
         make_not_null(&get<::Tags::dt<phi_tag>>(result)),
-        make_not_null(&get<TempTags>(temps))...,
+        make_not_null(&get<TempTags>(*temps))...,
         get<deriv<spacetime_metric_tag>>(args), get<deriv<pi_tag>>(args),
         get<deriv<phi_tag>>(args), get<spacetime_metric_tag>(args),
         get<pi_tag>(args), get<phi_tag>(args),
         get<gh::Tags::ConstraintGamma0>(args),
         get<gh::Tags::ConstraintGamma1>(args),
-        get<gh::Tags::ConstraintGamma2>(args), gh::gauges::Harmonic{}, mesh,
-        0.0, get<domain::Tags::Coordinates<dim, Frame::Inertial>>(args),
+        get<gh::Tags::ConstraintGamma2>(args), gauge_condition, mesh, 0.0,
+        get<domain::Tags::Coordinates<dim, Frame::Inertial>>(args),
         inverse_jacobian,
         moving_mesh ? std::optional{get<MeshVelocity>(args)} : std::nullopt);
   }(Host::temporary_tags{});
@@ -120,11 +124,15 @@ Variables<return_tags> apply_time_derivative(
   return result;
 }
 
-// The kernels with `DataVector`s
+// The kernels with `DataVector`s, with the gauge source function and its
+// derivative from `gh::TimeDerivative` (in `time_derivative_temps`) for gauges
+// other than the harmonic gauge
 template <typename MeshVelocityArgument>
 Variables<return_tags> apply_kernels(
     const Variables<argument_tags>& args,
-    const MeshVelocityArgument& mesh_velocity) {
+    const MeshVelocityArgument& mesh_velocity,
+    const std::optional<Variables<Host::temporary_tags>>&
+        time_derivative_temps) {
   using DataType = DataVector;
   const size_t num_points = args.number_of_grid_points();
   Variables<return_tags> result{num_points};
@@ -146,15 +154,30 @@ Variables<return_tags> apply_kernels(
       make_not_null(&gauge_constraint), get<spacetime_metric_tag>(args), pi,
       phi, get<deriv<spacetime_metric_tag>>(args),
       get<gh::Tags::ConstraintGamma1>(args), mesh_velocity);
-  kernels::dt_pi_kernel<DataType>(
-      make_not_null(&temps), make_not_null(&get<::Tags::dt<pi_tag>>(result)),
-      get<spacetime_metric_tag>(args), pi, phi,
-      get<deriv<spacetime_metric_tag>>(args), get<deriv<pi_tag>>(args),
-      get<deriv<phi_tag>>(args), get<gh::Tags::ConstraintGamma0>(args),
-      get<gh::Tags::ConstraintGamma1>(args),
-      get<gh::Tags::ConstraintGamma2>(args), lapse, shift,
-      inverse_spatial_metric, christoffel_contraction, gauge_constraint,
-      mesh_velocity);
+  const auto dt_pi = [&](const auto& gauge_dt_pi_term) {
+    kernels::dt_pi_kernel<DataType>(
+        make_not_null(&temps), make_not_null(&get<::Tags::dt<pi_tag>>(result)),
+        get<spacetime_metric_tag>(args), pi, phi,
+        get<deriv<spacetime_metric_tag>>(args), get<deriv<pi_tag>>(args),
+        get<deriv<phi_tag>>(args), get<gh::Tags::ConstraintGamma0>(args),
+        get<gh::Tags::ConstraintGamma1>(args),
+        get<gh::Tags::ConstraintGamma2>(args), lapse, shift,
+        inverse_spatial_metric, christoffel_contraction, gauge_constraint,
+        mesh_velocity, gauge_dt_pi_term);
+  };
+  if (time_derivative_temps.has_value()) {
+    tnsr::aa<DataVector, dim> gauge_dt_pi_term{num_points};
+    kernels::gauge_kernel<DataType>(
+        make_not_null(&temps), make_not_null(&gauge_constraint),
+        make_not_null(&gauge_dt_pi_term),
+        get<gh::Tags::GaugeH<DataVector, dim>>(*time_derivative_temps),
+        get<gh::Tags::SpacetimeDerivGaugeH<DataVector, dim>>(
+            *time_derivative_temps),
+        pi, phi, lapse, shift, inverse_spatial_metric);
+    dt_pi(gauge_dt_pi_term);
+  } else {
+    dt_pi(kernels::Unused{});
+  }
   kernels::dt_phi_kernel<DataType>(
       make_not_null(&temps), make_not_null(&get<::Tags::dt<phi_tag>>(result)),
       pi, phi, get<deriv<spacetime_metric_tag>>(args), get<deriv<pi_tag>>(args),
@@ -163,14 +186,24 @@ Variables<return_tags> apply_kernels(
   return result;
 }
 
-// The kernels with `DataVector`s agree with `gh::TimeDerivative`
-void test_same_as_time_derivative(const gsl::not_null<std::mt19937*> generator,
-                                  const bool moving_mesh) {
+// The kernels with `DataVector`s agree with `gh::TimeDerivative` with the
+// `gauge_condition`
+void test_same_as_time_derivative(
+    const gsl::not_null<std::mt19937*> generator, const bool moving_mesh,
+    const gh::gauges::GaugeCondition& gauge_condition) {
   CAPTURE(moving_mesh);
+  CAPTURE(gauge_condition.is_harmonic());
   const auto args = make_arguments(generator, 20);
-  const auto expected = apply_time_derivative(args, moving_mesh);
-  const auto result = moving_mesh ? apply_kernels(args, get<MeshVelocity>(args))
-                                  : apply_kernels(args, kernels::Unused{});
+  Variables<Host::temporary_tags> time_derivative_temps{};
+  const auto expected =
+      apply_time_derivative(make_not_null(&time_derivative_temps), args,
+                            moving_mesh, gauge_condition);
+  const auto gauge = gauge_condition.is_harmonic()
+                         ? std::nullopt
+                         : std::optional{std::move(time_derivative_temps)};
+  const auto result = moving_mesh
+                          ? apply_kernels(args, get<MeshVelocity>(args), gauge)
+                          : apply_kernels(args, kernels::Unused{}, gauge);
   // The tensor expressions sum the terms in a different order
   const Approx custom_approx = Approx::custom().epsilon(1.0e-12).scale(1.0);
   CHECK_VARIABLES_CUSTOM_APPROX(result, expected, custom_approx);
@@ -180,7 +213,12 @@ void test_same_as_time_derivative(const gsl::not_null<std::mt19937*> generator,
 SPECTRE_TEST_CASE("Unit.Evolution.Systems.Gh.TimeDerivativeKernels",
                   "[Unit][Evolution]") {
   MAKE_GENERATOR(generator);
+  const gh::gauges::DampedHarmonic damped_harmonic{
+      2.0, {{1.0, 0.5, 1.5}}, {{2, 3, 4}}};
   for (const bool moving_mesh : {false, true}) {
-    test_same_as_time_derivative(make_not_null(&generator), moving_mesh);
+    test_same_as_time_derivative(make_not_null(&generator), moving_mesh,
+                                 gh::gauges::Harmonic{});
+    test_same_as_time_derivative(make_not_null(&generator), moving_mesh,
+                                 damped_harmonic);
   }
 }

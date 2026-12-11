@@ -23,7 +23,10 @@ set(LIBRARY_SOURCES
   )
 
 if(SPECTRE_KOKKOS)
-  list(APPEND LIBRARY_SOURCES Test_NormalDotFluxKokkos.cpp)
+  list(APPEND LIBRARY_SOURCES
+    Test_LiftFluxKokkos.cpp
+    Test_NormalDotFluxKokkos.cpp
+    )
 endif()
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")

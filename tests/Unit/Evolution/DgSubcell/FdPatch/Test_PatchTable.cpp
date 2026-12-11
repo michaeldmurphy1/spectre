@@ -252,6 +252,113 @@ void test_split_blocks() {
           "The maximum number of elements per patch must be positive"));
 }
 
+// The elements are divided into partitions of about equal cost by recursive
+// coordinate bisection before they form patches
+void test_partitions() {
+  // Two blocks [0, 1] x [0, 1] and [1, 2] x [0, 1] of 4 x 4 FD elements each
+  const auto domain = rectilinear_domain<2>(
+      Index<2>{2, 1},
+      std::array<std::vector<double>, 2>{{{0.0, 1.0, 2.0}, {0.0, 1.0}}});
+  const std::vector<std::array<size_t, 2>> refinement(2, {{2, 2}});
+  const std::vector<std::array<size_t, 2>> extents(2, {{4, 4}});
+  const auto make_table = [&](const std::optional<size_t>& max_elements,
+                              const size_t number_of_partitions) {
+    return patch_table<2>(domain.blocks(), refinement, extents,
+                          Spectral::Quadrature::GaussLobatto, {}, true,
+                          max_elements, false, false, {}, std::nullopt,
+                          number_of_partitions);
+  };
+  // One partition is the table without partitions
+  const auto one = make_table(std::nullopt, 1);
+  CHECK(one == patch_table<2>(domain.blocks(), refinement, extents,
+                              Spectral::Quadrature::GaussLobatto, {}, true));
+  CHECK(one.number_of_patches() == 1);
+  CHECK(one.partition_costs() == std::vector<double>{32.0 * 49.0});
+  // 4 x 3 pairs of neighbors in each direction in each block, and 4 between
+  // the blocks, each counted from both sides
+  CHECK(one.neighbor_pairs() == std::array<size_t, 2>{104, 0});
+
+  // Two partitions: cut in x (in which the centers spread the most) between
+  // the blocks
+  const auto two = make_table(std::nullopt, 2);
+  check_consistency(two, domain, refinement, extents, {}, true);
+  REQUIRE(two.number_of_patches() == 2);
+  for (size_t patch = 0; patch < 2; ++patch) {
+    CHECK(two.partition(patch) == patch);
+    CHECK(two.element_ids(patch).size() == 16);
+    for (const auto& element_id : two.element_ids(patch)) {
+      CHECK(element_id.block_id() == patch);
+    }
+  }
+  CHECK(two.partition_costs() == std::vector<double>{16.0 * 49.0, 16.0 * 49.0});
+  CHECK(two.neighbor_pairs() == std::array<size_t, 2>{104, 8});
+  CHECK(partition_summary(two) ==
+        "Patches: 2 in 2 partitions, costs relative to their mean: 1.000 "
+        "1.000, 7.7% of the neighbor pairs between partitions");
+  CHECK(two != one);
+
+  // Four partitions: strips of 2 columns of elements
+  const auto four = make_table(std::nullopt, 4);
+  check_consistency(four, domain, refinement, extents, {}, true);
+  REQUIRE(four.number_of_patches() == 4);
+  for (size_t patch = 0; patch < 4; ++patch) {
+    CHECK(four.partition(patch) == patch);
+    REQUIRE(four.element_ids(patch).size() == 8);
+    for (const auto& element_id : four.element_ids(patch)) {
+      CHECK(2 * element_id.block_id() + element_id.segment_id(0).index() / 2 ==
+            patch);
+    }
+  }
+  // Three partitions of 10 or 11 elements, as equal as possible
+  const auto three = make_table(std::nullopt, 3);
+  check_consistency(three, domain, refinement, extents, {}, true);
+  REQUIRE(three.number_of_patches() == 3);
+  for (size_t patch = 0; patch < 3; ++patch) {
+    CHECK(three.element_ids(patch).size() >= 10);
+    CHECK(three.element_ids(patch).size() <= 11);
+  }
+
+  // Patches don't cross partitions: each partition of 16 elements is split
+  // into 4 patches of at most 5 elements
+  const auto split = make_table(5, 2);
+  check_consistency(split, domain, refinement, extents, {}, true);
+  REQUIRE(split.number_of_patches() == 8);
+  for (size_t patch = 0; patch < 8; ++patch) {
+    CHECK(split.partition(patch) == patch / 4);
+    CHECK(split.element_ids(patch).size() == 4);
+    for (const auto& element_id : split.element_ids(patch)) {
+      CHECK(element_id.block_id() == patch / 4);
+    }
+  }
+  CHECK_THROWS_WITH(make_table(std::nullopt, 0),
+                    Catch::Matchers::ContainsSubstring(
+                        "The number of partitions must be positive"));
+
+  // Cuts between columns of elements: a block of 32 columns of 2 elements in
+  // 3 partitions. The first cut of equal cost would be after 21 elements, in
+  // the middle of a column, so it moves to the column's lower side (a change
+  // of 1/64 of the cost, less than 2%), and the rest is cut in half.
+  const auto strip = rectilinear_domain<2>(
+      Index<2>{1, 1},
+      std::array<std::vector<double>, 2>{{{0.0, 2.0}, {0.0, 1.0}}});
+  const std::vector<std::array<size_t, 2>> strip_refinement{{{5, 1}}};
+  const std::vector<std::array<size_t, 2>> strip_extents{{{4, 4}}};
+  const auto columns =
+      patch_table<2>(strip.blocks(), strip_refinement, strip_extents,
+                     Spectral::Quadrature::GaussLobatto, {}, true, std::nullopt,
+                     false, false, {}, std::nullopt, 3);
+  REQUIRE(columns.number_of_patches() == 3);
+  CHECK(columns.element_ids(0).size() == 20);
+  CHECK(columns.element_ids(1).size() == 22);
+  CHECK(columns.element_ids(2).size() == 22);
+  for (size_t patch = 0; patch < 3; ++patch) {
+    for (const auto& element_id : columns.element_ids(patch)) {
+      const size_t column = element_id.segment_id(0).index();
+      CHECK((column < 10 ? 0_st : (column < 21 ? 1_st : 2_st)) == patch);
+    }
+  }
+}
+
 // Elements with different DG meshes are in different patches, numbered by
 // the first element with each mesh
 void test_different_meshes() {
@@ -429,40 +536,41 @@ void test_tag() {
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(true), std::nullopt,
             Spectral::Quadrature::GaussLobatto, false, std::nullopt,
-            std::nullopt, false)
+            std::nullopt, false, std::nullopt)
             .number_of_elements() == 4);
   // The 2 elements at the ends are on the external boundary.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(false), std::nullopt,
             Spectral::Quadrature::GaussLobatto, false, std::nullopt,
-            std::nullopt, false)
+            std::nullopt, false, std::nullopt)
             .number_of_elements() == 2);
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
             Spectral::Quadrature::GaussLobatto, false, std::nullopt,
-            std::nullopt, false)
+            std::nullopt, false, std::nullopt)
             .number_of_elements() == 4);
   // Split into patches of at most 3 elements
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto, false, 3, std::nullopt, false)
+            Spectral::Quadrature::GaussLobatto, false, 3, std::nullopt, false,
+            std::nullopt)
             .number_of_patches() == 2);
   // The other elements may avoid the processors of the patches
   CHECK_FALSE(tag::create_from_options<Metavariables<true>>(
                   make_interval(false), std::nullopt,
                   Spectral::Quadrature::GaussLobatto, false, std::nullopt,
-                  std::nullopt, false)
+                  std::nullopt, false, std::nullopt)
                   .dedicated_procs());
   const auto dedicated = tag::create_from_options<Metavariables<true>>(
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
-      false, std::nullopt, std::nullopt, true);
+      false, std::nullopt, std::nullopt, true, std::nullopt);
   CHECK(dedicated.dedicated_procs());
   test_serialization(dedicated);
   // DG patches of the DG-only interval without external boundaries
   const auto with_dg_patches = tag::create_from_options<Metavariables<true>>(
       make_interval(true), std::vector<std::string>{"Interval"},
       Spectral::Quadrature::GaussLobatto, true, std::nullopt, std::nullopt,
-      false);
+      false, std::nullopt);
   REQUIRE(with_dg_patches.number_of_patches() == 1);
   CHECK(with_dg_patches.method(0) ==
         evolution::patches::Method::DiscontinuousGalerkin);
@@ -470,12 +578,24 @@ void test_tag() {
   // The DG patches split on their own
   const auto split_dg_patches = tag::create_from_options<Metavariables<true>>(
       make_interval(true), std::vector<std::string>{"Interval"},
-      Spectral::Quadrature::GaussLobatto, true, std::nullopt, 2, false);
+      Spectral::Quadrature::GaussLobatto, true, std::nullopt, 2, false,
+      std::nullopt);
   CHECK(split_dg_patches.number_of_patches() == 2);
+  // Partitions, one per node by default
+  CHECK(tag::create_from_options<Metavariables<true>>(
+            make_interval(false), std::nullopt,
+            Spectral::Quadrature::GaussLobatto, false, std::nullopt,
+            std::nullopt, false, std::nullopt)
+            .number_of_partitions() == 1);
+  const auto partitioned = tag::create_from_options<Metavariables<true>>(
+      make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
+      false, std::nullopt, std::nullopt, false, 2);
+  CHECK(partitioned.number_of_partitions() == 2);
+  CHECK(partitioned.number_of_patches() == 2);
   CHECK(dedicated != tag::create_from_options<Metavariables<true>>(
                          make_interval(false), std::nullopt,
                          Spectral::Quadrature::GaussLobatto, false,
-                         std::nullopt, std::nullopt, false));
+                         std::nullopt, std::nullopt, false, std::nullopt));
 }
 }  // namespace
 
@@ -485,6 +605,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.FdPatch.PatchTable",
   test_external_boundary();
   test_block_without_fd_elements();
   test_split_blocks();
+  test_partitions();
   test_different_meshes();
   test_dg_patches();
   test_tag();

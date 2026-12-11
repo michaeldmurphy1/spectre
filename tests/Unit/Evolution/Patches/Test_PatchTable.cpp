@@ -116,6 +116,36 @@ void test_kinds() {
       table.location(ElementId<2>{1, {{SegmentId{1, 1}, SegmentId{1, 1}}}})
           .has_value());
   check_locations(table);
+  // One partition by default
+  CHECK(table.number_of_partitions() == 1);
+  for (size_t patch = 0; patch < 3; ++patch) {
+    CHECK(table.partition(patch) == 0);
+  }
+  // 4 elements with 7^2 cells, 2 with 11^2 cells and 1 with 4^2 DG points
+  REQUIRE(table.partition_costs().size() == 1);
+  CHECK(table.partition_costs()[0] ==
+        approx(4.0 * 49.0 + 2.0 * 121.0 + 2.6 * 16.0));
+  // The 7 elements in patches of the 4 x 2 elements have 8 faces between them
+  CHECK(table.neighbor_pairs() == std::array<size_t, 2>{16, 0});
+  CHECK(partition_summary(table) == "Patches: 3 in 1 partition");
+  CHECK(evolution::patches::PatchTable<2>::cost(
+            Kind<2>{Method::FiniteDifference, mesh_b}) == 121.0);
+  CHECK(evolution::patches::PatchTable<2>::cost(Kind<2>{
+            Method::DiscontinuousGalerkin, mesh_b}) == approx(2.6 * 36.0));
+  CHECK(evolution::patches::PatchTable<2>::cost(Kind<2>{
+            Method::DiscontinuousGalerkin,
+            Mesh<2>{{{4, 6}},
+                    {{Spectral::Basis::Legendre, Spectral::Basis::Fourier}},
+                    {{Spectral::Quadrature::GaussLobatto,
+                      Spectral::Quadrature::Equiangular}}}}) ==
+        approx(4.5 * 24.0));
+  CHECK(evolution::patches::PatchTable<2>::cost(Kind<2>{
+            Method::DiscontinuousGalerkin,
+            Mesh<2>{{{4, 6}},
+                    {{Spectral::Basis::ZernikeB2, Spectral::Basis::Fourier}},
+                    {{Spectral::Quadrature::GaussRadauUpper,
+                      Spectral::Quadrature::Equiangular}}}}) ==
+        approx(9.0 * 24.0));
   test_serialization(table);
   test_copy_semantics(table);
   CHECK(table != evolution::patches::PatchTable<2>{});
@@ -293,24 +323,46 @@ struct Metavariables {
   using component_list = tmpl::list<>;
 };
 
-// The patches are spread round-robin over the nodes and then over the
-// processors of each node
+// The patches of each partition run on one node, round-robin over its
+// processors
 void test_procs() {
   using evolution::patches::patch_procs;
-  CHECK(patch_procs(0, {}).empty());
-  CHECK(patch_procs(0, {{}, {}}).empty());
+  CHECK(patch_procs({}, 1, {}).empty());
+  // Without patches, fewer partitions than nodes are fine
+  CHECK(patch_procs({}, 1, {{}, {}}).empty());
+  CHECK(patch_procs({}, 1, {{0}, {1}}).empty());
   // One node: round-robin over its processors
-  CHECK(patch_procs(5, {{0, 1, 2}}) == std::vector<size_t>{0, 1, 2, 0, 1});
-  // Two nodes (e.g. one per GPU): first over the nodes
-  CHECK(patch_procs(4, {{0, 1, 2}, {3, 4, 5}}) ==
+  CHECK(patch_procs({0, 0, 0, 0, 0}, 1, {{0, 1, 2}}) ==
+        std::vector<size_t>{0, 1, 2, 0, 1});
+  // Two nodes (e.g. one per GPU): each partition on its node
+  CHECK(patch_procs({0, 0, 1, 1, 0}, 2, {{0, 1, 2}, {3, 4, 5}}) ==
+        std::vector<size_t>{0, 1, 3, 4, 2});
+  // More partitions than nodes: partition p on node p % 2
+  CHECK(patch_procs({0, 1, 2, 3}, 4, {{0, 1, 2}, {3, 4, 5}}) ==
         std::vector<size_t>{0, 3, 1, 4});
+  // A partition without patches (e.g. fewer elements than partitions)
+  CHECK(patch_procs({0, 0}, 2, {{0, 1, 2}, {3, 4, 5}}) ==
+        std::vector<size_t>{0, 1});
   // Nodes without usable processors are skipped
-  CHECK(patch_procs(4, {{}, {3, 5}, {7}}) == std::vector<size_t>{3, 7, 5, 7});
+  CHECK(patch_procs({0, 1, 0, 1}, 2, {{}, {3, 5}, {7}}) ==
+        std::vector<size_t>{3, 7, 5, 7});
+  CHECK(patch_procs({0, 0}, 1, {{}, {3, 5}}) == std::vector<size_t>{3, 5});
   CHECK_THROWS_WITH(
-      patch_procs(1, {{}, {}}),
+      patch_procs({0}, 1, {{}, {}}),
       Catch::Matchers::ContainsSubstring(
           "All processors of the 2 nodes are ignored, so none can hold the 1 "
           "patches."));
+  // Fewer partitions than nodes would leave nodes without patches
+  CHECK_THROWS_WITH(
+      patch_procs({0, 0}, 1, {{0, 1}, {2, 3}}),
+      Catch::Matchers::ContainsSubstring(
+          "The patches are in 1 partitions, fewer than the 2 nodes with "
+          "processors that may hold patches, so some nodes (GPUs) would hold "
+          "no patches. Set Patches.Partitions to Auto or to at least 2."));
+  CHECK_THROWS_WITH(patch_procs({0, 1, 0}, 2, {{0}, {1}, {2}}),
+                    Catch::Matchers::ContainsSubstring(
+                        "The patches are in 2 partitions, fewer than the 3 "
+                        "nodes"));
 
   // The processors of the nodes of a cache, without the ignored ones
   const auto domain = two_blocks();
@@ -336,9 +388,35 @@ void test_procs() {
   const Parallel::GlobalCache<Metavariables> cache{
       tuples::TaggedTuple<>{}, tuples::TaggedTuple<>{},
       std::vector<size_t>{2, 2}, 0, 0};
-  CHECK(table.procs(cache, {}) == std::vector<size_t>{0, 2, 1, 3});
-  CHECK(table.procs(cache, {1}) == std::vector<size_t>{0, 2, 0, 3});
+  // One partition: an error with two nodes that may hold patches...
+  CHECK_THROWS_WITH(table.procs(cache, {}),
+                    Catch::Matchers::ContainsSubstring(
+                        "The patches are in 1 partitions, fewer than the 2 "
+                        "nodes"));
+  CHECK_THROWS_WITH(table.procs(cache, {1}),
+                    Catch::Matchers::ContainsSubstring(
+                        "The patches are in 1 partitions, fewer than the 2 "
+                        "nodes"));
+  // ...but fine if only one node may hold them
   CHECK(table.procs(cache, {0, 1}) == std::vector<size_t>{2, 3, 2, 3});
+  // Two partitions (left and right column of block 0), one per node
+  const evolution::patches::PatchTable<2> two_partitions{
+      domain.blocks(),
+      refinement,
+      block_0_in_patches,
+      1,
+      /*dedicated_procs=*/true,
+      std::nullopt,
+      2};
+  CHECK(two_partitions.number_of_partitions() == 2);
+  CHECK(two_partitions.partition_costs() == std::vector<double>{98.0, 98.0});
+  // The 4 elements have 4 faces between them, 2 between the partitions
+  CHECK(two_partitions.neighbor_pairs() == std::array<size_t, 2>{8, 4});
+  CHECK(partition_summary(two_partitions) ==
+        "Patches: 4 in 2 partitions, costs relative to their mean: 1.000 "
+        "1.000, 50.0% of the neighbor pairs between partitions");
+  CHECK(two_partitions.procs(cache, {}) == std::vector<size_t>{0, 1, 2, 3});
+  CHECK(two_partitions.procs(cache, {1}) == std::vector<size_t>{0, 0, 2, 3});
 }
 }  // namespace
 

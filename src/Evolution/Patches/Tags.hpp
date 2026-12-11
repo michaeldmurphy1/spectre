@@ -72,6 +72,22 @@ struct ObserveOnDevice {
 };
 
 /// \ingroup OptionTagsGroup
+/// The number of partitions of the elements in patches (see
+/// `evolution::patches::PatchTable`)
+struct Partitions {
+  using type = Options::Auto<size_t>;
+  static constexpr Options::String help{
+      "The number of spatially compact parts of about equal cost that the "
+      "elements in patches are divided into before they form patches. "
+      "Partition p runs on node (process, i.e. GPU) p modulo the number of "
+      "nodes. 'Auto' uses one partition per node. More partitions than "
+      "nodes, e.g. on one node, split patches as for that many nodes. Fewer "
+      "partitions than nodes (that may hold patches) are an error, since "
+      "some nodes would hold no patches."};
+  using group = PatchesGroup;
+};
+
+/// \ingroup OptionTagsGroup
 /// Whether the elements outside patches avoid the processors of the patches
 /// (see `evolution::patches::PatchTable::dedicated_procs`)
 struct DedicatedProcs {

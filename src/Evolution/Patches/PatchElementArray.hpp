@@ -9,6 +9,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/Algorithms/AlgorithmArray.hpp"
@@ -17,6 +18,7 @@
 #include "Parallel/ParallelComponentHelpers.hpp"
 #include "Parallel/Phase.hpp"
 #include "Parallel/PhaseDependentActionList.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -57,8 +59,9 @@ struct ErrorOnLoadBalancing {
  * \brief The parallel component of the patches: one array member per patch
  * (see `PatchTable`), which evolves all the elements of the patch together.
  *
- * \details Each patch runs on the processor that the `PatchTable` gives it
- * (see `PatchTable::procs()`), avoiding the `procs_to_ignore`. The
+ * \details Each node (process, i.e. GPU) runs the patches of its partitions
+ * of the elements (see `PatchTable`), round-robin over its processors,
+ * avoiding the `procs_to_ignore` (see `PatchTable::procs()`). The
  * `DgElementArray` of the same executable holds only the elements that aren't
  * in patches, and avoids the processors of the patches if
  * `PatchTable::dedicated_procs()`. See `uses_patches()` for what else
@@ -108,8 +111,12 @@ struct PatchElementArray {
         Parallel::get_parallel_component<PatchElementArray>(local_cache);
     const auto& patch_table =
         Parallel::get<typename Metavariables::patch_table_tag>(local_cache);
+    const size_t number_of_patches = patch_table.number_of_patches();
     const auto procs = patch_table.procs(local_cache, procs_to_ignore);
-    for (size_t patch = 0; patch < patch_table.number_of_patches(); ++patch) {
+    if (number_of_patches > 0) {
+      Parallel::printf("%s\n", partition_summary(patch_table));
+    }
+    for (size_t patch = 0; patch < number_of_patches; ++patch) {
       patch_element_array(static_cast<int>(patch))
           .insert(global_cache, initialization_items, procs[patch]);
     }

@@ -9,6 +9,7 @@
 #include <functional>
 #include <iosfwd>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -49,16 +50,30 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * have the same kind, i.e. method and DG mesh, so that the patch can evolve
  * them together. The elements of a patch may be in several blocks.
  *
- * The elements of each kind are ordered by block and along the Z-curve of
- * each block (see `domain::z_curve_index()`). By default they form one patch.
- * With `max_elements_per_patch` (or `max_elements_per_dg_patch` for DG
- * patches, if given), this order is cut into the fewest consecutive pieces of
- * at most that many elements, whose sizes differ by at most one. So each patch
- * is spatially compact and has few faces with other patches.
+ * First, the elements in patches are divided into `number_of_partitions`
+ * spatially compact partitions of about equal cost, one for each node
+ * (process, i.e. GPU), by recursive coordinate bisection: the elements are
+ * cut into two groups of costs proportional to their numbers of partitions
+ * along the axis in which their centers (in the grid frame) spread the most,
+ * and each group again until each is one partition. A cut through a layer of
+ * elements with the same center coordinate moves to the nearest plane between
+ * elements if that changes the costs by at most 2% of the total. The cost of
+ * an element is its number of points, i.e. FD cells or DG grid points, times
+ * the cost of a point of its kind (see `cost()`). So the faces between nodes
+ * are mostly those between the partitions, e.g. the plane between the stars
+ * of a binary for two nodes.
+ *
+ * Then the elements of each kind in each partition are ordered by block and
+ * along the Z-curve of each block (see `domain::z_curve_index()`) and form
+ * one patch. With `max_elements_per_patch` (or `max_elements_per_dg_patch`
+ * for DG patches, if given), this order is cut into the fewest consecutive
+ * pieces of at most that many elements, whose sizes differ by at most one. So
+ * each patch is spatially compact and has few faces with other patches.
  *
  * Patches are numbered by kind (in order of the first element of each kind,
- * ordered by block and `initial_element_ids()`) and then in the Z-curve
- * order. The elements of a patch (its slots) are sorted by `ElementId`.
+ * ordered by block and `initial_element_ids()`), then by partition and then
+ * in the Z-curve order. The elements of a patch (its slots) are sorted by
+ * `ElementId`.
  *
  * As long as the `PatchKind` depends only on the element, every process
  * computes the same table.
@@ -99,19 +114,49 @@ class PatchTable {
   PatchTable() = default;
 
   /// The patches of the initial elements of the `blocks` for which the
-  /// `patch_kind` gives a kind, with at most `max_elements_per_patch`
-  /// elements each if given (`max_elements_per_dg_patch` for DG patches, if
-  /// given)
+  /// `patch_kind` gives a kind in `number_of_partitions` partitions, with at
+  /// most `max_elements_per_patch` elements each if given
+  /// (`max_elements_per_dg_patch` for DG patches, if given)
   PatchTable(
       const std::vector<Block<Dim>>& blocks,
       const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
       const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       bool dedicated_procs = false,
-      const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt);
+      const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
+      size_t number_of_partitions = 1);
+
+  /// The number of points of an element of the `kind`: FD cells (on the
+  /// subcell grid) or DG grid points
+  static size_t number_of_points(const Kind& kind);
+
+  /// The relative cost of an element of the `kind` on the device: its number
+  /// of points (see `number_of_points()`) times the cost of a point relative
+  /// to an FD cell, as measured for the elements of binary neutron star
+  /// domains on a GH200 (each patch's share of the busy GPU per point): 2.6
+  /// for DG elements with Legendre or Chebyshev bases (7^3 cubes, whose face
+  /// operations cost about as much as their volume), 4.5 for those with a
+  /// spherical harmonic or Fourier basis (spherical shells, hollow
+  /// cylinders), and 9 for those with a Zernike basis (filled cylinders).
+  static double cost(const Kind& kind);
 
   /// The number of patches
   size_t number_of_patches() const { return element_ids_.size(); }
+
+  /// The number of partitions of the elements (see the class description)
+  size_t number_of_partitions() const { return partition_costs_.size(); }
+
+  /// The partition of the `patch`
+  size_t partition(size_t patch) const;
+
+  /// The total cost of the elements of each partition (see `cost()`)
+  const std::vector<double>& partition_costs() const {
+    return partition_costs_;
+  }
+
+  /// The number of pairs of an element in a patch and a neighbor in a patch,
+  /// counted from both sides, and of those in different partitions
+  std::array<size_t, 2> neighbor_pairs() const { return neighbor_pairs_; }
 
   /// The elements of the `patch`, in slot order
   const std::vector<ElementId<Dim>>& element_ids(size_t patch) const;
@@ -138,9 +183,12 @@ class PatchTable {
   /// processors of the patches, so that the patches don't wait for them
   bool dedicated_procs() const { return dedicated_procs_; }
 
-  /// The processor (PE) of each patch, avoiding the `procs_to_ignore` (see
-  /// `patch_procs()`). The `distributed_object` (e.g. the local
-  /// `Parallel::GlobalCache`) gives the processors of the nodes.
+  /// The processor (PE) of each patch, avoiding the `procs_to_ignore`: the
+  /// partition `p` runs on the `p % n`th of the `n` nodes with processors
+  /// that may hold patches (see `patch_procs()`, which ERRORs for fewer
+  /// partitions than such nodes). The `distributed_object`
+  /// (e.g. the local `Parallel::GlobalCache`) gives the processors of the
+  /// nodes.
   template <typename DistribObject>
   std::vector<size_t> procs(
       const DistribObject& distributed_object,
@@ -154,24 +202,32 @@ class PatchTable {
  private:
   std::vector<std::vector<ElementId<Dim>>> element_ids_{};
   std::vector<Kind> kinds_{};
+  std::vector<size_t> partitions_{};
   std::unordered_map<ElementId<Dim>, Location> locations_{};
   size_t number_of_elements_outside_patches_ = 0;
   bool dedicated_procs_ = false;
+  std::vector<double> partition_costs_{};
+  std::array<size_t, 2> neighbor_pairs_{};
 };
 
 /*!
- * \brief The processor (PE) of each of the `number_of_patches` patches.
+ * \brief The processor (PE) of each patch, given the partition of each patch.
  *
  * \details `procs_on_nodes[n]` are the processors of node (process) `n` that
- * may hold patches. The patches are distributed round-robin over the nodes
- * that have such processors, and the patches of a node round-robin over its
- * processors, so patches on the same node run on different processors as long
- * as there are enough. This balances the number of patches per node (e.g. per
- * GPU), not per processor or by cost, and doesn't keep neighboring patches on
- * the same node.
+ * may hold patches. The patches of partition `p` run on the `p % m`th of the
+ * `m` nodes that have such processors, and the patches of a node round-robin
+ * over its processors. With one partition per node (and one process per GPU)
+ * the patches of each node are a compact part of the domain, and patches on
+ * the same GPU get different processors, i.e. different device execution
+ * space instances (see `Parallel::device_execution_space()`) as long as there
+ * are enough.
+ *
+ * ERRORs if there are patches and fewer `number_of_partitions` than such
+ * nodes, since the nodes without a partition would hold no patches (e.g. one
+ * partition on two nodes would leave a GPU idle).
  */
 std::vector<size_t> patch_procs(
-    size_t number_of_patches,
+    const std::vector<size_t>& partitions, size_t number_of_partitions,
     const std::vector<std::vector<size_t>>& procs_on_nodes);
 
 template <size_t Dim>
@@ -194,6 +250,12 @@ std::vector<size_t> PatchTable<Dim>::procs(
       }
     }
   }
-  return patch_procs(number_of_patches(), procs_on_nodes);
+  return patch_procs(partitions_, number_of_partitions(), procs_on_nodes);
 }
+
+/// A one-line summary of the patches and their partitions: the numbers of
+/// patches and partitions, the cost of each partition relative to their mean,
+/// and the fraction of the neighbor pairs between partitions
+template <size_t Dim>
+std::string partition_summary(const PatchTable<Dim>& patch_table);
 }  // namespace evolution::patches

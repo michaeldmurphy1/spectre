@@ -14,6 +14,8 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/BatchedVariablesKokkos.hpp"
@@ -49,14 +51,19 @@
 // the host. The benchmark runs if the environment variable
 // `SPECTRE_GH_TENEX_VARIANTS` lists variants (comma separated, "all" for all):
 // - hand: `gh::TimeDerivativeOnDevice`;
-// - tenex: the tensor-expression kernels, with `dt_pi` capped at 168
-//   registers per thread as the hand-written one;
-// - tenex_unchecked: as tenex, but the leaves skip the bounds checks that
+// - tenex: the tensor-expression kernels with all optimizations: the metric
+//   and `dt_pi` kernels capped at 168 registers per thread (as the
+//   hand-written `dt_pi`), `dt_pi` evaluated separately for the components
+//   with time indices, and the cached lapse, shift, inverse spatial metric,
+//   gauge constraint and Christoffel contraction read once per thread in
+//   `dt_pi` and `dt_phi`;
+// - tenex_unchecked: as tenex, but the leaves skip the bounds check that
 //   `tenex::at_point` does in builds with SPECTRE_DEBUG (the hand-written
 //   kernels don't check bounds);
-// - tenex_store_phi1up: as tenex, but `dt_phi` stores gamma^{ij} Phi_{jab} in
-//   registers instead of recomputing it for each component;
-// - tenex_uncapped: as tenex, without the register cap of `dt_pi`.
+// - tenex_metric_uncapped: as tenex, without the register cap of the metric
+//   kernel;
+// - tenex_round1_kernels: the kernels of the first benchmark (only `dt_pi`
+//   capped, nothing split or read once), with the cheaper bounds check.
 //
 // Other environment variables (all `SPECTRE_GH_TENEX_...`):
 // `POINTS_PER_ELEMENT` (comma separated, default 125,343,512,4913),
@@ -110,6 +117,28 @@ struct Arguments {
   size_t number_of_points;
 };
 
+// The choices of a variant of the tensor-expression kernels
+template <bool Checked, bool CapMetric, bool CapDtPi, bool StorePi2Up,
+          bool StorePhi1Up, bool StorePhi3Up, bool StorePhi1UpInDtPhi,
+          bool SplitTimeComponents, bool LoadCache>
+struct TenexOptions {
+  // The bounds checks of `tenex::at_point` (in builds with SPECTRE_DEBUG)
+  static constexpr bool checked = Checked;
+  // At most 168 registers per thread (3 blocks of 128 threads per
+  // multiprocessor), as the hand-written `dt_pi` kernel
+  static constexpr bool cap_metric = CapMetric;
+  static constexpr bool cap_dt_pi = CapDtPi;
+  // Contractions kept in registers instead of recomputed where they are used
+  // (see `gh_tenex::dt_pi_kernel` and `gh_tenex::dt_phi_kernel`)
+  static constexpr bool store_pi_2_up = StorePi2Up;
+  static constexpr bool store_phi_1_up = StorePhi1Up;
+  static constexpr bool store_phi_3_up = StorePhi3Up;
+  static constexpr bool store_phi_1_up_in_dt_phi = StorePhi1UpInDtPhi;
+  // See `gh_tenex::dt_pi_kernel`
+  static constexpr bool split_time_components = SplitTimeComponents;
+  static constexpr bool load_cache = LoadCache;
+};
+
 // A grid point of a batch as a leaf of a tensor expression, with the bounds
 // checks of `tenex::at_point` (in builds with SPECTRE_DEBUG) if `Checked`
 template <bool Checked, typename BatchTensor>
@@ -122,66 +151,86 @@ KOKKOS_FORCEINLINE_FUNCTION tenex::AtPoint<BatchTensor> leaf(
   }
 }
 
-template <bool Checked>
+template <typename Options>
 struct TenexMetricKernel {
   Arguments a;
   KOKKOS_FUNCTION void operator()(const size_t k) const {
+    constexpr bool checked = Options::checked;
     const size_t i = k % a.number_of_points;
     const size_t e = k / a.number_of_points;
     gh_tenex::Temporaries<double> temps{1};
     gh_tenex::metric_kernel<double>(
-        make_not_null(&temps), leaf<Checked>(a.dt_spacetime_metric, i, e),
-        leaf<Checked>(a.lapse, i, e), leaf<Checked>(a.shift, i, e),
-        leaf<Checked>(a.inverse_spatial_metric, i, e),
-        leaf<Checked>(a.christoffel_contraction, i, e),
-        leaf<Checked>(a.gauge_constraint, i, e),
-        leaf<Checked>(a.spacetime_metric, i, e), leaf<Checked>(a.pi, i, e),
-        leaf<Checked>(a.phi, i, e), leaf<Checked>(a.d_spacetime_metric, i, e),
-        leaf<Checked>(a.gamma1, i, e));
+        make_not_null(&temps), leaf<checked>(a.dt_spacetime_metric, i, e),
+        leaf<checked>(a.lapse, i, e), leaf<checked>(a.shift, i, e),
+        leaf<checked>(a.inverse_spatial_metric, i, e),
+        leaf<checked>(a.christoffel_contraction, i, e),
+        leaf<checked>(a.gauge_constraint, i, e),
+        leaf<checked>(a.spacetime_metric, i, e), leaf<checked>(a.pi, i, e),
+        leaf<checked>(a.phi, i, e), leaf<checked>(a.d_spacetime_metric, i, e),
+        leaf<checked>(a.gamma1, i, e));
   }
 };
 
-template <bool Checked>
+template <typename Options>
 struct TenexDtPiKernel {
   Arguments a;
   KOKKOS_FUNCTION void operator()(const size_t k) const {
+    constexpr bool checked = Options::checked;
     const size_t i = k % a.number_of_points;
     const size_t e = k / a.number_of_points;
     gh_tenex::Temporaries<double> temps{1};
-    gh_tenex::dt_pi_kernel<double>(
-        make_not_null(&temps), leaf<Checked>(a.dt_pi, i, e),
-        leaf<Checked>(a.spacetime_metric, i, e), leaf<Checked>(a.pi, i, e),
-        leaf<Checked>(a.phi, i, e), leaf<Checked>(a.d_spacetime_metric, i, e),
-        leaf<Checked>(a.d_pi, i, e), leaf<Checked>(a.d_phi, i, e),
-        leaf<Checked>(a.gamma0, i, e), leaf<Checked>(a.gamma1, i, e),
-        leaf<Checked>(a.gamma2, i, e), leaf<Checked>(a.lapse, i, e),
-        leaf<Checked>(a.shift, i, e),
-        leaf<Checked>(a.inverse_spatial_metric, i, e),
-        leaf<Checked>(a.christoffel_contraction, i, e),
-        leaf<Checked>(a.gauge_constraint, i, e));
+    gh_tenex::dt_pi_kernel<double, Options::store_pi_2_up,
+                           Options::store_phi_1_up, Options::store_phi_3_up,
+                           Options::split_time_components, Options::load_cache>(
+        make_not_null(&temps), leaf<checked>(a.dt_pi, i, e),
+        leaf<checked>(a.spacetime_metric, i, e), leaf<checked>(a.pi, i, e),
+        leaf<checked>(a.phi, i, e), leaf<checked>(a.d_spacetime_metric, i, e),
+        leaf<checked>(a.d_pi, i, e), leaf<checked>(a.d_phi, i, e),
+        leaf<checked>(a.gamma0, i, e), leaf<checked>(a.gamma1, i, e),
+        leaf<checked>(a.gamma2, i, e), leaf<checked>(a.lapse, i, e),
+        leaf<checked>(a.shift, i, e),
+        leaf<checked>(a.inverse_spatial_metric, i, e),
+        leaf<checked>(a.christoffel_contraction, i, e),
+        leaf<checked>(a.gauge_constraint, i, e));
   }
 };
 
-template <bool Checked, bool StorePhiFirstIndexUp>
+template <typename Options>
 struct TenexDtPhiKernel {
   Arguments a;
   KOKKOS_FUNCTION void operator()(const size_t k) const {
+    constexpr bool checked = Options::checked;
     const size_t i = k % a.number_of_points;
     const size_t e = k / a.number_of_points;
     gh_tenex::Temporaries<double> temps{1};
-    gh_tenex::dt_phi_kernel<double, StorePhiFirstIndexUp>(
-        make_not_null(&temps), leaf<Checked>(a.dt_phi, i, e),
-        leaf<Checked>(a.pi, i, e), leaf<Checked>(a.phi, i, e),
-        leaf<Checked>(a.d_spacetime_metric, i, e), leaf<Checked>(a.d_pi, i, e),
-        leaf<Checked>(a.d_phi, i, e), leaf<Checked>(a.gamma2, i, e),
-        leaf<Checked>(a.lapse, i, e), leaf<Checked>(a.shift, i, e),
-        leaf<Checked>(a.inverse_spatial_metric, i, e));
+    gh_tenex::dt_phi_kernel<double, Options::store_phi_1_up_in_dt_phi,
+                            Options::load_cache>(
+        make_not_null(&temps), leaf<checked>(a.dt_phi, i, e),
+        leaf<checked>(a.pi, i, e), leaf<checked>(a.phi, i, e),
+        leaf<checked>(a.d_spacetime_metric, i, e), leaf<checked>(a.d_pi, i, e),
+        leaf<checked>(a.d_phi, i, e), leaf<checked>(a.gamma2, i, e),
+        leaf<checked>(a.lapse, i, e), leaf<checked>(a.shift, i, e),
+        leaf<checked>(a.inverse_spatial_metric, i, e));
   }
 };
 
+template <bool Capped, typename Kernel>
+void launch(const char* const name, const Kokkos::DefaultExecutionSpace& exec,
+            const size_t total, const Kernel& kernel) {
+  if constexpr (Capped) {
+    Kokkos::parallel_for(
+        name,
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                            Kokkos::LaunchBounds<128, 3>>(exec, 0, total),
+        kernel);
+  } else {
+    Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec, 0, total), kernel);
+  }
+}
+
 // The tensor-expression kernels on batches of elements, with a cache between
 // the kernels as `gh::TimeDerivativeOnDevice`
-template <bool Checked, bool StorePhiFirstIndexUp, bool CapDtPi>
+template <typename Options>
 class TenexTimeDerivative {
  public:
   void apply(const Kokkos::DefaultExecutionSpace& exec,
@@ -227,23 +276,12 @@ class TenexTimeDerivative {
             gh::Tags::GaugeConstraint<DataVector, dim, Frame::Inertial>{}),
         .number_of_points = number_of_points};
     const size_t total = number_of_points * number_of_elements;
-    Kokkos::parallel_for("gh_tenex::metric",
-                         Kokkos::RangePolicy<>(exec, 0, total),
-                         TenexMetricKernel<Checked>{args});
-    if constexpr (CapDtPi) {
-      Kokkos::parallel_for(
-          "gh_tenex::dt_pi",
-          Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
-                              Kokkos::LaunchBounds<128, 3>>(exec, 0, total),
-          TenexDtPiKernel<Checked>{args});
-    } else {
-      Kokkos::parallel_for("gh_tenex::dt_pi",
-                           Kokkos::RangePolicy<>(exec, 0, total),
-                           TenexDtPiKernel<Checked>{args});
-    }
-    Kokkos::parallel_for("gh_tenex::dt_phi",
-                         Kokkos::RangePolicy<>(exec, 0, total),
-                         TenexDtPhiKernel<Checked, StorePhiFirstIndexUp>{args});
+    launch<Options::cap_metric>("gh_tenex::metric", exec, total,
+                                TenexMetricKernel<Options>{args});
+    launch<Options::cap_dt_pi>("gh_tenex::dt_pi", exec, total,
+                               TenexDtPiKernel<Options>{args});
+    launch<false>("gh_tenex::dt_phi", exec, total,
+                  TenexDtPhiKernel<Options>{args});
   }
 
  private:
@@ -275,41 +313,44 @@ class HandTimeDerivative {
   Device time_derivative_{};
 };
 
-const std::array<std::string, 5> variant_names{
-    "hand", "tenex", "tenex_unchecked", "tenex_store_phi1up", "tenex_uncapped"};
-
-// All variants, with their caches
-struct TimeDerivatives {
+// The hand-written kernels (variant 0) and the tensor-expression variants
+// with the `Options` (variants 1, 2, ...)
+template <typename... Options>
+struct TimeDerivativesImpl {
   HandTimeDerivative hand{};
-  TenexTimeDerivative<true, false, true> tenex{};
-  TenexTimeDerivative<false, false, true> tenex_unchecked{};
-  TenexTimeDerivative<true, true, true> tenex_store_phi1up{};
-  TenexTimeDerivative<true, false, false> tenex_uncapped{};
+  std::tuple<TenexTimeDerivative<Options>...> tenex{};
 
   void apply(const size_t variant, const Kokkos::DefaultExecutionSpace& exec,
              const BatchedVariables<return_tags>& results,
              const BatchedVariables<argument_tags>& arguments) {
-    switch (variant) {
-      case 0:
-        hand.apply(exec, results, arguments);
-        return;
-      case 1:
-        tenex.apply(exec, results, arguments);
-        return;
-      case 2:
-        tenex_unchecked.apply(exec, results, arguments);
-        return;
-      case 3:
-        tenex_store_phi1up.apply(exec, results, arguments);
-        return;
-      case 4:
-        tenex_uncapped.apply(exec, results, arguments);
-        return;
-      default:
-        ERROR("Unknown variant " << variant);
+    if (variant == 0) {
+      hand.apply(exec, results, arguments);
+      return;
+    }
+    bool applied = false;
+    [&]<size_t... Is>(std::index_sequence<Is...> /*meta*/) {
+      ((variant == Is + 1
+            ? (std::get<Is>(tenex).apply(exec, results, arguments),
+               applied = true)
+            : false),
+       ...);
+    }(std::index_sequence_for<Options...>{});
+    if (not applied) {
+      ERROR("Unknown variant " << variant);
     }
   }
 };
+
+// TenexOptions<Checked, CapMetric, CapDtPi, StorePi2Up, StorePhi1Up,
+// StorePhi3Up, StorePhi1UpInDtPhi, SplitTimeComponents, LoadCache>
+using TimeDerivatives = TimeDerivativesImpl<
+    TenexOptions<true, true, true, false, false, false, false, true, true>,
+    TenexOptions<false, true, true, false, false, false, false, true, true>,
+    TenexOptions<true, false, true, false, false, false, false, true, true>,
+    TenexOptions<true, false, true, false, false, false, false, false, false>>;
+const std::array<std::string, 5> variant_names{
+    "hand", "tenex", "tenex_unchecked", "tenex_metric_uncapped",
+    "tenex_round1_kernels"};
 
 // Random arguments with a spacetime metric close to Minkowski, so that the
 // lapse is real

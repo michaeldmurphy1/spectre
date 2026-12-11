@@ -22,6 +22,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/InitialElementIds.hpp"
 #include "Domain/Structure/SegmentId.hpp"
+#include "Domain/Structure/ZCurve.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -30,6 +31,7 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Utilities/Literals.hpp"
 
 namespace {
 using evolution::dg::subcell::fd_patch::patch_table;
@@ -157,6 +159,94 @@ void test_block_without_fd_elements() {
                     true);
 }
 
+// The FD elements of several blocks split into several patches: each patch is
+// a consecutive piece of the order of the blocks and their Z-curves, the pieces
+// differ in size by at most one, and a patch keeps the order of the blocks and
+// of `initial_element_ids()`.
+void test_split_blocks() {
+  const auto domain = rectilinear_domain<2>(
+      Index<2>{2, 1},
+      std::array<std::vector<double>, 2>{{{0.0, 1.0, 2.0}, {0.0, 1.0}}});
+  // 16 elements in block 0, 8 in block 1
+  const std::vector<std::array<size_t, 2>> refinement{{{2, 2}}, {{1, 2}}};
+  const std::vector<std::array<size_t, 2>> extents(2, {{4, 4}});
+  // The order of the FD elements along the Z-curves of the blocks
+  std::vector<ElementId<2>> z_curve_order{};
+  for (const size_t block : {0_st, 1_st}) {
+    auto block_ids = initial_element_ids(block, refinement[block]);
+    std::ranges::sort(
+        block_ids, [](const ElementId<2>& lhs, const ElementId<2>& rhs) {
+          return domain::z_curve_index(lhs) < domain::z_curve_index(rhs);
+        });
+    z_curve_order.insert(z_curve_order.end(), block_ids.begin(),
+                         block_ids.end());
+  }
+  const size_t number_of_elements = z_curve_order.size();
+  for (const size_t max_elements :
+       {1_st, 3_st, 4_st, 5_st, 7_st, 16_st, 24_st, 100_st}) {
+    CAPTURE(max_elements);
+    const auto patches = patch_table<2>(domain.blocks(), refinement, extents,
+                                        Spectral::Quadrature::GaussLobatto, {},
+                                        true, max_elements);
+    check_consistency(patches, domain, refinement, extents, {}, true);
+    const size_t expected_number_of_patches =
+        (number_of_elements + max_elements - 1) / max_elements;
+    REQUIRE(patches.number_of_patches() == expected_number_of_patches);
+    size_t first = 0;
+    for (size_t patch = 0; patch < patches.number_of_patches(); ++patch) {
+      CAPTURE(patch);
+      const auto& element_ids = patches.element_ids(patch);
+      CHECK(element_ids.size() <= max_elements);
+      CHECK(element_ids.size() >=
+            number_of_elements / expected_number_of_patches);
+      CHECK(element_ids.size() <=
+            (number_of_elements + expected_number_of_patches - 1) /
+                expected_number_of_patches);
+      CHECK(std::ranges::is_sorted(element_ids));
+      // The next consecutive piece of the Z-curve order
+      std::vector<ElementId<2>> expected_piece(
+          std::next(z_curve_order.begin(), static_cast<std::ptrdiff_t>(first)),
+          std::next(z_curve_order.begin(),
+                    static_cast<std::ptrdiff_t>(first + element_ids.size())));
+      std::ranges::sort(expected_piece);
+      CHECK(element_ids == expected_piece);
+      first += element_ids.size();
+    }
+    CHECK(first == number_of_elements);
+  }
+  // Block 0 in 2 x 2 quadrants of 4 elements each, and block 1 (a column of 4
+  // elements, conforming to block 0) in one patch
+  const auto quadrants =
+      patch_table<2>(domain.blocks(), {{{2, 2}}, {{0, 2}}}, extents,
+                     Spectral::Quadrature::GaussLobatto, {}, true, 4);
+  REQUIRE(quadrants.number_of_patches() == 5);
+  CHECK(quadrants.element_ids(0) ==
+        std::vector<ElementId<2>>{
+            ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 0}}}},
+            ElementId<2>{0, {{SegmentId{2, 0}, SegmentId{2, 1}}}},
+            ElementId<2>{0, {{SegmentId{2, 1}, SegmentId{2, 0}}}},
+            ElementId<2>{0, {{SegmentId{2, 1}, SegmentId{2, 1}}}}});
+  CHECK(quadrants.element_ids(4) ==
+        std::vector<ElementId<2>>{
+            ElementId<2>{1, {{SegmentId{0, 0}, SegmentId{2, 0}}}},
+            ElementId<2>{1, {{SegmentId{0, 0}, SegmentId{2, 1}}}},
+            ElementId<2>{1, {{SegmentId{0, 0}, SegmentId{2, 2}}}},
+            ElementId<2>{1, {{SegmentId{0, 0}, SegmentId{2, 3}}}}});
+  // A patch across the blocks: the last quadrant of block 0 and block 1
+  const auto across =
+      patch_table<2>(domain.blocks(), {{{2, 2}}, {{0, 2}}}, extents,
+                     Spectral::Quadrature::GaussLobatto, {}, true, 10);
+  REQUIRE(across.number_of_patches() == 2);
+  CHECK(across.element_ids(1).size() == 10);
+  CHECK(across.element_ids(1).front().block_id() == 0);
+  CHECK(across.element_ids(1).back().block_id() == 1);
+  CHECK_THROWS_WITH(
+      (patch_table<2>(domain.blocks(), refinement, extents,
+                      Spectral::Quadrature::GaussLobatto, {}, true, 0)),
+      Catch::Matchers::ContainsSubstring(
+          "The maximum number of elements per patch must be positive"));
+}
+
 template <bool EnabledAtExternalBoundary>
 struct Metavariables {
   struct SubcellOptions {
@@ -175,19 +265,24 @@ void test_tag() {
   };
   using tag = evolution::dg::subcell::fd_patch::Tags::PatchTable<1>;
   // Periodic: no external boundaries, so all 4 elements are FD.
-  CHECK(
-      tag::create_from_options<Metavariables<false>>(
-          make_interval(true), std::nullopt, Spectral::Quadrature::GaussLobatto)
-          .number_of_elements() == 4);
+  CHECK(tag::create_from_options<Metavariables<false>>(
+            make_interval(true), std::nullopt,
+            Spectral::Quadrature::GaussLobatto, std::nullopt)
+            .number_of_elements() == 4);
   // The 2 elements at the ends are on the external boundary.
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto)
+            Spectral::Quadrature::GaussLobatto, std::nullopt)
             .number_of_elements() == 2);
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
-            Spectral::Quadrature::GaussLobatto)
+            Spectral::Quadrature::GaussLobatto, std::nullopt)
             .number_of_elements() == 4);
+  // Split into patches of at most 3 elements
+  CHECK(tag::create_from_options<Metavariables<true>>(
+            make_interval(false), std::nullopt,
+            Spectral::Quadrature::GaussLobatto, 3)
+            .number_of_patches() == 2);
 }
 }  // namespace
 
@@ -196,5 +291,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.FdPatch.PatchTable",
   test_dg_only_surrounding_blocks();
   test_external_boundary();
   test_block_without_fd_elements();
+  test_split_blocks();
   test_tag();
 }

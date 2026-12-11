@@ -27,8 +27,9 @@
  * communicate through a cache (the lapse, shift, inverse spatial metric, gauge
  * constraint and Christoffel contraction):
  * 1. `metric_kernel()`;
- * 2. `dt_pi_kernel()`;
- * 3. `dt_phi_kernel()`.
+ * 2. `gauge_kernel()`, for gauges other than the harmonic gauge;
+ * 3. `dt_pi_kernel()`;
+ * 4. `dt_phi_kernel()`.
  *
  * The data type decides what is stored (see `store_intermediates`). With
  * `DataVector`s, intermediate results are stored in the temporaries and
@@ -42,8 +43,8 @@
  * With a mesh velocity \f$v^i\f$, the time derivatives include the constraint
  * damping terms with the mesh velocity, as `gh::TimeDerivative`, and the
  * advection term \f$v^i \partial_i u\f$, which the evolution loop adds after
- * `gh::TimeDerivative`. The gauge is the harmonic gauge. The mesh velocity of
- * a static mesh is `Unused`.
+ * `gh::TimeDerivative`. Arguments that aren't used (the mesh velocity of a
+ * static mesh and the gauge terms of the harmonic gauge) are `Unused`.
  */
 namespace gh::time_derivative_kernels {
 constexpr size_t dim = 3;
@@ -78,6 +79,7 @@ GH_TIME_DERIVATIVE_KERNELS_TAG(ChristoffelFirstKind, abb)
 GH_TIME_DERIVATIVE_KERNELS_TAG(ChristoffelThirdIndexUp, abC)
 GH_TIME_DERIVATIVE_KERNELS_TAG(ChristoffelContraction, aa)
 GH_TIME_DERIVATIVE_KERNELS_TAG(GaugeConstraint, a)
+GH_TIME_DERIVATIVE_KERNELS_TAG(GaugeHUp, A)
 GH_TIME_DERIVATIVE_KERNELS_TAG(Normal, A)
 GH_TIME_DERIVATIVE_KERNELS_TAG(PiOneNormal, a)
 GH_TIME_DERIVATIVE_KERNELS_TAG(PiSecondIndexUp, aB)
@@ -113,11 +115,11 @@ using temporary_tags = tmpl::list<
     Tags::D4SpacetimeMetric<DataType>, Tags::ChristoffelFirstKind<DataType>,
     Tags::ChristoffelThirdIndexUp<DataType>,
     Tags::ChristoffelContraction<DataType>, Tags::GaugeConstraint<DataType>,
-    Tags::Normal<DataType>, Tags::PiOneNormal<DataType>,
-    Tags::HalfPiTwoNormals<DataType>, Tags::NormalDotGaugeConstraint<DataType>,
-    Tags::PiSecondIndexUp<DataType>, Tags::PhiFirstIndexUp<DataType>,
-    Tags::PhiThirdIndexUp<DataType>, Tags::PhiOneNormal<DataType>,
-    Tags::HalfPhiTwoNormals<DataType>>;
+    Tags::GaugeHUp<DataType>, Tags::Normal<DataType>,
+    Tags::PiOneNormal<DataType>, Tags::HalfPiTwoNormals<DataType>,
+    Tags::NormalDotGaugeConstraint<DataType>, Tags::PiSecondIndexUp<DataType>,
+    Tags::PhiFirstIndexUp<DataType>, Tags::PhiThirdIndexUp<DataType>,
+    Tags::PhiOneNormal<DataType>, Tags::HalfPhiTwoNormals<DataType>>;
 
 /// The temporaries of the kernels
 template <typename DataType>
@@ -252,7 +254,8 @@ template <typename DataType, typename DtPi, typename SpacetimeMetric,
           typename Pi, typename Phi, typename DSpacetimeMetric, typename DPi,
           typename DPhi, typename Gamma0, typename Gamma1, typename Gamma2,
           typename Lapse, typename Shift, typename InverseSpatialMetric,
-          typename Contraction, typename GaugeConstraint, typename MeshVelocity>
+          typename Contraction, typename GaugeConstraint, typename MeshVelocity,
+          typename GaugeDtPiTerm>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_impl(
     const gsl::not_null<Temporaries<DataType>*> temps, const DtPi& dt_pi,
     const SpacetimeMetric& spacetime_metric, const Pi& pi, const Phi& phi,
@@ -262,11 +265,13 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_impl(
     const InverseSpatialMetric& inverse_spatial_metric,
     const Contraction& christoffel_contraction,
     const GaugeConstraint& gauge_constraint,
-    [[maybe_unused]] const MeshVelocity& mesh_velocity) {
+    [[maybe_unused]] const MeshVelocity& mesh_velocity,
+    [[maybe_unused]] const GaugeDtPiTerm& gauge_dt_pi_term) {
   ASSERT_DEVICE_CAPABLE(DataType, DtPi, SpacetimeMetric, Pi, Phi, Lapse,
-                        MeshVelocity);
+                        MeshVelocity, GaugeDtPiTerm);
   constexpr bool store = store_intermediates<DataType>;
   constexpr bool has_mesh_velocity = not std::is_same_v<MeshVelocity, Unused>;
+  constexpr bool has_gauge = not std::is_same_v<GaugeDtPiTerm, Unused>;
   auto& one_over_lapse = get<Tags::OneOverLapse<DataType>>(*temps);
   auto& inverse_spacetime_metric =
       get<Tags::InverseSpacetimeMetric<DataType>>(*temps);
@@ -310,13 +315,19 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_impl(
   // proportional to the normal one-form n_a = (-lapse, 0, 0, 0), for the
   // result indices `a` and `b`
   const auto bracket = [&](auto a, auto b) {
-    return -normal_dot_gauge_constraint() * spacetime_metric(a, b) -
-           half_pi_two_normals() * pi(a, b) -
-           2.0 * pi(a, ti::d) * pi_2_up(b, ti::D) +
-           2.0 * phi_1_up(ti::N, a, ti::d) * phi_3_up(ti::n, b, ti::D) -
-           2.0 * christoffel_contraction(a, b) -
-           pi_one_normal(ti::j) * phi_1_up(ti::J, a, b) -
-           inverse_spatial_metric(ti::I, ti::J) * d_phi(ti::i, ti::j, a, b);
+    const auto terms =
+        -normal_dot_gauge_constraint() * spacetime_metric(a, b) -
+        half_pi_two_normals() * pi(a, b) -
+        2.0 * pi(a, ti::d) * pi_2_up(b, ti::D) +
+        2.0 * phi_1_up(ti::N, a, ti::d) * phi_3_up(ti::n, b, ti::D) -
+        2.0 * christoffel_contraction(a, b) -
+        pi_one_normal(ti::j) * phi_1_up(ti::J, a, b) -
+        inverse_spatial_metric(ti::I, ti::J) * d_phi(ti::i, ti::j, a, b);
+    if constexpr (has_gauge) {
+      return terms + gauge_dt_pi_term(a, b);
+    } else {
+      return terms;
+    }
   };
   // The constraint damping and advection terms, in which the mesh velocity
   // enters as the shift does
@@ -409,7 +420,7 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_phi_impl(
 /*!
  * \brief Kernel 1: the lapse, shift and inverse spatial metric (the cache),
  * \f$\partial_t g_{ab}\f$, the trace \f$\Gamma_{ab}{}^b\f$ of the Christoffel
- * symbols (the gauge constraint of the harmonic gauge) and the
+ * symbols (the gauge constraint without the gauge source function) and the
  * contraction \f$\Gamma_{ac}{}^d \Gamma_{bd}{}^c\f$ of the Christoffel
  * symbols.
  *
@@ -506,19 +517,89 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void metric_kernel(
 }
 
 /*!
- * \brief Kernel 2: \f$\partial_t \Pi_{ab}\f$
+ * \brief Kernel 2 (for gauges other than the harmonic gauge): adds the gauge
+ * source function \f$H_a\f$ to the `gauge_constraint` and computes the gauge
+ * terms of \f$\partial_t \Pi_{ab}\f$ before the factor of the lapse,
+ * \f$2 H^d \Gamma_{dab} - \partial_a H_b - \partial_b H_a\f$, as
+ * `gh::TimeDerivative`
+ *
+ * \details The `gauge_constraint` and `gauge_dt_pi_term` are leaves at a grid
+ * point (`double`s) or `gsl::not_null` tensors (`DataVector`s).
+ * `d4_gauge_h(a, b)` is \f$\partial_a H_b\f$.
+ */
+SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
+template <typename DataType, typename GaugeConstraint, typename GaugeDtPiTerm,
+          typename Pi, typename Phi, typename Lapse, typename Shift,
+          typename InverseSpatialMetric>
+SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void gauge_kernel(
+    const gsl::not_null<Temporaries<DataType>*> temps,
+    const GaugeConstraint& gauge_constraint,
+    const GaugeDtPiTerm& gauge_dt_pi_term,
+    const tnsr::a<DataType, dim>& gauge_h,
+    const tnsr::ab<DataType, dim>& d4_gauge_h, const Pi& pi, const Phi& phi,
+    const Lapse& lapse_argument, const Shift& shift_argument,
+    const InverseSpatialMetric& inverse_spatial_metric_argument) {
+  ASSERT_DEVICE_CAPABLE(DataType, GaugeConstraint, GaugeDtPiTerm, Pi, Phi,
+                        Lapse, Shift, InverseSpatialMetric);
+  namespace detail = TimeDerivativeKernels_detail;
+  if constexpr (store_intermediates<DataType>) {
+    tenex::update<ti::a>(gauge_constraint,
+                         (*gauge_constraint)(ti::a) + gauge_h(ti::a));
+  } else {
+    // Each component is only read for computing itself
+    tenex::evaluate<ti::a>(gauge_constraint,
+                           gauge_constraint(ti::a) + gauge_h(ti::a));
+  }
+  auto& inverse_spacetime_metric =
+      get<Tags::InverseSpacetimeMetric<DataType>>(*temps);
+  auto& d4_metric = get<Tags::D4SpacetimeMetric<DataType>>(*temps);
+  if constexpr (not store_intermediates<DataType>) {
+    // With `DataVector`s the metric kernel computed them
+    const auto& lapse = detail::read_once<DataType>(
+        make_not_null(&get<Tags::Lapse<DataType>>(*temps)), lapse_argument);
+    const auto& shift = detail::read_once<DataType, ti::I>(
+        make_not_null(&get<Tags::Shift<DataType>>(*temps)), shift_argument);
+    const auto& inverse_spatial_metric =
+        detail::read_once<DataType, ti::I, ti::J>(
+            make_not_null(&get<Tags::InverseSpatialMetric<DataType>>(*temps)),
+            inverse_spatial_metric_argument);
+    auto& one_over_lapse = get<Tags::OneOverLapse<DataType>>(*temps);
+    tenex::evaluate(make_not_null(&one_over_lapse), 1.0 / lapse());
+    detail::compute_inverse_spacetime_metric(
+        make_not_null(&inverse_spacetime_metric), one_over_lapse, shift,
+        inverse_spatial_metric);
+    detail::compute_d4_spacetime_metric(make_not_null(&d4_metric), lapse, shift,
+                                        pi, phi);
+  }
+  auto& gauge_h_up = get<Tags::GaugeHUp<DataType>>(*temps);
+  tenex::evaluate<ti::A>(
+      make_not_null(&gauge_h_up),
+      inverse_spacetime_metric(ti::A, ti::B) * gauge_h(ti::b));
+  // 2 H^d Gamma_{dab}, with
+  // Gamma_{dab} = (d_a g_{bd} + d_b g_{ad} - d_d g_{ab}) / 2
+  tenex::evaluate<ti::a, ti::b>(
+      gauge_dt_pi_term,
+      gauge_h_up(ti::D) *
+              (d4_metric(ti::a, ti::b, ti::d) + d4_metric(ti::b, ti::a, ti::d) -
+               d4_metric(ti::d, ti::a, ti::b)) -
+          d4_gauge_h(ti::a, ti::b) - d4_gauge_h(ti::b, ti::a));
+}
+
+/*!
+ * \brief Kernel 3: \f$\partial_t \Pi_{ab}\f$
  *
  * \details The components with time indices are evaluated separately, so that
  * the terms with the normal one-form \f$n_a = (-\alpha, 0, 0, 0)\f$ only
- * appear where they don't vanish. The `mesh_velocity` is a leaf, a tensor or
- * `Unused`.
+ * appear where they don't vanish. The `gauge_dt_pi_term` (see
+ * `gauge_kernel()`) and the `mesh_velocity` are leaves, tensors or `Unused`.
  */
 SPECTRE_KOKKOS_DISABLE_EXEC_CHECK
 template <typename DataType, typename DtPi, typename SpacetimeMetric,
           typename Pi, typename Phi, typename DSpacetimeMetric, typename DPi,
           typename DPhi, typename Gamma0, typename Gamma1, typename Gamma2,
           typename Lapse, typename Shift, typename InverseSpatialMetric,
-          typename Contraction, typename GaugeConstraint, typename MeshVelocity>
+          typename Contraction, typename GaugeConstraint, typename MeshVelocity,
+          typename GaugeDtPiTerm>
 SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_kernel(
     const gsl::not_null<Temporaries<DataType>*> temps, const DtPi& dt_pi,
     const SpacetimeMetric& spacetime_metric, const Pi& pi, const Phi& phi,
@@ -527,8 +608,8 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_kernel(
     const Gamma2& gamma2, const Lapse& lapse, const Shift& shift,
     const InverseSpatialMetric& inverse_spatial_metric,
     const Contraction& christoffel_contraction,
-    const GaugeConstraint& gauge_constraint,
-    const MeshVelocity& mesh_velocity) {
+    const GaugeConstraint& gauge_constraint, const MeshVelocity& mesh_velocity,
+    const GaugeDtPiTerm& gauge_dt_pi_term) {
   ASSERT_DEVICE_CAPABLE(DataType, DtPi, Lapse, Shift, InverseSpatialMetric,
                         Contraction, GaugeConstraint, MeshVelocity);
   namespace detail = TimeDerivativeKernels_detail;
@@ -551,7 +632,7 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_kernel(
         temps, dt_pi, spacetime_metric, pi, phi, d_spacetime_metric, d_pi,
         d_phi, gamma0, gamma1, gamma2, lapse_value, shift_value,
         inverse_spatial_metric_value, contraction_value, gauge_constraint_value,
-        mesh_velocity_value);
+        mesh_velocity_value, gauge_dt_pi_term);
   };
   if constexpr (std::is_same_v<MeshVelocity, Unused>) {
     call(mesh_velocity);
@@ -563,7 +644,7 @@ SPECTRE_ALWAYS_INLINE KOKKOS_FUNCTION void dt_pi_kernel(
 }
 
 /*!
- * \brief Kernel 3: \f$\partial_t \Phi_{iab}\f$
+ * \brief Kernel 4: \f$\partial_t \Phi_{iab}\f$
  *
  * \details The `mesh_velocity` is a leaf, a tensor or `Unused`.
  */

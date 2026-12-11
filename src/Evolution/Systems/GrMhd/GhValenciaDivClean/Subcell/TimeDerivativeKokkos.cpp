@@ -383,7 +383,7 @@ void TimeDerivativeOnDevice<Correction>::apply(
             get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
             get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
             get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
-            mesh_velocity);
+            mesh_velocity, std::nullopt, std::nullopt);
 
   // 5. The spacetime variables at the cell centers for the GRMHD sources
   const auto& gh_cache = gh_.cache();

@@ -112,9 +112,11 @@ double atmosphere_density_of_time_derivative(
 
 VolumeTermsOnDevice::VolumeTermsOnDevice(
     const Kokkos::DefaultExecutionSpace& exec, const size_t number_of_elements,
-    const Mesh<dim>& mesh)
+    const Mesh<dim>& mesh,
+    const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge)
     : number_of_elements_(number_of_elements),
       mesh_(mesh),
+      gauge_(gauge),
       partial_derivatives_(
           mesh, partial_derivative_components<subcell::gh_tags_on_device>()),
       divergence_(mesh, divergence_components<flux_tags_on_device>()) {
@@ -156,6 +158,8 @@ void VolumeTermsOnDevice::apply(
     const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
     const InverseJacobianView& inverse_jacobian,
     const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>& grid_coordinates,
+    const Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>&
+        inertial_coordinates,
     const std::optional<Batch<MeshVelocity>>& mesh_velocity,
     const std::optional<Batch<DivMeshVelocity>>& div_mesh_velocity,
     const Kokkos::View<const ConstraintDamping::GaussianSum<dim>*>&
@@ -193,18 +197,19 @@ void VolumeTermsOnDevice::apply(
       get<::Tags::PatchView<spacetime_metric_tag>>(evolved_variables);
   const auto pi = get<::Tags::PatchView<pi_tag>>(evolved_variables);
   const auto phi = get<::Tags::PatchView<phi_tag>>(evolved_variables);
-  gh_.apply(exec,
-            get<::Tags::PatchView<::Tags::dt<spacetime_metric_tag>>>(*dt_vars),
-            get<::Tags::PatchView<::Tags::dt<pi_tag>>>(*dt_vars),
-            get<::Tags::PatchView<::Tags::dt<phi_tag>>>(*dt_vars),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 0>>>(derivatives_),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 1>>>(derivatives_),
-            get<::Tags::PatchView<tmpl::at_c<deriv_tags, 2>>>(derivatives_),
-            spacetime_metric, pi, phi,
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
-            get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
-            mesh_velocity, std::nullopt, std::nullopt);
+  gh_.apply(
+      exec, get<::Tags::PatchView<::Tags::dt<spacetime_metric_tag>>>(*dt_vars),
+      get<::Tags::PatchView<::Tags::dt<pi_tag>>>(*dt_vars),
+      get<::Tags::PatchView<::Tags::dt<phi_tag>>>(*dt_vars),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 0>>>(derivatives_),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 1>>>(derivatives_),
+      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 2>>>(derivatives_),
+      spacetime_metric, pi, phi,
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas_),
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas_),
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas_),
+      mesh_velocity, gauge_,
+      gauge_.has_value() ? std::optional{inertial_coordinates} : std::nullopt);
 
   // 4. The spacetime variables that the GRMHD fluxes and sources need
   const auto& gh_cache = gh_.cache();

@@ -649,8 +649,9 @@ GhValenciaDivClean), affine grid to inertial maps (and maps with a device
 version where the system computes the cell geometry, e.g.
 GhValenciaDivClean), and blocks whose cells line up across block boundaries
 (patches copy ghost data between blocks instead of interpolating).
-GhValenciaDivClean patches support the harmonic gauge and damping functions
-that are sums of Gaussians. Dense events are supported for `Completion`,
+GhValenciaDivClean patches support the harmonic and damped harmonic gauges
+(see `gh::gauges::gauge_on_device`) and damping functions that are sums of
+Gaussians. Dense events are supported for `Completion`,
 `ObserveFields`, `ObserveNorms` and events that integrate over the volume of
 the elements, such as the BNS center-of-mass measurement of the control
 systems (`control_system::measurements::VolumeIntegralsEvent`), which patches

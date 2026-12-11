@@ -10,8 +10,10 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/ConstraintGammasKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.tpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/ThreePlusOneKokkos.hpp"
+#include "Utilities/Gsl.hpp"
 
 namespace grmhd::GhValenciaDivClean::fd_patch::ObservablesKokkos_detail {
 namespace {
@@ -49,6 +51,45 @@ struct DetSpatialMetricKernel {
     result(i, 0, e) = gr::device::determinant_and_inverse(metric).determinant;
   }
 };
+struct GaugeSourceKernel {
+  View spacetime_metric;
+  View pi;
+  View phi;
+  View inertial_coordinates;
+  View gauge_h;
+  View d4_gauge_h;
+  gh::gauges::DampedHarmonicOnDevice gauge;
+  size_t number_of_points;
+
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const size_t i = k % number_of_points;
+    const size_t e = k / number_of_points;
+    tnsr::aa<double, dim> metric{};
+    tnsr::aa<double, dim> pi_at_point{};
+    tnsr::iaa<double, dim> phi_at_point{};
+    tnsr::I<double, dim> coords{};
+    for (size_t c = 0; c < metric.size(); ++c) {
+      metric[c] = spacetime_metric(i, c, e);
+      pi_at_point[c] = pi(i, c, e);
+    }
+    for (size_t c = 0; c < phi_at_point.size(); ++c) {
+      phi_at_point[c] = phi(i, c, e);
+    }
+    for (size_t c = 0; c < coords.size(); ++c) {
+      coords[c] = inertial_coordinates(i, c, e);
+    }
+    tnsr::a<double, dim> h{};
+    tnsr::ab<double, dim> d4_h{};
+    gauge(make_not_null(&h), make_not_null(&d4_h), metric, pi_at_point,
+          phi_at_point, coords);
+    for (size_t c = 0; c < h.size(); ++c) {
+      gauge_h(i, c, e) = h[c];
+    }
+    for (size_t c = 0; c < d4_h.size(); ++c) {
+      d4_gauge_h(i, c, e) = d4_h[c];
+    }
+  }
+};
 }  // namespace
 
 void det_spatial_metric(const Kokkos::DefaultExecutionSpace& exec,
@@ -60,6 +101,24 @@ void det_spatial_metric(const Kokkos::DefaultExecutionSpace& exec,
           .spatial_metric = as_batch<tnsr::ii<DataVector, dim>>(spatial_metric),
           .result = result,
           .number_of_points = result.extent(0)});
+}
+
+void gauge_source(const Kokkos::DefaultExecutionSpace& exec,
+                  const View& gauge_h, const View& d4_gauge_h,
+                  const View& spacetime_metric, const View& pi, const View& phi,
+                  const View& inertial_coordinates,
+                  const gh::gauges::DampedHarmonicOnDevice& gauge) {
+  Kokkos::parallel_for(
+      "GhValenciaDivClean::fd_patch::gauge_source",
+      Kokkos::RangePolicy<>(exec, 0, gauge_h.extent(0) * gauge_h.extent(2)),
+      GaugeSourceKernel{.spacetime_metric = spacetime_metric,
+                        .pi = pi,
+                        .phi = phi,
+                        .inertial_coordinates = inertial_coordinates,
+                        .gauge_h = gauge_h,
+                        .d4_gauge_h = d4_gauge_h,
+                        .gauge = gauge,
+                        .number_of_points = gauge_h.extent(0)});
 }
 
 void constraint_gammas(

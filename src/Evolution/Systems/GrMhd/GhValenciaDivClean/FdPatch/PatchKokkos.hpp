@@ -135,7 +135,8 @@ using initial_data_tags =
  * references. The patch holds the operations on the state, which only depend
  * on the options and the domain, and scratch data.
  *
- * Supported are the harmonic gauge, damping functions that are sums of
+ * Supported are the harmonic and damped harmonic gauges (see
+ * `gh::gauges::gauge_on_device()`), damping functions that are sums of
  * Gaussians (see `ConstraintDamping::DampingFunction::as_gaussian_sum`), the
  * `MonotonisedCentralPrim` and `PositivityPreservingAdaptiveOrderPrim`
  * reconstructions, products of a GH boundary correction with the `Rusanov` or
@@ -184,7 +185,9 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
    *
    * This sets up the `patch_elements()` (with the geometry at the `time`) and
    * the time derivative. The `damping_functions` are those of \f$\gamma_0\f$,
-   * \f$\gamma_1\f$ and \f$\gamma_2\f$. The `spacetime_dissipation` is that of
+   * \f$\gamma_1\f$ and \f$\gamma_2\f$, and the `gauge` is the gauge condition
+   * (`std::nullopt` for the harmonic gauge, see
+   * `gh::gauges::gauge_on_device()`). The `spacetime_dissipation` is that of
    * the Kreiss-Oliger filter of the GH variables, if they are filtered. With
    * the DG patches among the `local_patches` (the patches in this process,
    * indexed by patch) the patch exchanges the data of their faces in device
@@ -207,6 +210,7 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
       const std::array<
           const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
           damping_functions,
+      const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge,
       std::optional<double> spacetime_dissipation,
       const std::vector<bool>& local_patches = {});
 
@@ -405,6 +409,7 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
       damping_functions_{};
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   std::variant<ValenciaDivClean::BoundaryCorrections::Rusanov,
                ValenciaDivClean::BoundaryCorrections::Hll>
       boundary_correction_{};

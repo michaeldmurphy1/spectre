@@ -12,6 +12,7 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "Domain/Tags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
@@ -115,9 +116,13 @@ class VolumeTermsOnDevice {
   VolumeTermsOnDevice() = default;
 
   /// Allocate the intermediate results for `number_of_elements` elements with
-  /// the `mesh` on `exec`.
-  VolumeTermsOnDevice(const Kokkos::DefaultExecutionSpace& exec,
-                      size_t number_of_elements, const Mesh<dim>& mesh);
+  /// the `mesh` on `exec`. The `gauge` is the gauge condition of the GH
+  /// system (`std::nullopt` for the harmonic gauge, see
+  /// `gh::gauges::gauge_on_device()`).
+  VolumeTermsOnDevice(
+      const Kokkos::DefaultExecutionSpace& exec, size_t number_of_elements,
+      const Mesh<dim>& mesh,
+      const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge);
 
   /*!
    * \brief Compute the volume terms `dt_vars` of the time derivatives of a
@@ -131,6 +136,8 @@ class VolumeTermsOnDevice {
    * the inertial frame (see `InverseJacobianView`).
    * \param grid_coordinates the grid coordinates, at which the damping
    * functions are evaluated.
+   * \param inertial_coordinates the inertial coordinates, at which the gauge
+   * is evaluated (unused in the harmonic gauge).
    * \param mesh_velocity the mesh velocity, if the mesh moves.
    * \param div_mesh_velocity the divergence of the mesh velocity, if the mesh
    * moves.
@@ -151,6 +158,8 @@ class VolumeTermsOnDevice {
       const InverseJacobianView& inverse_jacobian,
       const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>&
           grid_coordinates,
+      const Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>&
+          inertial_coordinates,
       const std::optional<Batch<MeshVelocity>>& mesh_velocity,
       const std::optional<Batch<DivMeshVelocity>>& div_mesh_velocity,
       const Kokkos::View<const ConstraintDamping::GaussianSum<dim>*>&
@@ -160,7 +169,9 @@ class VolumeTermsOnDevice {
   /// @{
   /// Results of the last `apply()` that the boundary terms use: the GRMHD
   /// fluxes (with the mesh velocity term), the lapse, shift and inverse
-  /// spatial metric (see `gh::TimeDerivativeOnDevice::cache()`), the
+  /// spatial metric (see `gh::TimeDerivativeOnDevice::cache()`), the gauge
+  /// source function and its derivative if the gauge isn't the harmonic
+  /// gauge (see `gh::TimeDerivativeOnDevice::gauge_cache()`), the
   /// constraint damping parameters, the derivatives of the GH variables, the
   /// computed spacetime variables (see
   /// `subcell::grmhd_spacetime_on_device`), and whether each element is in
@@ -169,6 +180,13 @@ class VolumeTermsOnDevice {
   const PatchVariables<gh::TimeDerivativeOnDevice::cache_tags>& gh_cache()
       const {
     return gh_.cache();
+  }
+  const PatchVariables<gh::TimeDerivativeOnDevice::gauge_cache_tags>&
+  gh_gauge_cache() const {
+    return gh_.gauge_cache();
+  }
+  const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge() const {
+    return gauge_;
   }
   const PatchVariables<gamma_tags>& gammas() const { return gammas_; }
   const PatchVariables<deriv_tags>& derivatives() const { return derivatives_; }
@@ -182,6 +200,7 @@ class VolumeTermsOnDevice {
  private:
   size_t number_of_elements_ = 0;
   Mesh<dim> mesh_{};
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   DevicePartialDerivatives partial_derivatives_{};
   DeviceDivergence divergence_{};
   // For each component of the fluxes: the component of the evolved variables

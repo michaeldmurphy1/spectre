@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@
 #include "Evolution/Patches/DeviceComputeTagsKokkos.tpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Constraints.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Constraints.tpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/ObservablesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FdPatch/PatchKokkos.hpp"
@@ -158,11 +161,13 @@ PatchVariables<TagsList> to_device(
 
 using HostValues = TestHelpers::GhValenciaDivClean::fd_patch::HostValues;
 
-HostValues host_values(const Variables<evolved_tags>& evolved,
-                       const Variables<primitive_tags>& primitives,
-                       const Variables<geometry_tags>& geometry,
-                       const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
-                       const ConstraintDamping::GaussianSum<3>& gamma2) {
+HostValues host_values(
+    const Variables<evolved_tags>& evolved,
+    const Variables<primitive_tags>& primitives,
+    const Variables<geometry_tags>& geometry,
+    const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
+    const ConstraintDamping::GaussianSum<3>& gamma2,
+    const std::optional<gh::gauges::DampedHarmonic>& damped_harmonic) {
   return TestHelpers::GhValenciaDivClean::fd_patch::host_values(
       mesh, get<SpacetimeMetric>(evolved), get<Pi>(evolved), get<Phi>(evolved),
       get<grmhd::ValenciaDivClean::Tags::TildeD>(evolved),
@@ -170,7 +175,9 @@ HostValues host_values(const Variables<evolved_tags>& evolved,
       get<hydro::Tags::SpecificInternalEnergy<DataVector>>(primitives),
       get<hydro::Tags::LorentzFactor<DataVector>>(primitives),
       get<hydro::Tags::SpatialVelocity<DataVector, 3>>(primitives),
-      get<InverseJacobian>(geometry), grid_coords, gamma2);
+      get<InverseJacobian>(geometry), grid_coords, gamma2,
+      damped_harmonic.has_value() ? &*damped_harmonic : nullptr,
+      &get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry));
 }
 
 // The tensor `Tag` of the elements of `range` from the device
@@ -197,6 +204,8 @@ struct Setup {
   std::vector<Variables<primitive_tags>> primitives;
   std::vector<Variables<geometry_tags>> geometry;
   std::vector<tnsr::I<DataVector, 3, Frame::Grid>> grid_coordinates;
+  // The gauge, if not the harmonic gauge
+  std::optional<gh::gauges::DampedHarmonic> damped_harmonic{};
   ConstraintDamping::GaussianSum<3> gamma2;
 };
 
@@ -233,6 +242,11 @@ Setup make_setup(const gsl::not_null<std::mt19937*> gen) {
     }
     get(get<DetInvJacobian>(setup.geometry[e])) =
         get(determinant(inverse_jacobian));
+    // The inertial coordinates, at which the gauge is evaluated
+    std::uniform_real_distribution<double> position{-5.0, 5.0};
+    get<domain::Tags::Coordinates<3, Frame::Inertial>>(setup.geometry[e]) =
+        make_with_random_values<tnsr::I<DataVector, 3>>(
+            gen, make_not_null(&position), used_for_size);
     setup.grid_coordinates.push_back(
         make_with_random_values<tnsr::I<DataVector, 3, Frame::Grid>>(
             gen, make_not_null(&dist), used_for_size));
@@ -251,6 +265,9 @@ struct Device {
         primitives(to_device(setup.primitives)),
         geometry(to_device(setup.geometry)) {
     const Kokkos::DefaultExecutionSpace exec{};
+    if (setup.damped_harmonic.has_value()) {
+      gauge = gh::gauges::gauge_on_device(*setup.damped_harmonic);
+    }
     fixing_metric = PatchVariables<fixing_metric_tags>{
         exec, mesh.number_of_grid_points(), number_of_elements};
     grmhd::GhValenciaDivClean::subcell::fixing_metric_on_device(
@@ -277,6 +294,7 @@ struct Device {
                    .geometry = &geometry,
                    .grid_coordinates = grid_coordinates.view(),
                    .damping_functions = damping_functions.device_array(),
+                   .gauge = gauge,
                    .mesh = mesh,
                    .weights = weights,
                    .buffers = &scratch};
@@ -290,6 +308,7 @@ struct Device {
   DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
       damping_functions{"damping functions"};
   Kokkos::View<double*> weights{};
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge{};
   device_compute::Scratch scratch{};
 };
 
@@ -310,7 +329,7 @@ void test_evaluation(const Setup& setup) {
       const auto expected =
           host_values(setup.evolved[element], setup.primitives[element],
                       setup.geometry[element], setup.grid_coordinates[element],
-                      setup.gamma2);
+                      setup.gamma2, setup.damped_harmonic);
       // The constraints are sums of terms that cancel, so their roundoff is
       // relative to the terms
       const Approx custom_approx = Approx::custom().epsilon(1.e-11).scale(1.0);
@@ -354,9 +373,9 @@ void test_norm_statistics(const Setup& setup) {
   const Approx custom_approx = Approx::custom().epsilon(1.e-11).scale(1.0);
   for (size_t e = 0; e < number_of_elements; ++e) {
     CAPTURE(e);
-    const auto expected =
-        host_values(setup.evolved[e], setup.primitives[e], setup.geometry[e],
-                    setup.grid_coordinates[e], setup.gamma2);
+    const auto expected = host_values(
+        setup.evolved[e], setup.primitives[e], setup.geometry[e],
+        setup.grid_coordinates[e], setup.gamma2, setup.damped_harmonic);
     const DataVector det_jacobian =
         1.0 / get(get<DetInvJacobian>(setup.geometry[e]));
     size_t column = 0;
@@ -457,4 +476,9 @@ SPECTRE_TEST_CASE(
   test_evaluation(setup);
   test_norm_statistics(setup);
   test_volume_integrals(setup);
+  // The observables that depend on the gauge in the damped harmonic gauge
+  Setup damped_harmonic_setup = setup;
+  damped_harmonic_setup.damped_harmonic.emplace(5.0, std::array{1.0, 0.5, 1.5},
+                                                std::array{2, 3, 4});
+  test_evaluation(damped_harmonic_setup);
 }

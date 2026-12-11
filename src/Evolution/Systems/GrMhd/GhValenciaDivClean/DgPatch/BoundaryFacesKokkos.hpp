@@ -56,11 +56,13 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  *    derivative corrections at the face points.
  *
  * The temporaries that the boundary conditions use but the device doesn't
- * keep (the inverse spacetime metric, the spacetime unit normal, the three
- * index constraint, and the gauge source function and its derivative, which
- * are zero in the harmonic gauge) are computed from the data on the faces, as
- * the host computes them in the volume. The faces are faces of Gauss-Lobatto
- * points, so the data on them are the volume data at those points.
+ * keep (the inverse spacetime metric, the spacetime unit normal and the three
+ * index constraint) are computed from the data on the faces, as the host
+ * computes them in the volume. The gauge source function and its derivative
+ * are zero in the harmonic gauge, and otherwise gathered from the volume
+ * (see `gh::TimeDerivativeOnDevice::gauge_cache()`). The faces are faces of
+ * Gauss-Lobatto points, so the data on them are the volume data at those
+ * points.
  *
  * Only `BoundaryConditions::ConstraintPreservingFreeOutflow` is supported (see
  * `boundary_conditions`).
@@ -85,7 +87,9 @@ class BoundaryFaces {
       tmpl::list<domain::Tags::Coordinates<3, Frame::Inertial>,
                  domain::Tags::InverseJacobian<3, Frame::ElementLogical,
                                                Frame::Inertial>,
-                 domain::Tags::MeshVelocityTensor<3>>>;
+                 domain::Tags::MeshVelocityTensor<3>,
+                 gh::Tags::GaugeH<DataVector, 3>,
+                 gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>>;
 
   BoundaryFaces() = default;
   /// The `elements.boundary_faces()` with their `conditions` (in the same
@@ -170,6 +174,9 @@ class BoundaryFaces {
   std::vector<PatchVariables<packaged_data_tags, PinnedSpace>> exterior_{};
   std::vector<PatchVariables<subcell::dt_tags_on_device, PinnedSpace>>
       dt_corrections_{};
+  // Whether the last `gather()` gathered the gauge source function and its
+  // derivative, i.e. the gauge isn't the harmonic gauge
+  bool gauge_gathered_ = false;
 };
 }  // namespace grmhd::GhValenciaDivClean::dg_patch
 #endif  // SPECTRE_KOKKOS

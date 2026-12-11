@@ -26,6 +26,7 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/FaceTags.hpp"
@@ -173,13 +174,16 @@ class TimeDerivativeOnDevice {
    * `spacetime_reconstruction_degree`.
    * \param spacetime_dissipation the dissipation of the Kreiss-Oliger filter
    * of the GH variables, if they are filtered.
+   * \param gauge the gauge condition of the GH system (`std::nullopt` for
+   * the harmonic gauge, see `gh::gauges::gauge_on_device()`).
    */
   TimeDerivativeOnDevice(
       const Kokkos::DefaultExecutionSpace& exec, size_t number_of_elements,
       const Mesh<dim>& dg_mesh,
       ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor,
       size_t spacetime_reconstruction_degree,
-      std::optional<double> spacetime_dissipation);
+      std::optional<double> spacetime_dissipation,
+      const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge);
 
   /*!
    * \brief Compute the time derivatives `dt_vars` of a batch of elements.
@@ -204,6 +208,8 @@ class TimeDerivativeOnDevice {
    * the inertial frame at the cell centers.
    * \param grid_coordinates the grid coordinates of the cell centers, at
    * which the damping functions are evaluated.
+   * \param inertial_coordinates the inertial coordinates of the cell centers,
+   * at which the gauge is evaluated (unused in the harmonic gauge).
    * \param mesh_velocity the mesh velocity at the cell centers, if the mesh
    * moves.
    * \param face_geometry the normal covectors, determinants of the inverse
@@ -242,6 +248,8 @@ class TimeDerivativeOnDevice {
       const ::fd::device::BatchInverseJacobian<dim>& inverse_jacobian,
       const Batch<domain::Tags::Coordinates<dim, Frame::Grid>>&
           grid_coordinates,
+      const Batch<domain::Tags::Coordinates<dim, Frame::Inertial>>&
+          inertial_coordinates,
       const std::optional<Batch<MeshVelocity>>& mesh_velocity,
       const PatchVariables<
           evolution::dg::subcell::fd_patch::inertial_face_tags>& face_geometry,
@@ -271,6 +279,7 @@ class TimeDerivativeOnDevice {
   size_t ghost_zone_size_ = 0;
   size_t spacetime_reconstruction_degree_ = 0;
   std::optional<double> spacetime_dissipation_{};
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   ValenciaDivClean::subcell::TimeDerivativeOnDevice<Correction> grmhd_{};
   gh::TimeDerivativeOnDevice gh_{};
   PatchVariables<deriv_tags> derivatives_{};

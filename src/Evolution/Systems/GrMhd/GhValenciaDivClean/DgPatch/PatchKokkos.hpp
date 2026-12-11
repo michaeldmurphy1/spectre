@@ -130,7 +130,8 @@ using System = fd_patch::System;
  * (`evolution::dg::dg_patch::DeviceNonconformingFaces`).
  *
  * The state and the operations are split as for FD patches (see
- * `fd_patch::Patch`). Supported are the harmonic gauge, damping functions
+ * `fd_patch::Patch`). Supported are the harmonic and damped harmonic gauges
+ * (see `gh::gauges::gauge_on_device()`), damping functions
  * that are sums of Gaussians, the product of the GH `UpwindPenalty` and the
  * GRMHD `Hll` boundary corrections (`BoundaryCorrectionOnDevice`), global
  * time stepping, no spectral filter, and grid to inertial maps with a device
@@ -174,7 +175,9 @@ class Patch {
    * faces processed on the host (with the initial meshes of the neighbors,
    * from the `initial_extents` and the `quadrature`), and the time
    * derivative. The `damping_functions` are those of \f$\gamma_0\f$,
-   * \f$\gamma_1\f$ and \f$\gamma_2\f$. The `filters` are the spectral
+   * \f$\gamma_1\f$ and \f$\gamma_2\f$, and the `gauge` is the gauge
+   * condition (`std::nullopt` for the harmonic gauge, see
+   * `gh::gauges::gauge_on_device()`). The `filters` are the spectral
    * filters of the elements, in slot order, as
    * `evolution::dg::Initialization::SpectralFilters` chooses them; elements
    * with the same filter are filtered together on the device (see
@@ -205,6 +208,7 @@ class Patch {
         const std::array<
             const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
             damping_functions,
+        const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge,
         const std::vector<std::unique_ptr<
             Filters::Filter<3, typename System::variables_tag::tags_list>>>&
             filters,
@@ -489,6 +493,7 @@ class Patch {
   VariableFixing::LimitLorentzFactor limit_lorentz_factor_{};
   double constraint_damping_parameter_ = 0.0;
   double atmosphere_density_ = 0.0;
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   // The spectral filters of groups of elements: TensorYlm filters
   // (SphericalShell) and the others
   std::vector<evolution::dg::dg_patch::DeviceFilter> filters_{};

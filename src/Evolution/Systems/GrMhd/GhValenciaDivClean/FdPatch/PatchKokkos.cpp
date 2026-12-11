@@ -94,6 +94,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const double constraint_damping_parameter,
     const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*,
                      3>& damping_functions,
+    const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge,
     std::optional<double> spacetime_dissipation,
     const std::vector<bool>& local_patches)
     : fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
@@ -101,7 +102,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       limit_lorentz_factor_(limit_lorentz_factor),
       constraint_damping_parameter_(constraint_damping_parameter),
       fix_reconstructed_states_(
-          subcell::fix_reconstructed_states_to_atmosphere(reconstructor)) {
+          subcell::fix_reconstructed_states_to_atmosphere(reconstructor)),
+      gauge_(gauge) {
   // Errors if the reconstructor isn't supported
   const ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor =
       subcell::hydro_reconstructor_on_device(reconstructor);
@@ -149,7 +151,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
               dg_mesh,
               hydro_reconstructor,
               spacetime_reconstruction_degree,
-              std::move(spacetime_dissipation)};
+              std::move(spacetime_dissipation),
+              gauge};
           number_of_packaged_variables =
               Variables<typename GrmhdCorrection::dg_package_field_tags>::
                   number_of_independent_components;
@@ -449,6 +452,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
           ::domain::Tags::Coordinates<3, Frame::Grid>>(
           grid_geometry, {0, grid_geometry.number_of_elements()}),
       .damping_functions = observation_gaussian_sums_.device_array(),
+      .gauge = gauge_,
       .mesh = mesh,
       .weights = observation_weights_,
       .buffers = &device_observables_scratch_};
@@ -507,8 +511,12 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
             get<::Tags::PatchView<domain::Tags::InverseJacobian<
                 3, Frame::ElementLogical, Frame::Inertial>>>(
                 elements.cell_geometry()),
-            elements.cell_grid_coordinates(), mesh_velocity,
-            elements.face_geometry(), elements.cell_det_inverse_jacobian(),
+            elements.cell_grid_coordinates(),
+            get<::Tags::PatchView<
+                domain::Tags::Coordinates<3, Frame::Inertial>>>(
+                elements.cell_geometry()),
+            mesh_velocity, elements.face_geometry(),
+            elements.cell_det_inverse_jacobian(),
             // Of each cell, as the host projects it from the DG grid, which
             // also supports maps that aren't affine
             ValenciaDivClean::subcell::DivergenceOfMeshVelocity{

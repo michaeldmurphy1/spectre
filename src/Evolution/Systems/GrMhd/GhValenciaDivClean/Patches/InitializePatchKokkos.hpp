@@ -61,8 +61,8 @@
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
-#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/SetPiAndPhiFromConstraints.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Tags/GaugeCondition.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Actions/SetInitialData.hpp"
@@ -168,13 +168,9 @@ template <typename DbTagsList, typename Metavariables>
 void check_options(const db::DataBox<DbTagsList>& box,
                    const Parallel::GlobalCache<Metavariables>& cache) {
   evolution::dg::subcell::fd_patch::check_options(box, cache);
-  // The device time derivatives compute the GH time derivative in the
-  // harmonic gauge
-  const auto& gauge_condition = db::get<gh::gauges::Tags::GaugeCondition>(box);
-  if (dynamic_cast<const gh::gauges::Harmonic*>(&gauge_condition) == nullptr) {
-    ERROR("Patches only support the Harmonic gauge, but got "
-          << pretty_type::get_runtime_type_name(gauge_condition));
-  }
+  // ERRORs for gauges the device doesn't support
+  (void)gh::gauges::gauge_on_device(
+      db::get<gh::gauges::Tags::GaugeCondition>(box));
   // With control systems, the DG elements shorten their steps for the
   // measurements if the time stepper isn't monotonic
   // (`control_system::Actions::LimitTimeStep`), which the patches don't, so
@@ -272,6 +268,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
           &db::get<gh::Tags::DampingFunctionGamma1<3, Frame::Grid>>(box),
           &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)};
+  const auto gauge = gh::gauges::gauge_on_device(
+      db::get<gh::gauges::Tags::GaugeCondition>(box));
   if (patch_table.method(patch) ==
       evolution::patches::Method::DiscontinuousGalerkin) {
     check_dg_options(box);
@@ -297,6 +295,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
         db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
         damping_functions,
+        gauge,
         element_filters(box, patch_table, patch),
         local_patches(procs, cache),
         Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(cache)}};
@@ -316,7 +315,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
       db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
       db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-      damping_functions,
+      damping_functions, gauge,
       db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation,
       local_patches(procs, cache)}};
 }

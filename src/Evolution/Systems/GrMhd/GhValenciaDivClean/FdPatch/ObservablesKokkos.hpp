@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -14,6 +16,7 @@
 #include "Domain/Tags.hpp"
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/Patches/DeviceComputeTagsKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Initialize.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
@@ -85,6 +88,14 @@ View components(const PatchVariables<TagsList>& batch,
 void det_spatial_metric(const Kokkos::DefaultExecutionSpace& exec,
                         const View& result, const View& spatial_metric);
 
+// The gauge source function and its spacetime derivative of the `gauge` at
+// the inertial coordinates, as `gh::gauges::Tags::GaugeAndDerivativeCompute`
+void gauge_source(const Kokkos::DefaultExecutionSpace& exec,
+                  const View& gauge_h, const View& d4_gauge_h,
+                  const View& spacetime_metric, const View& pi, const View& phi,
+                  const View& inertial_coordinates,
+                  const gh::gauges::DampedHarmonicOnDevice& gauge);
+
 // The constraint damping parameters at the grid coordinates
 void constraint_gammas(
     const Kokkos::DefaultExecutionSpace& exec, const View& gamma0,
@@ -109,8 +120,8 @@ void constraint_gammas(
  *
  * and tensors it computes when they are needed:
  * - the determinant of the spatial metric,
- * - the gauge source function and its derivatives, which vanish in the
- *   harmonic gauge (the only gauge of patches, see `InitializePatch`),
+ * - the gauge source function and its spacetime derivative: zero in the
+ *   harmonic gauge, or evaluated with the `gauge`,
  * - the constraint damping parameters, from the damping functions at the
  *   time of the observation.
  *
@@ -155,6 +166,9 @@ struct DeviceObservableSources {
   /// The damping functions of the constraint damping parameters at the time
   /// of the observation
   Kokkos::View<const ConstraintDamping::GaussianSum<3>*> damping_functions;
+  /// The gauge condition: `std::nullopt` for the harmonic gauge (see
+  /// `gh::gauges::gauge_on_device()`)
+  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge;
   /// The mesh of the points (the FD mesh or the DG mesh)
   Mesh<3> mesh;
   /// The quadrature weight of each point of the mesh, so that the volume of
@@ -204,10 +218,26 @@ struct DeviceObservableSources {
       return result;
     } else if constexpr (tmpl::list_contains_v<detail::gauge_source_tags,
                                                Tag>) {
-      const View result =
-          evaluator.scratch(db::tag_name<Tag>(), Tag::type::size());
-      Kokkos::deep_copy(exec, result, 0.0);
-      return result;
+      if (not gauge.has_value()) {
+        const View result =
+            evaluator.scratch(db::tag_name<Tag>(), Tag::type::size());
+        Kokkos::deep_copy(exec, result, 0.0);
+        return result;
+      }
+      // Both tensors from one evaluation of the gauge
+      const std::array<View, 2> gauge_source{
+          evaluator.scratch("GaugeH", 4),
+          evaluator.scratch("SpacetimeDerivGaugeH", 16)};
+      detail::gauge_source(
+          exec, gauge_source[0], gauge_source[1],
+          evaluator.template get<gr::Tags::SpacetimeMetric<DataVector, 3>>(),
+          evaluator.template get<gh::Tags::Pi<DataVector, 3>>(),
+          evaluator.template get<gh::Tags::Phi<DataVector, 3>>(),
+          evaluator
+              .template get<::domain::Tags::Coordinates<3, Frame::Inertial>>(),
+          *gauge);
+      return gauge_source[tmpl::index_of<detail::gauge_source_tags,
+                                         Tag>::value];
     } else {
       static_assert(tmpl::list_contains_v<detail::gamma_tags, Tag>);
       const std::array<View, 3> gammas{

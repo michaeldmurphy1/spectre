@@ -18,6 +18,12 @@
 // includes the `.tpp` files that define the functions for the device, so nvcc
 // would also compile the `DataVector` instantiations there for the device (and
 // warn about them).
+/// \cond
+namespace gh::gauges {
+class DampedHarmonic;
+}  // namespace gh::gauges
+/// \endcond
+
 namespace TestHelpers::GhValenciaDivClean::fd_patch {
 /// The values of the observable tensors of an FD element on the host
 struct HostValues {
@@ -42,7 +48,8 @@ struct HostValues {
 /// \brief The values of the observable tensors of an FD element on the host,
 /// from the same functions that the compute tags call
 ///
-/// \details The gauge is harmonic, and the constraint damping parameter
+/// \details The gauge is harmonic, or the `damped_harmonic` gauge at the
+/// `inertial_coords` if given, and the constraint damping parameter
 /// \f$\gamma_2\f$ is evaluated at the grid coordinates.
 HostValues host_values(
     const Mesh<3>& mesh, const tnsr::aa<DataVector, 3>& spacetime_metric,
@@ -55,5 +62,7 @@ HostValues host_values(
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
     const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
-    const ConstraintDamping::GaussianSum<3>& gamma2);
+    const ConstraintDamping::GaussianSum<3>& gamma2,
+    const gh::gauges::DampedHarmonic* damped_harmonic = nullptr,
+    const tnsr::I<DataVector, 3>* inertial_coords = nullptr);
 }  // namespace TestHelpers::GhValenciaDivClean::fd_patch

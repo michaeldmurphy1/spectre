@@ -11,6 +11,8 @@
 #include "DataStructures/Tensor/EagerMath/Norms.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Constraints.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/HalfPiPhiTwoNormals.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "PointwiseFunctions/ConstraintDamping/GaussianSum.hpp"
@@ -36,7 +38,9 @@ HostValues host_values(
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
     const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
-    const ConstraintDamping::GaussianSum<3>& gamma2) {
+    const ConstraintDamping::GaussianSum<3>& gamma2,
+    const gh::gauges::DampedHarmonic* const damped_harmonic,
+    const tnsr::I<DataVector, 3>* const inertial_coords) {
   const size_t number_of_points = mesh.number_of_grid_points();
   const auto spatial_metric = gr::spatial_metric(spacetime_metric);
   const auto [det_spatial_metric, inverse_spatial_metric] =
@@ -48,8 +52,31 @@ HostValues host_values(
   const auto normal_vector = gr::spacetime_normal_vector(lapse, shift);
   const auto inverse_spacetime_metric =
       gr::inverse_spacetime_metric(lapse, shift, inverse_spatial_metric);
-  const auto gauge_h = make_with_value<tnsr::a<DataVector, 3>>(lapse, 0.0);
-  const auto d_gauge_h = make_with_value<tnsr::ab<DataVector, 3>>(lapse, 0.0);
+  auto gauge_h = make_with_value<tnsr::a<DataVector, 3>>(lapse, 0.0);
+  auto d_gauge_h = make_with_value<tnsr::ab<DataVector, 3>>(lapse, 0.0);
+  if (damped_harmonic != nullptr) {
+    // The inputs of the gauge as `gh::TimeDerivative` computes them
+    Scalar<DataVector> half_pi_two_normals{};
+    tnsr::i<DataVector, 3> half_phi_two_normals{};
+    gh::gauges::half_pi_and_phi_two_normals(
+        make_not_null(&half_pi_two_normals),
+        make_not_null(&half_phi_two_normals), normal_vector, pi, phi);
+    tnsr::abb<DataVector, 3> d4_spacetime_metric{number_of_points};
+    for (size_t a = 0; a < 4; ++a) {
+      for (size_t b = a; b < 4; ++b) {
+        d4_spacetime_metric.get(0, a, b) = -get(lapse) * pi.get(a, b);
+        for (size_t m = 0; m < 3; ++m) {
+          d4_spacetime_metric.get(0, a, b) += shift.get(m) * phi.get(m, a, b);
+          d4_spacetime_metric.get(m + 1, a, b) = phi.get(m, a, b);
+        }
+      }
+    }
+    damped_harmonic->gauge_and_spacetime_derivative(
+        make_not_null(&gauge_h), make_not_null(&d_gauge_h), lapse, shift,
+        Scalar<DataVector>{sqrt(get(det_spatial_metric))},
+        inverse_spatial_metric, d4_spacetime_metric, half_pi_two_normals,
+        half_phi_two_normals, spacetime_metric, phi, 0.0, *inertial_coords);
+  }
   Scalar<DataVector> gamma2_values{number_of_points};
   for (size_t i = 0; i < number_of_points; ++i) {
     get(gamma2_values)[i] =

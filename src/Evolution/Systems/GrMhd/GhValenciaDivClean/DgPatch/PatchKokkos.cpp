@@ -100,6 +100,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const double constraint_damping_parameter,
     const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*,
                      3>& damping_functions,
+    const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge,
     const std::vector<std::unique_ptr<
         Filters::Filter<3, typename System::variables_tag::tags_list>>>&
         filters,
@@ -115,7 +116,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       limit_lorentz_factor_(limit_lorentz_factor),
       constraint_damping_parameter_(constraint_damping_parameter),
       atmosphere_density_(
-          atmosphere_density_of_time_derivative(fix_to_atmosphere)) {
+          atmosphere_density_of_time_derivative(fix_to_atmosphere)),
+      gauge_(gauge) {
   const auto* const correction =
       dynamic_cast<const BoundaryCorrectionOnDevice*>(&boundary_correction);
   if (correction == nullptr) {
@@ -136,7 +138,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   const Mesh<3>& mesh = patch_elements_.dg_mesh();
   const size_t number_of_elements = patch_elements_.number_of_elements();
   const size_t number_of_points = mesh.number_of_grid_points();
-  volume_terms_ = VolumeTermsOnDevice{exec, number_of_elements, mesh};
+  volume_terms_ = VolumeTermsOnDevice{exec, number_of_elements, mesh, gauge_};
   volume_dt_ = PatchVariables<subcell::dt_tags_on_device>{
       exec, number_of_points, number_of_elements};
   fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
@@ -761,6 +763,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
           ::domain::Tags::Coordinates<3, Frame::Grid>>(
           logical_to_grid, {0, logical_to_grid.number_of_elements()}),
       .damping_functions = observation_gaussian_sums_.device_array(),
+      .gauge = gauge_,
       .mesh = mesh,
       .weights = observation_weights_,
       .buffers = &device_observables_scratch_};
@@ -864,6 +867,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
       inverse_jacobian,
       get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Grid>>>(
           geometry.logical_to_grid()),
+      get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Inertial>>>(
+          geometry.inertial()),
       mesh_velocity, div_mesh_velocity, gaussian_sums_.device_array(),
       constraint_damping_parameter_, atmosphere_density_);
 

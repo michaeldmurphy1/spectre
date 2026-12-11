@@ -29,6 +29,8 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.tpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Gauges.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Harmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
@@ -245,7 +247,8 @@ HostVolumeTerms host_volume_terms(
     const std::optional<Scalar<DataVector>>& div_mesh_velocity,
     const std::array<std::unique_ptr<DampingFunction>, 3>& damping_functions,
     const double constraint_damping_parameter,
-    const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere) {
+    const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
+    const gh::gauges::GaugeCondition& gauge_condition) {
   const size_t number_of_points = mesh.number_of_grid_points();
   const double time = 0.0;
   const domain::FunctionsOfTimeMap functions_of_time{};
@@ -259,7 +262,6 @@ HostVolumeTerms host_volume_terms(
     (*gsl::at(damping_functions, i))(make_not_null(&gsl::at(gammas, i)),
                                      grid_coords, time, functions_of_time);
   }
-  const gh::gauges::Harmonic gauge_condition{};
 
   using argument_tags = typename TimeDerivativeTerms::argument_tags;
   HostVolumeTerms result{
@@ -325,7 +327,10 @@ HostVolumeTerms host_volume_terms(
 // The device volume terms of two elements of the `mesh`, one in the star and
 // one in the atmosphere, are those of the host
 void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
-          const bool moving_mesh) {
+          const bool moving_mesh,
+          const gh::gauges::GaugeCondition& gauge_condition) {
+  CAPTURE(moving_mesh);
+  CAPTURE(gauge_condition.is_harmonic());
   CAPTURE(mesh);
   CAPTURE(moving_mesh);
   const size_t number_of_points = mesh.number_of_grid_points();
@@ -406,7 +411,8 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
       to_device_batch<hydro::grmhd_tags<DataVector>>(exec, prims);
   using geometry_tags = tmpl::list<
       domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>,
-      domain::Tags::Coordinates<3, Frame::Grid>, Device::MeshVelocity,
+      domain::Tags::Coordinates<3, Frame::Grid>,
+      domain::Tags::Coordinates<3, Frame::Inertial>, Device::MeshVelocity,
       Device::DivMeshVelocity>;
   std::vector<Variables<geometry_tags>> geometry(
       2, Variables<geometry_tags>{number_of_points, 0.0});
@@ -417,6 +423,8 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
     for (size_t i = 0; i < 3; ++i) {
       get<domain::Tags::Coordinates<3, Frame::Grid>>(element_geometry).get(i) =
           coords.get(i);
+      get<domain::Tags::Coordinates<3, Frame::Inertial>>(element_geometry)
+          .get(i) = coords.get(i);
     }
     if (moving_mesh) {
       get<Device::MeshVelocity>(element_geometry) = *mesh_velocity;
@@ -435,7 +443,8 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
   }
   Kokkos::deep_copy(exec, gaussian_sums, host_gaussian_sums);
 
-  Device volume_terms{exec, 2, mesh};
+  Device volume_terms{exec, 2, mesh,
+                      gh::gauges::gauge_on_device(gauge_condition)};
   PatchVariables<subcell::dt_tags_on_device> dt_vars{exec, number_of_points, 2};
   std::optional<Device::Batch<Device::MeshVelocity>> device_mesh_velocity{};
   std::optional<Device::Batch<Device::DivMeshVelocity>>
@@ -451,6 +460,8 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
       device_inverse_jacobian.view(),
       get<::Tags::PatchView<domain::Tags::Coordinates<3, Frame::Grid>>>(
           device_geometry),
+      get<::Tags::PatchView<domain::Tags::Coordinates<3, Frame::Inertial>>>(
+          device_geometry),
       device_mesh_velocity, device_div_mesh_velocity, gaussian_sums,
       constraint_damping_parameter,
       atmosphere_density_of_time_derivative(fix_to_atmosphere));
@@ -462,10 +473,10 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
   std::vector<HostVolumeTerms> expected{};
   for (size_t e = 0; e < 2; ++e) {
     CAPTURE(e);
-    expected.push_back(
-        host_volume_terms(mesh, evolved[e], prims[e], coords, inverse_jacobian,
-                          mesh_velocity, div_mesh_velocity, damping_functions,
-                          constraint_damping_parameter, fix_to_atmosphere));
+    expected.push_back(host_volume_terms(
+        mesh, evolved[e], prims[e], coords, inverse_jacobian, mesh_velocity,
+        div_mesh_velocity, damping_functions, constraint_damping_parameter,
+        fix_to_atmosphere, gauge_condition));
     check_variables(element_on_host(exec, dt_vars, e), expected[e].dt_vars);
     check_variables(element_on_host(exec, volume_terms.fluxes(), e),
                     expected[e].fluxes);
@@ -609,20 +620,28 @@ SPECTRE_TEST_CASE(
     "Unit.Evolution.Systems.GrMhd.GhValenciaDivClean.VolumeTerms.Kokkos",
     "[Unit][Evolution][Kokkos]") {
   MAKE_GENERATOR(generator);
+  const gh::gauges::Harmonic harmonic{};
+  const gh::gauges::DampedHarmonic damped_harmonic{
+      5.0, {{1.0, 0.5, 1.5}}, {{2, 3, 4}}};
   for (const bool moving_mesh : {false, true}) {
-    test(make_not_null(&generator),
-         Mesh<3>{{4, 5, 6},
-                 Spectral::Basis::Legendre,
-                 Spectral::Quadrature::GaussLobatto},
-         moving_mesh);
-    test(make_not_null(&generator),
-         Mesh<3>{
-             {{3, 5, 9}},
-             {{Spectral::Basis::Legendre, Spectral::Basis::SphericalHarmonic,
-               Spectral::Basis::SphericalHarmonic}},
-             {{Spectral::Quadrature::GaussLobatto, Spectral::Quadrature::Gauss,
-               Spectral::Quadrature::Equiangular}}},
-         moving_mesh);
+    for (const gh::gauges::GaugeCondition* gauge_condition :
+         {static_cast<const gh::gauges::GaugeCondition*>(&harmonic),
+          static_cast<const gh::gauges::GaugeCondition*>(&damped_harmonic)}) {
+      test(make_not_null(&generator),
+           Mesh<3>{{4, 5, 6},
+                   Spectral::Basis::Legendre,
+                   Spectral::Quadrature::GaussLobatto},
+           moving_mesh, *gauge_condition);
+      test(
+          make_not_null(&generator),
+          Mesh<3>{
+              {{3, 5, 9}},
+              {{Spectral::Basis::Legendre, Spectral::Basis::SphericalHarmonic,
+                Spectral::Basis::SphericalHarmonic}},
+              {{Spectral::Quadrature::GaussLobatto, Spectral::Quadrature::Gauss,
+                Spectral::Quadrature::Equiangular}}},
+          moving_mesh, *gauge_condition);
+    }
   }
 }
 }  // namespace grmhd::GhValenciaDivClean

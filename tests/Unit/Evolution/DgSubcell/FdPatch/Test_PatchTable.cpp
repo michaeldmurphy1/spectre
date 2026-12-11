@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -132,6 +133,7 @@ void test_external_boundary() {
     const auto patches = patch_table<2>(domain.blocks(), refinement, extents,
                                         Spectral::Quadrature::GaussLobatto, {},
                                         enabled_at_external_boundary);
+    // All FD elements in one patch, across the blocks
     CHECK(patches.number_of_patches() == 1);
     // 4 elements per block. Without subcell at the external boundary, corner
     // blocks keep 1 element, edge blocks 2 and the central block 4.
@@ -247,6 +249,41 @@ void test_split_blocks() {
           "The maximum number of elements per patch must be positive"));
 }
 
+// Elements with different DG meshes are in different patches, numbered by
+// the first element with each mesh
+void test_different_meshes() {
+  const auto domain = rectilinear_domain<1>(
+      Index<1>{3}, std::array<std::vector<double>, 1>{{{0.0, 1.0, 2.0, 3.0}}});
+  const std::vector<std::array<size_t, 1>> refinement(3, {{1}});
+  const std::vector<std::array<size_t, 1>> extents{{{5}}, {{6}}, {{5}}};
+  for (const std::optional<size_t> max_elements :
+       {std::optional<size_t>{}, std::optional<size_t>{3}}) {
+    const auto patches = patch_table<1>(domain.blocks(), refinement, extents,
+                                        Spectral::Quadrature::GaussLobatto, {},
+                                        true, max_elements);
+    check_consistency(patches, domain, refinement, extents, {}, true);
+    const Mesh<1> mesh_5{5, Spectral::Basis::Legendre,
+                         Spectral::Quadrature::GaussLobatto};
+    const Mesh<1> mesh_6{6, Spectral::Basis::Legendre,
+                         Spectral::Quadrature::GaussLobatto};
+    if (max_elements.has_value()) {
+      // Blocks 0 and 2 in 2 patches of 2, block 1 in one
+      REQUIRE(patches.number_of_patches() == 3);
+      CHECK(patches.dg_mesh(0) == mesh_5);
+      CHECK(patches.dg_mesh(1) == mesh_5);
+      CHECK(patches.dg_mesh(2) == mesh_6);
+      CHECK(patches.element_ids(0).front().block_id() == 0);
+      CHECK(patches.element_ids(1).front().block_id() == 2);
+    } else {
+      REQUIRE(patches.number_of_patches() == 2);
+      CHECK(patches.dg_mesh(0) == mesh_5);
+      CHECK(patches.dg_mesh(1) == mesh_6);
+      CHECK(patches.element_ids(0).size() == 4);
+      CHECK(patches.element_ids(1).size() == 2);
+    }
+  }
+}
+
 template <bool EnabledAtExternalBoundary>
 struct Metavariables {
   struct SubcellOptions {
@@ -306,5 +343,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.FdPatch.PatchTable",
   test_external_boundary();
   test_block_without_fd_elements();
   test_split_blocks();
+  test_different_meshes();
   test_tag();
 }

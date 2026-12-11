@@ -22,6 +22,7 @@
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Fluxes.hpp"
+#include "Evolution/Systems/GrMhd/ValenciaDivClean/Fluxes.tpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/SourcesOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
@@ -321,12 +322,16 @@ void VolumeTermsOnDevice::apply(
           if (in_atmosphere(e)) {
             return;
           }
-          const Kokkos::Array<double, 3> velocity{mesh_velocity_x(i, e),
-                                                  mesh_velocity_y(i, e),
-                                                  mesh_velocity_z(i, e)};
+          const double velocity_x = mesh_velocity_x(i, e);
+          const double velocity_y = mesh_velocity_y(i, e);
+          const double velocity_z = mesh_velocity_z(i, e);
           for (size_t c = 0; c < number_of_fluxes; ++c) {
-            fluxes(i, c, e) -=
-                evolved(i, components(c, 0), e) * velocity[components(c, 1)];
+            // Selected rather than read from an array indexed at run time,
+            // which would live in local memory
+            const size_t d = components(c, 1);
+            const double velocity =
+                d == 0 ? velocity_x : (d == 1 ? velocity_y : velocity_z);
+            fluxes(i, c, e) -= evolved(i, components(c, 0), e) * velocity;
           }
         });
   }

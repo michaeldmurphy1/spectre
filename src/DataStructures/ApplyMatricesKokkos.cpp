@@ -65,17 +65,23 @@ void apply_in_dimension(
         const size_t point = k % number_of_points;
         const size_t component = (k / number_of_points) % number_of_components;
         const size_t element = k / (number_of_points * number_of_components);
-        const Kokkos::Array<size_t, 3> index{point % extent_0,
-                                             (point / extent_0) % extent_1,
-                                             point / (extent_0 * extent_1)};
-        const size_t row = index[dimension];
-        const size_t matrix = one_matrix ? 0 : index[mode_dimension];
+        const size_t index_0 = point % extent_0;
+        const size_t index_1 = (point / extent_0) % extent_1;
+        const size_t index_2 = point / (extent_0 * extent_1);
+        // The index in dimension `d`, selected rather than read from an array
+        // with an index known only at run time, which would put the array in
+        // local memory
+        const auto index = [index_0, index_1, index_2](const size_t d) {
+          return d == 0 ? index_0 : (d == 1 ? index_1 : index_2);
+        };
+        const size_t row = index(dimension);
+        const size_t matrix = one_matrix ? 0 : index(mode_dimension);
         // The source point with index 0 in `dimension`
         const size_t first_source_point =
-            (dimension == 0 ? 0 : index[0]) +
+            (dimension == 0 ? 0 : index_0) +
             source_extent_0 *
-                ((dimension == 1 ? 0 : index[1]) +
-                 source_extent_1 * (dimension == 2 ? 0 : index[2]));
+                ((dimension == 1 ? 0 : index_1) +
+                 source_extent_1 * (dimension == 2 ? 0 : index_2));
         const size_t source_component =
             select_components ? source_components(component) : component;
         double result = 0.0;
@@ -85,7 +91,7 @@ void apply_in_dimension(
                            source_component, element);
         }
         if (scaled) {
-          result *= scale(index[scale_dimension]);
+          result *= scale(index(scale_dimension));
         }
         destination(point, component, element) = result;
       });
@@ -179,6 +185,12 @@ void apply_fused(
                                           acted[1] ? i1 : fixed[1],
                                           acted[2] ? i2 : fixed[2]};
         };
+        // The entry `d` of `index`, selected rather than read with an index
+        // known only at run time, which would put `index` in local memory
+        const auto entry = [](const Kokkos::Array<size_t, 3>& index,
+                              const size_t d) {
+          return d == 0 ? index[0] : (d == 1 ? index[1] : index[2]);
+        };
         const auto point_of = [](const Kokkos::Array<size_t, 3>& index,
                                  const auto& extents) {
           return index[0] +
@@ -214,9 +226,9 @@ void apply_fused(
           }
           for (size_t i = t; i < output_points; i += team_size) {
             const auto index = index_of(i, output_subgrid);
-            const size_t row = index[stage.dimension];
+            const size_t row = entry(index, stage.dimension);
             const size_t matrix =
-                stage.one_matrix ? 0 : index[stage.mode_dimension];
+                stage.one_matrix ? 0 : entry(index, stage.mode_dimension);
             // The input point with index 0 in the dimension
             const size_t i0 = i % output_subgrid[0];
             const size_t i1 = (i / output_subgrid[0]) % output_subgrid[1];
@@ -234,7 +246,8 @@ void apply_fused(
                         scratch(input + first + column * stride);
             }
             if (stage.scaled) {
-              result *= scales(stage.scale + index[stage.scale_dimension]);
+              result *=
+                  scales(stage.scale + entry(index, stage.scale_dimension));
             }
             if (s + 1 == number_of_stages) {
               destination(point_of(index, destination_extent), component,

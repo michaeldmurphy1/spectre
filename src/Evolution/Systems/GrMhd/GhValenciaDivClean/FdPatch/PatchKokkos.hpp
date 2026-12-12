@@ -169,9 +169,8 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
    * (`std::nullopt` for the harmonic gauge, see
    * `gh::gauges::gauge_on_device()`). The `spacetime_dissipation` is that of
    * the Kreiss-Oliger filter of the GH variables, if they are filtered. With
-   * the DG patches among the `local_patches` (the patches in this process,
-   * indexed by patch) the patch exchanges the data of their faces in device
-   * memory (see `evolution::dg::subcell::fd_patch::FdPatchElements`).
+   * DG patches the patch exchanges the data of their faces in device memory
+   * (see `evolution::dg::subcell::fd_patch::FdPatchElements`).
    */
   Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
         const evolution::patches::PatchTable<3>& patch_table, size_t patch,
@@ -191,8 +190,7 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
             const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>&
             damping_functions,
         const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge,
-        std::optional<double> spacetime_dissipation,
-        const std::vector<bool>& local_patches = {});
+        std::optional<double> spacetime_dissipation);
 
   /*!
    * \brief The initial state of the elements from the `initial_data` of each

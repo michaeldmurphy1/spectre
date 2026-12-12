@@ -8,15 +8,18 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 namespace evolution::patches {
 namespace {
-// The outboxes published by the patches of the process
+// The outboxes published by the patches of the process, the copies of the
+// outboxes of remote patches, and which patches are remote
 class Registry {
  public:
   // Never destroyed, as the finalize hook runs in an `std::atexit` handler
@@ -49,21 +52,84 @@ class Registry {
     return it->second;
   }
 
+  std::vector<std::pair<std::string, DeviceOutbox>> all_published(
+      const size_t patch) {
+    const std::scoped_lock lock{mutex_};
+    std::vector<std::pair<std::string, DeviceOutbox>> result{};
+    for (const auto& [key, outbox] : outboxes_) {
+      if (key.first == patch) {
+        result.emplace_back(key.second, outbox);
+      }
+    }
+    return result;
+  }
+
+  void set_remote(const size_t reader, const size_t writer,
+                  const std::string& name, DeviceOutbox outbox) {
+    const std::scoped_lock lock{mutex_};
+    if (not finalize_hook_pushed_) {
+      Kokkos::push_finalize_hook([]() { Registry::instance().clear(); });
+      finalize_hook_pushed_ = true;
+    }
+    remote_outboxes_.insert_or_assign(std::tuple{reader, writer, name},
+                                      std::move(outbox));
+  }
+
+  DeviceOutbox remote(const size_t reader, const size_t writer,
+                      const std::string& name) {
+    const std::scoped_lock lock{mutex_};
+    const auto it = remote_outboxes_.find(std::tuple{reader, writer, name});
+    if (it == remote_outboxes_.end()) {
+      ERROR("The patch " << reader << " has no copy of the outbox '" << name
+                         << "' of the remote patch " << writer
+                         << ": no data of the patch arrived yet, or it "
+                            "doesn't send the outbox to the patch");
+    }
+    return it->second;
+  }
+
   void withdraw(const size_t patch) {
     const std::scoped_lock lock{mutex_};
     std::erase_if(outboxes_, [&patch](const auto& entry) {
       return entry.first.first == patch;
     });
+    std::erase_if(remote_outboxes_, [&patch](const auto& entry) {
+      return std::get<0>(entry.first) == patch;
+    });
+  }
+
+  void set_remote_patches(std::vector<bool> remote_patches) {
+    const std::scoped_lock lock{mutex_};
+    remote_patches_ = std::move(remote_patches);
+  }
+
+  bool is_remote(const size_t patch, const size_t other_patch) {
+    const std::scoped_lock lock{mutex_};
+    const auto remote = [this](const size_t p) {
+      return p < remote_patches_.size() and remote_patches_[p];
+    };
+    return patch != other_patch and (remote(patch) or remote(other_patch));
+  }
+
+  bool has_remote() {
+    const std::scoped_lock lock{mutex_};
+    return alg::any_of(remote_patches_,
+                       [](const bool remote) { return remote; });
   }
 
   void clear() {
     const std::scoped_lock lock{mutex_};
     outboxes_.clear();
+    remote_outboxes_.clear();
   }
 
  private:
   std::mutex mutex_{};
   std::map<std::pair<size_t, std::string>, DeviceOutbox> outboxes_{};
+  // By reader, writer and name
+  std::map<std::tuple<size_t, size_t, std::string>, DeviceOutbox>
+      remote_outboxes_{};
+  std::vector<bool> remote_patches_{};
   bool finalize_hook_pushed_ = false;
 };
 
@@ -90,8 +156,35 @@ DeviceOutbox published_device_outbox(const size_t patch,
   return Registry::instance().published(patch, name);
 }
 
+std::vector<std::pair<std::string, DeviceOutbox>> published_device_outboxes(
+    const size_t patch) {
+  return Registry::instance().all_published(patch);
+}
+
 void withdraw_device_outboxes(const size_t patch) {
   Registry::instance().withdraw(patch);
+}
+
+void set_remote_patches(std::vector<bool> remote_patches) {
+  Registry::instance().set_remote_patches(std::move(remote_patches));
+}
+
+bool is_remote(const size_t reader, const size_t writer) {
+  return Registry::instance().is_remote(reader, writer);
+}
+
+bool has_remote_patches() { return Registry::instance().has_remote(); }
+
+DeviceOutbox device_outbox(const size_t reader, const size_t writer,
+                           const std::string& name) {
+  return is_remote(reader, writer)
+             ? Registry::instance().remote(reader, writer, name)
+             : Registry::instance().published(writer, name);
+}
+
+void set_remote_device_outbox(const size_t reader, const size_t writer,
+                              const std::string& name, DeviceOutbox outbox) {
+  Registry::instance().set_remote(reader, writer, name, std::move(outbox));
 }
 
 DeviceBlockCopies::DeviceBlockCopies(const Kokkos::DefaultExecutionSpace& exec,

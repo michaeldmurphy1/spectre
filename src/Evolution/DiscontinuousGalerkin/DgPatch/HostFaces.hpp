@@ -70,19 +70,16 @@ namespace evolution::dg::dg_patch {
  *    points of a mortar onto which the face's data is projected
  *    (`corrections_on_mortar()`, e.g. neighbors with more points).
  *
- * With `interpolate_on_device`, the faces whose neighbor's data is
+ * With `exchange_on_device`, the faces whose neighbor's data is
  * interpolated to the face's points by the face (the mortars whose
  * `InterfaceDataPolicy` is `NonconformingSelfInterpolates`, see
  * `interpolated_on_device()`) keep the neighbor's data as it arrived, and the
  * caller interpolates it (`neighbor_data()` and `interpolation_matrix()`),
- * e.g. on the device, instead of `exterior_data()`.
- *
- * The faces whose neighbors are all in patches of this process can exchange
- * their data with them in device memory instead of messages (see
- * `exchanged_on_device()`): faces with FD neighbors, and with
- * `interpolate_on_device` the non-conforming interfaces whose faces are all in
- * DG patches of this process (the face with several neighbors in a patch other
- * than theirs).
+ * e.g. on the device, instead of `exterior_data()`. Also, the faces with FD
+ * neighbors and the non-conforming interfaces whose faces are all in DG
+ * patches (the face with several neighbors in a patch other than theirs)
+ * exchange their data with the neighbors in device memory instead of messages
+ * (see `exchanged_on_device()`).
  *
  * Each face's data is copied once per substep, into the messages; the
  * packaged data and the neighbors' data are used in place otherwise. The
@@ -117,10 +114,8 @@ class HostFaces {
    * \details The meshes of the neighbors are their initial meshes (with
    * `initial_extents` and `quadrature`), as an element's
    * `Initialization::Domain` sets them up (and the neighbors' elements with
-   * `initial_refinement_levels`). The faces whose neighbors are in the
-   * `local_patches` (the patches of this process, indexed by patch, or empty
-   * for none) can exchange their data with them in device memory, so they
-   * have no messages (see `exchanged_on_device()`).
+   * `initial_refinement_levels`). With `exchange_on_device`, the caller
+   * handles some faces on the device (see the class documentation).
    */
   HostFaces(const Domain<3>& domain,
             const evolution::patches::PatchTable<3>& patch_table,
@@ -128,8 +123,7 @@ class HostFaces {
             const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
             const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
             const std::vector<std::array<size_t, 3>>& initial_extents,
-            Spectral::Quadrature quadrature, bool interpolate_on_device = false,
-            const std::vector<bool>& local_patches = {});
+            Spectral::Quadrature quadrature, bool exchange_on_device = false);
 
   /// The number of faces
   size_t size() const { return faces_.size(); }
@@ -188,10 +182,10 @@ class HostFaces {
 
   /// Whether the caller exchanges the data of the face `f` with its neighbors
   /// in device memory: the face sends no messages and receives none, and has
-  /// no `neighbor_data()`. These are the faces with an FD neighbor in a patch
-  /// of this process (`neighbor_is_fd()`), and, if the constructor's
-  /// `interpolate_on_device`, the faces of non-conforming interfaces whose
-  /// faces are all in DG patches of this process: the faces with one
+  /// no `neighbor_data()`. If the constructor's `exchange_on_device`, these
+  /// are the faces with an FD neighbor (`neighbor_is_fd()`) and the faces of
+  /// non-conforming interfaces whose faces are all in DG patches: the faces
+  /// with one
   /// neighbor (`interpolated_on_device()`), which send their data
   /// interpolated to the points of the neighbor's face that they cover (see
   /// `matrix_to_neighbor()`), and the faces with several neighbors in other
@@ -208,8 +202,8 @@ class HostFaces {
   }
 
   /// Whether the neighbor's data of the face `f` is interpolated to the
-  /// face's points by the caller (see the `interpolate_on_device` argument
-  /// of the constructor). Such faces have `corrections_from_exterior()`, but
+  /// face's points by the caller (see the `exchange_on_device` argument of
+  /// the constructor). Such faces have `corrections_from_exterior()`, but
   /// `exterior_data()` leaves them alone.
   bool interpolated_on_device(const size_t f) const {
     return faces_[f].mortars.size() == 1 and

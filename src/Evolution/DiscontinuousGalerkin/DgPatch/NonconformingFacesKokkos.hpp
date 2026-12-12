@@ -25,11 +25,11 @@ namespace evolution::dg::dg_patch {
  * its neighbor's data to its points, and sends its own data interpolated to
  * the points of the neighbor's face that it covers
  * (`dg::MortarInterpolator`). The face with several neighbors averages the
- * values of its neighbors at each of its points. `HostFaces` exchanges this
- * data in messages; for the interfaces whose faces are all in DG patches of
- * this process (see `HostFaces::exchanged_on_device()`), this class exchanges
- * it in device memory instead, through the outbox `"dg_nonconforming"` of
- * each patch (see `evolution::patches::DeviceOutbox`), with the
+ * values of its neighbors at each of its points. For the interfaces whose
+ * faces are all in DG patches (see `HostFaces::exchanged_on_device()`), this
+ * class exchanges this data in device memory, through the outbox
+ * `"dg_nonconforming"` of each patch (see `evolution::patches::DeviceOutbox`
+ * and, for remote patches, `evolution::patches::RemoteOutboxes`), with the
  * synchronization of `DeviceFaceExchange`:
  * - `write()` writes the packaged data of the faces with several neighbors at
  *   their points, and that of the faces with one neighbor interpolated to the
@@ -142,6 +142,7 @@ class DeviceNonconformingFaces {
   };
   void build_reads(const Kokkos::DefaultExecutionSpace& exec);
 
+  size_t patch_ = 0;
   size_t number_of_components_ = 0;
   std::vector<size_t> face_points_{};
   std::vector<InterpolatingFace> interpolating_{};

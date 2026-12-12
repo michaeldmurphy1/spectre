@@ -75,6 +75,19 @@ struct Partitions {
   using group = PatchesGroup;
 };
 
+/// \ingroup OptionTagsGroup
+/// Whether patches exchange data with all other patches through messages, as
+/// with patches in other processes (see
+/// `evolution::patches::Tags::TreatAllPatchesAsRemote`)
+struct TreatAllPatchesAsRemote {
+  using type = bool;
+  static constexpr Options::String help{
+      "Whether patches exchange the data of their faces with all other "
+      "patches through messages, as with patches in other processes, instead "
+      "of reading the data of the patches of their process in device memory. "
+      "For testing the exchange between processes in one process."};
+  using group = PatchesGroup;
+};
 }  // namespace evolution::patches::OptionTags
 
 namespace evolution::patches::Tags {
@@ -86,6 +99,18 @@ struct ObserveOnDevice : db::SimpleTag {
   static constexpr bool pass_metavariables = false;
   static bool create_from_options(const bool observe_on_device) {
     return observe_on_device;
+  }
+};
+
+/// Whether patches exchange data with all other patches through messages, as
+/// with patches in other processes (see
+/// `evolution::patches::set_remote_patches()`)
+struct TreatAllPatchesAsRemote : db::SimpleTag {
+  using type = bool;
+  using option_tags = tmpl::list<OptionTags::TreatAllPatchesAsRemote>;
+  static constexpr bool pass_metavariables = false;
+  static bool create_from_options(const bool treat_all_patches_as_remote) {
+    return treat_all_patches_as_remote;
   }
 };
 }  // namespace evolution::patches::Tags

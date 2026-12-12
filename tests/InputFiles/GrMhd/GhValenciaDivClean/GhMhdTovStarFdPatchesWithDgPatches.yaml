@@ -318,6 +318,7 @@ Patches:
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: true
+  TreatAllPatchesAsRemote: true
 
 Observers:
   VolumeFileName: "GhMhdTovStarFdPatchesWithDgPatchesVolume"

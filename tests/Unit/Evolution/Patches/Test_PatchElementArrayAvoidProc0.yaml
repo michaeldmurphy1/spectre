@@ -24,3 +24,4 @@ Patches:
   ObserveOnDevice: false
   FdColumns: 2
   MaxElementsPerPatch: 3
+  TreatAllPatchesAsRemote: false

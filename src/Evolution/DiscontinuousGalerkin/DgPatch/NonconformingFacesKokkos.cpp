@@ -74,7 +74,8 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
     std::vector<InterpolatingFace> interpolating,
     std::vector<AveragingFace> averaging,
     const DeviceInterpolatedFaces& interpolated_faces)
-    : number_of_components_(number_of_components),
+    : patch_(patch),
+      number_of_components_(number_of_components),
       face_points_(face_points),
       interpolating_(std::move(interpolating)),
       averaging_(std::move(averaging)) {
@@ -258,8 +259,8 @@ void DeviceNonconformingFaces::build_reads(
   std::vector<std::vector<Block>> to_staged(neighbor_patches_.size());
   outboxes.reserve(neighbor_patches_.size());
   for (const size_t neighbor_patch : neighbor_patches_) {
-    outboxes.push_back(evolution::patches::published_device_outbox(
-        neighbor_patch, outbox_name));
+    outboxes.push_back(
+        evolution::patches::device_outbox(patch_, neighbor_patch, outbox_name));
   }
   const auto neighbor_index = [this](const size_t neighbor_patch) {
     return static_cast<size_t>(std::distance(

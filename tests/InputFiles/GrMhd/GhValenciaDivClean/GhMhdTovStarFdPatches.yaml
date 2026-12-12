@@ -3,75 +3,51 @@
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:
-  Check: parse;execute_check_output
-  Timeout: 120
+  Check: parse;compare_with_host
+  Timeout: 240
   Priority: Normal
   RequiresKokkos: True
-ExpectedOutput:
-  - GhMhdTovStarFdPatchesVolume0.h5
-  - GhMhdTovStarFdPatchesReductions.h5
 
-# The reductions of EvolveGhValenciaDivClean (all elements in the
-# DgElementArray) for this input without the Patches options
-OutputFileChecks:
-  - Label: Norms as on the host
-    Subfile: Norms.dat
-    FileGlob: GhMhdTovStarFdPatchesReductions.h5
-    ExpectedData:
-      - [0.0, 5832.0, 13823.999999999938, 0.001213214777906626,
-        0.7711735968341082, 0.0, 0.0, 0.0, 1.3079191704155977, 0.0, 0.0,
-        1.3079191704155977, 0.0, 1.3079191704155977, 0.0, 0.000838455469742823,
-        0.0008384554697428227, 0.000838455469742823, 0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.01233182347112984, 0.01233182347112984, 0.012331823471129844,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.02356527154754344,
-        0.02356527154754344, 0.02356527154754344, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        0.02356527154754344, 0.02356527154754344, 0.02356527154754344, 0.0,
-        0.0, 0.0, 0.02356527154754344, 0.02356527154754344,
-        0.02356527154754344, 0.0003951520156601761, 3.332809275042578e-05, 0.0,
-        0.0, 0.0, 1.3128788861143634e-05]
-      - [0.02, 5832.0, 13823.999999999938, 0.0012139459590868238,
-        0.7711713813241756, 1.313324366808746e-05, 1.3133243668087455e-05,
-        1.3133243668087448e-05, 1.307915312697749, 3.9855398019345064e-08,
-        3.9855398019345064e-08, 1.307915312697749, 3.985539801934506e-08,
-        1.3079153126977485, 6.701455083835311e-05, 0.0008371086165992917,
-        0.0008371086165992915, 0.0008371086165992909, 9.511684964479789e-05,
-        4.9798747528529e-06, 4.979874752852901e-06, 9.511684964479789e-05,
-        4.9798747528529e-06, 9.51168496447979e-05, 0.012295455184561247,
-        0.012295455184561247, 0.012295455184561249, 4.2467960391193904e-06,
-        2.2765441264572283e-06, 2.2765441264572274e-06, 2.2765441264572274e-06,
-        4.246796039119387e-06, 2.2765441264572258e-06, 2.276544126457227e-06,
-        2.2765441264572274e-06, 4.2467960391193786e-06, 0.023518998111403764,
-        0.02351900985254312, 0.023519009852543113, 1.3371080578271747e-08,
-        1.3371080578271746e-08, 7.618126665790763e-09, 1.3371080578271742e-08,
-        7.618126665790763e-09, 1.3371080578271742e-08, 0.02351900985254312,
-        0.023518998111403764, 0.023519009852543113, 7.618126665790761e-09,
-        1.3371080578271742e-08, 1.3371080578271742e-08, 0.023519009852543113,
-        0.023519009852543113, 0.023518998111403754, 0.000395136801688495,
-        3.333834691174834e-05, 2.614755826550588e-08, 2.6147558265505884e-08,
-        2.6147558265505927e-08, 1.3137884889513064e-05]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
-  - Label: DenseNorms as on the host
-    Subfile: DenseNorms.dat
-    FileGlob: GhMhdTovStarFdPatchesReductions.h5
-    ExpectedData:
-      - [0.015, 5832.0, 13823.999999999938, 0.0012140157820932757,
-        0.7711715172925081, 9.849371911255956e-06, 9.849371911255953e-06,
-        9.849371911255953e-06, 1.3079151522025998, 2.2418209461827588e-08,
-        2.2418209461827585e-08, 1.3079151522026, 2.2418209461827588e-08,
-        1.3079151522025998]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    InterpolationTargets:
+      BondiSachsInterpolation:
+        LMax: 16
+        Radius: [1]
+        Center: [0, 0, 0]
+        AngularOrdering: Cce
+    Cce:
+      BondiSachsOutputFilePrefix: BondiSachs
+    Interpolator:
+      Verbosity: Silent
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+    ResourceInfo:
+      Singletons: Auto
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
 
 ---
 
-Parallelization:
-  ElementDistribution: NumGridPoints
-  UseSubcellGridPointsForDistribution: False
-
 ResourceInfo:
   AvoidGlobalProc0: false
-  Singletons: Auto
 
 Evolution:
   InitialTime: 0.0
@@ -82,9 +58,6 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
-  LtsStepChoosers:
-  VariableOrderAlgorithm:
-    GoalOrder: 3
 
 PhaseChangeAndTriggers:
 
@@ -228,8 +201,6 @@ SpatialDiscretization:
     FilterOptions:
       SpacetimeDissipation: 0.1
 
-EventsAndTriggersAtCheckpoints:
-
 EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
@@ -317,28 +288,9 @@ EventsAndDenseTriggers:
 Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
-  DedicatedProcs: false
   Partitions: Auto
-  DgPatches: false
   ObserveOnDevice: true
-
-EventsRunAtCleanup:
-  ObservationValue: -1000.0
-  Events:
 
 Observers:
   VolumeFileName: "GhMhdTovStarFdPatchesVolume"
   ReductionFileName: "GhMhdTovStarFdPatchesReductions"
-
-InterpolationTargets:
-  BondiSachsInterpolation:
-    LMax: 16
-    Radius: [1]
-    Center: [0, 0, 0]
-    AngularOrdering: Cce
-
-Cce:
-  BondiSachsOutputFilePrefix: "BondiSachs"
-
-Interpolator:
-  Verbosity: Silent

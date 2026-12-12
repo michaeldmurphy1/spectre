@@ -9,118 +9,53 @@
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:
-  Check: parse;execute_check_output
-  Timeout: 120
+  Check: parse;compare_with_host
+  Timeout: 240
   Priority: Normal
   RequiresKokkos: True
-ExpectedOutput:
-  - GhMhdBondiMichelDgPatchesDampedHarmonicVolume0.h5
-  - GhMhdBondiMichelDgPatchesDampedHarmonicReductions.h5
 
-# The reductions of this input with `DgPatches: false` (all elements in the
-# DgElementArray)
-OutputFileChecks:
-  - Label: Norms as on the host
-    Subfile: Norms.dat
-    FileGlob: GhMhdBondiMichelDgPatchesDampedHarmonicReductions.h5
-    ExpectedData:
-      - [0.0, 1500.0, 33643.08974402355, 3.788399432602977e-05,
-        0.6924916194901065, 0.2701164301063209, 0.2701164301063209,
-        0.2701164301063209, 1.1309900530320094, 0.14190206226139915,
-        0.14190206226139915, 1.1309900530320092, 0.14190206226139912,
-        1.1309900530320092, 0.11248628874921124, 0.05130140807124951,
-        0.05130140807124949, 0.05130140807124944, 0.04928438646966638,
-        0.04933804601962724, 0.04933804601962717, 0.04928438646966636,
-        0.04933804601962717, 0.04928438646966628, 0.10701263735735826,
-        0.10701263735735826, 0.10701263735735839, 0.10107741919687682,
-        0.11268399862646326, 0.11268399862646325, 0.11268399862646324,
-        0.10107741919687681, 0.11268399862646325, 0.11268399862646318,
-        0.11268399862646318, 0.10107741919687678, 0.0910016807411415,
-        0.10264696143344303, 0.10264696143344304, 0.06695249474884375,
-        0.06695249474884378, 0.07695873933267948, 0.06695249474884377,
-        0.07695873933267948, 0.06695249474884377, 0.10264696143344303,
-        0.09100168074114151, 0.10264696143344304, 0.07695873933267948,
-        0.06695249474884377, 0.06695249474884377, 0.10264696143344301,
-        0.10264696143344301, 0.09100168074114147, 2.1483095033428563e-05,
-        1.089985954293041e-05, 8.892876678268843e-07, 8.892876678268841e-07,
-        8.892876678268837e-07, 2.647344990939477e-06, 4.6836000853509615e-17,
-        3.6953188227979265e-17, 4.232894013463394e-17, 3.961858153043447e-17]
-      - [0.01, 1500.0, 33643.08974402354, 3.6250640725292084e-05,
-        0.6922984833718372, 0.2656041600907301, 0.2656041600907301,
-        0.2656041600907301, 1.1296054450451771, 0.14314660338053575,
-        0.14314660338053573, 1.1296054450451771, 0.14314660338053573,
-        1.129605445045177, 0.11287644226828136, 0.051971022915624096,
-        0.05197102291562407, 0.05197102291562403, 0.04886618093939854,
-        0.04334643601757602, 0.043346436017575936, 0.048866180939398526,
-        0.04334643601757595, 0.04886618093939844, 0.10444975704306983,
-        0.10444975704306987, 0.10444975704306993, 0.09684895908471906,
-        0.11165661975836269, 0.1116566197583627, 0.11165661975836269,
-        0.09684895908471906, 0.1116566197583627, 0.11165661975836265,
-        0.11165661975836265, 0.09684895908471905, 0.09472137982631736,
-        0.1073501369530434, 0.1073501369530434, 0.06262470363432626,
-        0.06262470363432626, 0.08035211407271627, 0.06262470363432626,
-        0.08035211407271625, 0.06262470363432626, 0.1073501369530434,
-        0.09472137982631736, 0.1073501369530434, 0.08035211407271625,
-        0.06262470363432626, 0.06262470363432626, 0.10735013695304338,
-        0.10735013695304338, 0.09472137982631734, 2.077024872484662e-05,
-        1.0161437285634982e-05, 8.143547520582659e-07, 8.143547520582659e-07,
-        8.143547520582657e-07, 2.5436329298413134e-06, 0.013232029072553778,
-        0.015919347582280353, 0.015919347582280353, 0.01591934758228035]
-      - [0.025763063117816794, 1500.0, 33643.08974402354, 3.600427775513773e-05,
-        0.6907072794395075, 0.26599622323243294, 0.26599622323243294,
-        0.26599622323243294, 1.129293146201008, 0.14612857931979634,
-        0.1461285793197963, 1.129293146201008, 0.14612857931979634,
-        1.129293146201008, 0.11145795060448933, 0.051662499907405915,
-        0.051662499907405894, 0.05166249990740584, 0.04772125575484767,
-        0.04168642768341516, 0.041686427683415093, 0.047721255754847654,
-        0.04168642768341511, 0.0477212557548476, 0.10297845464962596,
-        0.10297845464962598, 0.10297845464962603, 0.09529041214534403,
-        0.1130991369084702, 0.11309913690847022, 0.11309913690847018,
-        0.09529041214534403, 0.1130991369084702, 0.11309913690847018,
-        0.11309913690847018, 0.09529041214534403, 0.09632102998746424,
-        0.10830429508036632, 0.10830429508036633, 0.06218358182257208,
-        0.06218358182257209, 0.084643144659938, 0.062183581822572075,
-        0.084643144659938, 0.06218358182257208, 0.10830429508036633,
-        0.09632102998746425, 0.10830429508036635, 0.084643144659938,
-        0.062183581822572075, 0.06218358182257208, 0.1083042950803663,
-        0.10830429508036632, 0.09632102998746424, 2.0614108744934775e-05,
-        1.0005273780011689e-05, 7.99204911074983e-07, 7.992049110749829e-07,
-        7.992049110749828e-07, 2.5278087661013255e-06, 0.02419382896105233,
-        0.01894685502893226, 0.018946855028932275, 0.018946855028932282]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
-  - Label: DenseNorms as on the host
-    Subfile: DenseNorms.dat
-    FileGlob: GhMhdBondiMichelDgPatchesDampedHarmonicReductions.h5
-    ExpectedData:
-      - [0.015, 1500.0, 33643.08974402354, 3.628571540578747e-05,
-        0.6921465891235878, 0.2655945395390487, 0.26559453953904877,
-        0.2655945395390487, 1.1295530586261153, 0.14316972979115,
-        0.14316972979114997, 1.1295530586261153, 0.14316972979114997,
-        1.129553058626115]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
-  - Label: TimeSteps as on the host
-    Subfile: TimeSteps.dat
-    FileGlob: GhMhdBondiMichelDgPatchesDampedHarmonicReductions.h5
-    SkipColumns: [6, 7]  # Walltime
-    ExpectedData:
-      - [0.0, 90000.0, 0.01, 0.01, 0.01, 0.01]
-      - [0.01, 90000.0, 0.01, 0.01, 0.01, 0.01]
-      - [0.025763063117816794, 90000.0, 0.015763063117816792,
-        0.015763063117816792, 0.015763063117816792, 0.015763063117816792]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    InterpolationTargets:
+      BondiSachsInterpolation:
+        LMax: 16
+        Radius: [1]
+        Center: [0, 0, 0]
+        AngularOrdering: Cce
+    Cce:
+      BondiSachsOutputFilePrefix: BondiSachs
+    Interpolator:
+      Verbosity: Silent
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+    ResourceInfo:
+      Singletons: Auto
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
 
 ---
 
-Parallelization:
-  ElementDistribution: NumGridPoints
-  UseSubcellGridPointsForDistribution: False
-
 ResourceInfo:
   AvoidGlobalProc0: false
-  Singletons: Auto
 
 Evolution:
   InitialTime: 0.0
@@ -131,9 +66,6 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
-  LtsStepChoosers:
-  VariableOrderAlgorithm:
-    GoalOrder: 3
 
 PhaseChangeAndTriggers:
 
@@ -291,8 +223,6 @@ SpatialDiscretization:
     FilterOptions:
       SpacetimeDissipation: 0.1
 
-EventsAndTriggersAtCheckpoints:
-
 EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
@@ -398,28 +328,9 @@ EventsAndDenseTriggers:
 Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
-  DedicatedProcs: false
   Partitions: Auto
-  DgPatches: true
   ObserveOnDevice: false
-
-EventsRunAtCleanup:
-  ObservationValue: -1000.0
-  Events:
 
 Observers:
   VolumeFileName: "GhMhdBondiMichelDgPatchesDampedHarmonicVolume"
   ReductionFileName: "GhMhdBondiMichelDgPatchesDampedHarmonicReductions"
-
-InterpolationTargets:
-  BondiSachsInterpolation:
-    LMax: 16
-    Radius: [1]
-    Center: [0, 0, 0]
-    AngularOrdering: Cce
-
-Cce:
-  BondiSachsOutputFilePrefix: "BondiSachs"
-
-Interpolator:
-  Verbosity: Silent

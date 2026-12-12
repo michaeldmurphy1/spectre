@@ -1,0 +1,374 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+"""Runs an input file of an executable with patches (all elements on the
+device) and the same input with the host executable, and compares their
+output.
+
+The `HostComparison` section of the input file's metadata describes the host
+run and the comparison:
+
+```yaml
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  # Top-level options only the executable with patches has
+  RemoveOptions: [Patches]
+  # Options only the host executable has, merged into their groups
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    Evolution:
+      LtsStepChoosers: []
+  # Subfiles of the reductions file to compare, all columns but `SkipColumns`
+  Reductions:
+    - Subfile: Norms.dat
+    - Subfile: TimeSteps.dat
+      SkipColumns: [6, 7]  # Walltime
+  # Whether to compare the volume data element by element
+  Volume: True
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
+```
+
+The file names of the output come from the `Observers` options.
+"""
+
+import argparse
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+import h5py
+import numpy as np
+import yaml
+
+
+def split_input_file(text):
+    """The metadata and the options of an input file, as text"""
+    match = re.search(r"^---\s*$", text, re.M)
+    if match is None:
+        return "", text
+    return text[: match.start()], text[match.end() :]
+
+
+def _null_only(resolvers):
+    return {
+        first: [(tag, regex) for tag, regex in entries if tag.endswith(":null")]
+        for first, entries in resolvers.items()
+    }
+
+
+class _OptionsLoader(yaml.SafeLoader):
+    """Reads all scalars as strings (except empty values), so that the options
+    are written back as they were, e.g. `Off` doesn't become `false`"""
+
+
+_OptionsLoader.yaml_implicit_resolvers = _null_only(
+    yaml.SafeLoader.yaml_implicit_resolvers
+)
+
+
+class _OptionsDumper(yaml.SafeDumper):
+    """Writes the strings of `_OptionsLoader` without quotes"""
+
+
+_OptionsDumper.yaml_implicit_resolvers = _null_only(
+    yaml.SafeDumper.yaml_implicit_resolvers
+)
+
+
+def merge(options, additions):
+    """Adds the `additions` to the `options`, merging groups recursively"""
+    for key, value in additions.items():
+        if isinstance(value, dict) and isinstance(options.get(key), dict):
+            merge(options[key], value)
+        else:
+            options[key] = value
+
+
+def host_input_file(text):
+    """The input file of the host run: the executable of the comparison, and
+    the options without the top-level `RemoveOptions` and with the
+    `AddOptions` (merged into their groups)"""
+    metadata, options_text = split_input_file(text)
+    comparison = yaml.load(metadata, Loader=_OptionsLoader)["HostComparison"]
+    metadata = re.sub(
+        r"^Executable:.*$",
+        "Executable: " + comparison["Executable"],
+        metadata,
+        flags=re.M,
+    )
+    options = yaml.load(options_text, Loader=_OptionsLoader)
+    for key in comparison.get("RemoveOptions", []):
+        options.pop(key, None)
+    merge(options, comparison.get("AddOptions", {}))
+    return (
+        metadata
+        + "---\n"
+        + yaml.dump(options, Dumper=_OptionsDumper, sort_keys=False, width=79)
+    )
+
+
+def run(command, run_directory):
+    os.makedirs(run_directory, exist_ok=True)
+    logging.info("Running %s in %s", " ".join(command), run_directory)
+    result = subprocess.run(command, cwd=run_directory)
+    if result.returncode != 0:
+        sys.exit(f"{' '.join(command)} exited with {result.returncode}")
+
+
+class Comparison:
+    """Compares the data of the patches with that of the host and records
+    the largest differences"""
+
+    def __init__(self, atol, rtol):
+        self.atol = atol
+        self.rtol = rtol
+        self.failures = []
+        # (difference relative to the largest host value, absolute difference,
+        # label)
+        self.differences = []
+
+    def __call__(self, label, actual, expected, locate=None):
+        if actual.shape != expected.shape:
+            self.failures.append(
+                f"{label}: shape {actual.shape} != host {expected.shape}"
+            )
+            return
+        difference = np.abs(actual - expected)
+        if difference.size == 0:
+            return
+        scale = max(float(np.max(np.abs(expected))), 1e-300)
+        self.differences.append(
+            (
+                float(np.max(difference)) / scale,
+                float(np.max(difference)),
+                label,
+            )
+        )
+        if np.allclose(actual, expected, atol=self.atol, rtol=self.rtol):
+            return
+        worst = np.unravel_index(
+            np.argmax(difference - self.rtol * np.abs(expected)),
+            difference.shape,
+        )
+        where = (
+            locate(worst)
+            if locate is not None
+            else tuple(int(i) for i in worst)
+        )
+        self.failures.append(
+            f"{label}: differs at {where}: {actual[worst]!r} vs host"
+            f" {expected[worst]!r}"
+        )
+
+    def report(self):
+        """Logs the largest differences, and the failures"""
+        self.differences.sort(reverse=True)
+        for relative, absolute, label in self.differences[:10]:
+            logging.info(
+                "Difference %.2e of the largest value (%.2e absolute): %s",
+                relative,
+                absolute,
+                label,
+            )
+        if self.differences:
+            relative, absolute, label = self.differences[0]
+            print(f"LARGEST DIFFERENCE {relative:.3e} {absolute:.3e} {label}")
+        for failure in self.failures[:20]:
+            logging.error(failure)
+
+
+def elements(group):
+    """The slice of the data of each element in an observation"""
+    names = (
+        bytes(group["grid_names"][:])
+        .decode()
+        .split(group.attrs.get("grid_names_separator", ":"))
+    )
+    extents = np.array(group["total_extents"][:]).reshape(len(names), -1)
+    offsets = np.concatenate([[0], np.cumsum(np.prod(extents, axis=1))])
+    return {
+        name: (slice(int(offsets[i]), int(offsets[i + 1])), tuple(extents[i]))
+        for i, name in enumerate(names)
+    }
+
+
+def compare_volume(comparison, patch_file, host_file):
+    """Compares all tensor components at all observations, with the data of the
+    patches put in the order of the host's elements"""
+    with (
+        h5py.File(patch_file, "r") as patch_h5,
+        h5py.File(host_file, "r") as host_h5,
+    ):
+        for subfile in [key for key in host_h5 if key.endswith(".vol")]:
+            if subfile not in patch_h5:
+                comparison.failures.append(f"{subfile}: missing")
+                continue
+            patch_subfile, host_subfile = patch_h5[subfile], host_h5[subfile]
+            if sorted(patch_subfile.keys()) != sorted(host_subfile.keys()):
+                comparison.failures.append(f"{subfile}: different observations")
+                continue
+            for observation, host_group in host_subfile.items():
+                if not isinstance(host_group, h5py.Group):
+                    continue
+                patch_group = patch_subfile[observation]
+                patch_elements = elements(patch_group)
+                host_elements = elements(host_group)
+                if sorted(patch_elements) != sorted(host_elements) or any(
+                    patch_elements[name][1] != extents
+                    for name, (_, extents) in host_elements.items()
+                ):
+                    comparison.failures.append(
+                        f"{subfile}/{observation}: different elements or meshes"
+                    )
+                    continue
+                names = list(host_elements)
+                ends = np.cumsum(
+                    [
+                        host_elements[name][0].stop
+                        - host_elements[name][0].start
+                        for name in names
+                    ]
+                )
+
+                def locate(index):
+                    element = int(np.searchsorted(ends, index[0], side="right"))
+                    return names[element]
+
+                for name, dataset in host_group.items():
+                    if (
+                        not isinstance(dataset, h5py.Dataset)
+                        or dataset.dtype.kind != "f"
+                        or name == "total_extents"
+                    ):
+                        continue
+                    host_data = dataset[()]
+                    patch_data = patch_group[name][()]
+                    comparison(
+                        f"{subfile}/{name}",
+                        np.concatenate(
+                            [patch_data[patch_elements[n][0]] for n in names]
+                        ),
+                        np.concatenate(
+                            [host_data[host_elements[n][0]] for n in names]
+                        ),
+                        locate,
+                    )
+
+
+def compare_with_host(
+    input_file,
+    bin_directory,
+    run_directory,
+    patch_exec,
+    patch_launcher=(),
+    patch_args=(),
+):
+    bin_directory = os.path.abspath(bin_directory)
+    with open(input_file) as open_input_file:
+        text = open_input_file.read()
+    metadata, options_text = split_input_file(text)
+    host_comparison = yaml.safe_load(metadata)["HostComparison"]
+    observers = yaml.safe_load(options_text)["Observers"]
+    comparison = Comparison(
+        atol=float(host_comparison.get("AbsoluteTolerance", 1e-14)),
+        rtol=float(host_comparison.get("RelativeTolerance", 1e-12)),
+    )
+
+    shutil.rmtree(run_directory, ignore_errors=True)
+    patch_directory = os.path.join(run_directory, "Patches")
+    host_directory = os.path.join(run_directory, "Host")
+    os.makedirs(host_directory)
+    host_input = os.path.join(host_directory, os.path.basename(input_file))
+    with open(host_input, "w") as open_host_input:
+        open_host_input.write(host_input_file(text))
+    run(
+        [
+            *patch_launcher,
+            os.path.join(bin_directory, patch_exec),
+            "--input-file",
+            os.path.abspath(input_file),
+            *patch_args,
+        ],
+        patch_directory,
+    )
+    run(
+        [
+            os.path.join(bin_directory, host_comparison["Executable"]),
+            "--input-file",
+            host_input,
+        ],
+        host_directory,
+    )
+
+    reductions = observers["ReductionFileName"] + ".h5"
+    with (
+        h5py.File(os.path.join(patch_directory, reductions), "r") as patch_h5,
+        h5py.File(os.path.join(host_directory, reductions), "r") as host_h5,
+    ):
+        for check in host_comparison.get("Reductions", []):
+            subfile = check["Subfile"]
+            host_data = host_h5[subfile][()]
+            patch_data = patch_h5[subfile][()]
+            skip_columns = [
+                int(column) for column in check.get("SkipColumns", [])
+            ]
+            columns = [
+                column
+                for column in range(host_data.shape[-1])
+                if column not in skip_columns
+            ]
+            comparison(
+                subfile, patch_data[..., columns], host_data[..., columns]
+            )
+    if host_comparison.get("Volume", False):
+        volume = observers["VolumeFileName"] + "0.h5"
+        compare_volume(
+            comparison,
+            os.path.join(patch_directory, volume),
+            os.path.join(host_directory, volume),
+        )
+    comparison.report()
+    if comparison.failures:
+        sys.exit(
+            "The patches differ from the host in"
+            f" {len(comparison.failures)} checks"
+        )
+    logging.info("The patches agree with the host")
+    shutil.rmtree(run_directory)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-file", required=True)
+    parser.add_argument("--executable", required=True)
+    parser.add_argument("--bin-directory", required=True)
+    parser.add_argument("--run-directory", required=True)
+    parser.add_argument(
+        "--patch-launcher",
+        default="",
+        help=(
+            "Command that launches the executable with patches, e.g."
+            " 'mpirun -np 2 --bind-to none'"
+        ),
+    )
+    parser.add_argument(
+        "--patch-args",
+        default="",
+        help="Arguments of the executable with patches, e.g. '+ppn 2'",
+    )
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    compare_with_host(
+        args.input_file,
+        args.bin_directory,
+        args.run_directory,
+        args.executable,
+        shlex.split(args.patch_launcher),
+        shlex.split(args.patch_args),
+    )

@@ -2,134 +2,61 @@
 # See LICENSE.txt for details.
 
 # The core of a TOV star in SphericalShells (SphericalHarmonic) with an excised
-# center and the hard-coded moving mesh (rotation, expansion, translation): the
-# inner two shells are evolved in a DG patch on the device, the innermost and
-# outermost shells (with the external boundaries) in the DgElementArray. The
+# center and a rotating mesh, evolved in a DG patch on the device. The
+# ConstraintPreservingFreeOutflow boundary conditions of the innermost and
+# outermost shells are applied on the host to the data of the faces. The
 # SphericalShell filter acts in the volume at the end of each step and on the
 # faces in every substep.
 
 Executable: EvolveGhValenciaDivCleanFdPatches
 Testing:
-  Check: parse;execute_check_output
-  Timeout: 240
+  Check: parse;compare_with_host
+  Timeout: 480
   Priority: Normal
   RequiresKokkos: True
-ExpectedOutput:
-  - GhMhdTovStarDgPatchesShellsVolume0.h5
-  - GhMhdTovStarDgPatchesShellsReductions.h5
 
-# The reductions of this input with `DgPatches: false` (all elements in the
-# DgElementArray)
-OutputFileChecks:
-  - Label: Norms as on the host
-    Subfile: Norms.dat
-    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
-    ExpectedData:
-      - [0.0, 4284.0, 263.8937829015424, 0.001229512733550392,
-        0.4959251749103098, 0.0, 0.0, 0.0, 1.8894360363154865, 0.0, 0.0,
-        1.8894360363154865, 0.0, 1.8894360363154865, 0.0,
-        0.0024135520522150303, 0.002413552052215, 0.003218069402953439, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.01619450903330207, 0.01619450903330206,
-        0.02159267871106947, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        0.04681026744886283, 0.04681026744886291, 0.0624136899318169, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.04681026744886283, 0.04681026744886291,
-        0.0624136899318169, 0.0, 0.0, 0.0, 0.04681026744886283,
-        0.04681026744886291, 0.0624136899318169, 0.002649894559821182,
-        0.0002822149273250231, 0.0, 0.0, 0.0, 0.00010474911118931163]
-      - [0.01, 4284.0, 263.8950394097279, 0.0012295844742002842,
-        0.49591881388336534, 1.7047137723364808e-05, 1.70472943422362e-05,
-        2.272983506499479e-05, 1.8894541467285457, 1.4402380736863466e-08,
-        1.667391108282938e-08, 1.8894541467286186, 1.6673920627206363e-08,
-        1.8894541585315097, 2.201085902407021e-07, 0.0023995202251213183,
-        0.002399519353508212, 0.0031993585817558213, 3.7238108138112944e-05,
-        4.008685097969061e-06, 4.6409324291282295e-06, 3.723836519061969e-05,
-        4.640932223329522e-06, 3.4715319283495824e-05, 0.016193714329104377,
-        0.016193713781872985, 0.021591618045632657, 5.460034413562918e-05,
-        3.077061755316363e-05, 3.562083773381197e-05, 3.07707232902707e-05,
-        5.458581710322041e-05, 3.5616154669123035e-05, 3.5620998356298884e-05,
-        3.561619299562133e-05, 8.08714517547633e-05, 0.04680839956197103,
-        0.046808402172438784, 0.062411198771102246, 4.8563185557098386e-08,
-        4.856263307224393e-08, 3.120293759864703e-08, 5.3671509461074713e-08,
-        3.120293618248238e-08, 6.152620575702554e-08, 0.046808403633136854,
-        0.04680839810106517, 0.06241119877108746, 3.120295357919072e-08,
-        5.367049221243977e-08, 6.152572950769646e-08, 0.046808406875660596,
-        0.046808405414946595, 0.06241120704428553, 0.002650019961140635,
-        0.0002822351669800859, 0.0, 0.0, 0.0, 0.00010475576427637997]
-      - [0.015628992347404502, 4284.0, 263.8957465794261,
-        0.0012296261344448306, 0.49591522005779276, 2.6598923517523056e-05,
-        2.659928561081575e-05, 3.546596755645265e-05, 1.8894641687054576,
-        3.5131204530745456e-08, 4.0672067108496146e-08, 1.8894641687057292,
-        4.067210224762338e-08, 1.8894641975053155, 4.427165697140773e-07,
-        0.0023927014687418506, 0.0023926994580600125, 0.0031902646572400366,
-        5.802666408957155e-05, 6.253610319719115e-06, 7.23992596184665e-06,
-        5.802730178843202e-05, 7.239925163122004e-06, 5.40976205645187e-05,
-        0.016193301467585124, 0.01619330011754422, 0.021591066027649576,
-        8.0548729636356e-05, 4.5259006801781606e-05, 5.239328847999336e-05,
-        4.5259250163677766e-05, 8.053038740514421e-05, 5.2387110726381695e-05,
-        5.239365726854165e-05, 5.238719855429949e-05, 0.00011906669496570035,
-        0.04680724262371843, 0.046807250052254674, 0.06240965679223764,
-        1.140401053431502e-07, 1.1403877498217746e-07, 7.326526006715565e-08,
-        1.261402282878928e-07, 7.326525825770489e-08, 1.4440842948281365e-07,
-        0.046807253526778066, 0.046807239148463915, 0.06240965679218895,
-        7.326532185273695e-08, 1.2613794404430768e-07, 1.4440744083137405e-07,
-        0.04680726127548175, 0.04680725780090727, 0.06240967499691463,
-        0.0026500902874457594, 0.00028224654048589003, 0.0, 0.0, 0.0,
-        0.00010475952310863993]
-      - [0.021257984694809003, 4284.0, 263.8964536599439, 0.001229668619573939,
-        0.49591161751839224, 3.612422214188255e-05, 3.612485518905801e-05,
-        4.8166917924239466e-05, 1.8894740715972638, 6.491041034074694e-08,
-        7.5148034602362e-08, 1.8894740715979288, 7.514811973647956e-08,
-        1.889474124824762, 7.505002798042826e-07, 0.002386594358003584,
-        0.0023865908565353765, 0.0031821188950567967, 7.871125143349834e-05,
-        8.490649090221115e-06, 9.829789321836704e-06, 7.871243151922053e-05,
-        9.82978732208174e-06, 7.338427774508647e-05, 0.016192909878681175,
-        0.016192907383456225, 0.02159054172710038, 0.00010535621663014358,
-        5.905839070958393e-05, 6.836829940235734e-05, 5.905882634185366e-05,
-        0.00010533596259932869, 6.836109615290337e-05, 6.836895886626695e-05,
-        6.836125291781163e-05, 0.00015550381693390678, 0.046806019764567365,
-        0.04680603511049617, 0.062408028617902636, 2.04997884968456e-07,
-        2.049954308911278e-07, 1.3165207584844238e-07, 2.2690200074015214e-07,
-        1.316520958638636e-07, 2.594735361770323e-07, 0.046806041498304016,
-        0.04680601337502637, 0.06240802861779314, 1.316522500303564e-07,
-        2.268980663326693e-07, 2.5947198204487207e-07, 0.0468060555528796,
-        0.04680604916495984, 0.062408059026534395, 0.0026501604001327233,
-        0.0002822578946228449, 0.0, 0.0, 0.0, 0.00010476328903222957]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
-  - Label: DenseNorms as on the host
-    Subfile: DenseNorms.dat
-    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
-    ExpectedData:
-      - [0.015, 4284.0, 263.8956675635484, 0.0012296226993268988,
-        0.49591561422334757, 2.5530279518815142e-05, 2.5530661372106174e-05,
-        3.4041141994401834e-05, 1.8894630182563827, 3.238112051420293e-08,
-        3.748824921043469e-08, 1.8894630182566332, 3.748827804337441e-08,
-        1.8894630447979688]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
-  - Label: TimeSteps as on the host
-    Subfile: TimeSteps.dat
-    FileGlob: GhMhdTovStarDgPatchesShellsReductions.h5
-    SkipColumns: [6, 7]  # Walltime
-    ExpectedData:
-      - [0.0, 257040.0, 0.01, 0.01, 0.01, 0.01]
-      - [0.01, 257040.0, 0.01, 0.01, 0.01, 0.01]
-      - [0.015628992347404502, 257040.0, 0.0056289923474045,
-        0.0056289923474045, 0.0056289923474045, 0.0056289923474045]
-      - [0.021257984694809003, 257040.0, 0.0056289923474045,
-        0.0056289923474045, 0.0056289923474045, 0.0056289923474045]
-    AbsoluteTolerance: 1e-14
-    RelativeTolerance: 1e-12
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    InterpolationTargets:
+      BondiSachsInterpolation:
+        LMax: 16
+        Radius: [1]
+        Center: [0, 0, 0]
+        AngularOrdering: Cce
+    Cce:
+      BondiSachsOutputFilePrefix: BondiSachs
+    Interpolator:
+      Verbosity: Silent
+    Evolution:
+      LtsStepChoosers:
+      VariableOrderAlgorithm:
+        GoalOrder: 3
+    ResourceInfo:
+      Singletons: Auto
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
 
 ---
 
-Parallelization:
-  ElementDistribution: NumGridPoints
-  UseSubcellGridPointsForDistribution: False
-
 ResourceInfo:
   AvoidGlobalProc0: false
-  Singletons: Auto
 
 Evolution:
   InitialTime: 0.0
@@ -140,9 +67,6 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
-  LtsStepChoosers:
-  VariableOrderAlgorithm:
-    GoalOrder: 3
 
 PhaseChangeAndTriggers:
 
@@ -172,20 +96,20 @@ DomainCreator:
       ShapeMap: None
       RotationMap:
         InitialAngularVelocity: [0.0, 0.0, 0.1]
-      ExpansionMap:
-        InitialValues: [1.0, -0.01, 0.0]
-        AsymptoticVelocityOuterBoundary: -0.01
-        DecayTimescaleOuterBoundary: 50.0
-      TranslationMap:
-        InitialValues: [[0.0, 0.0, 0.0], [0.05, -0.03, 0.02], [0.0, 0.0, 0.0]]
+      # Only rotating, since ConstraintPreservingFreeOutflow doesn't support
+      # boundaries that move along their outward normal
+      ExpansionMap: None
+      TranslationMap: None
       TransitionRotScaleTrans: True
       NumberOfRadialShellsWithShapeMap: Auto
     InnerBoundaryCondition:
-      DirichletAnalytic:
-        AnalyticPrescription: *InitialData
+      ConstraintPreservingFreeOutflow:
+        Type: ConstraintPreservingPhysical
+        IncomingWaveProfile: None
     OuterBoundaryCondition:
-      DirichletAnalytic:
-        AnalyticPrescription: *InitialData
+      ConstraintPreservingFreeOutflow:
+        Type: ConstraintPreservingPhysical
+        IncomingWaveProfile: None
 
 VariableFixing:
   FixConservatives:
@@ -305,8 +229,6 @@ SpatialDiscretization:
     FilterOptions:
       SpacetimeDissipation: 0.1
 
-EventsAndTriggersAtCheckpoints:
-
 EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
@@ -409,28 +331,9 @@ EventsAndDenseTriggers:
 Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
-  DedicatedProcs: false
   Partitions: Auto
-  DgPatches: true
   ObserveOnDevice: true
-
-EventsRunAtCleanup:
-  ObservationValue: -1000.0
-  Events:
 
 Observers:
   VolumeFileName: "GhMhdTovStarDgPatchesShellsVolume"
   ReductionFileName: "GhMhdTovStarDgPatchesShellsReductions"
-
-InterpolationTargets:
-  BondiSachsInterpolation:
-    LMax: 16
-    Radius: [1]
-    Center: [0, 0, 0]
-    AngularOrdering: Cce
-
-Cce:
-  BondiSachsOutputFilePrefix: "BondiSachs"
-
-Interpolator:
-  Verbosity: Silent

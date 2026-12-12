@@ -221,17 +221,15 @@ EquationsOfStateForTest hybrid_spectral() {
 // neighbors in all six directions of an element of a perturbed TOV star is
 // the one that `subcell::neighbor_packaged_data_on_face` computes on the host
 // (as `subcell::NeighborPackagedData` does for DG elements), to roundoff.
-// With `on_device`, the neighbors are in an FD patch of the process (patch 1),
-// whose outbox holds their ghost cells, and the DG patch (patch 0) writes its
-// ghost variables and packaged data into its outboxes for them.
+// The neighbors are in an FD patch (patch 1), whose outbox holds their ghost
+// cells, and the DG patch (patch 0) writes its ghost variables and packaged
+// data into its outboxes for them.
 template <typename Reconstructor>
 void test(const gsl::not_null<std::mt19937*> generator,
           const Reconstructor& reconstructor, const bool mesh_is_moving,
           const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
-          const EquationsOfStateForTest& equations_of_state = polytrope(),
-          const bool on_device = false) {
+          const EquationsOfStateForTest& equations_of_state = polytrope()) {
   CAPTURE(pretty_type::short_name<Reconstructor>());
-  CAPTURE(on_device);
   CAPTURE(reconstructor.ghost_zone_size());
   CAPTURE(mesh_is_moving);
   CAPTURE(pretty_type::get_runtime_type_name(*equations_of_state.evolution));
@@ -308,10 +306,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
   std::vector<tnsr::i<DataVector, 3>> normal_covectors{};
   for (size_t face = 0; face < face_directions.size(); ++face) {
     const Direction<3>& direction = face_directions[face];
-    faces.push_back({.host_face = face,
-                     .slot = 0,
+    faces.push_back({.slot = 0,
                      .face = face,
-                     .on_device = on_device,
                      .neighbor_patch = 1,
                      .neighbor_face = DirectionalId<3>{
                          direction.opposite(),
@@ -400,9 +396,9 @@ void test(const gsl::not_null<std::mt19937*> generator,
         normal_covectors[face]));
   }
 
-  // On the device. The FD patch's outbox holds the ghost cells in the buffer
-  // of the notice, and other values in the other buffer.
-  if (on_device) {
+  // The FD patch's outbox holds the ghost cells in the buffer of the notice,
+  // and other values in the other buffer.
+  {
     evolution::patches::DeviceOutbox outbox{};
     std::vector<double> ghost_cells{};
     for (size_t face = 0; face < face_directions.size(); ++face) {
@@ -453,8 +449,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
       evolution::dg::subcell::fd::ReconstructionMethod::DimByDim,
       fix_to_atmosphere};
   CHECK_FALSE(fd_neighbor_faces.empty());
-  CHECK(fd_neighbor_faces.device_neighbor_patches() ==
-        (on_device ? std::vector<size_t>{1} : std::vector<size_t>{}));
+  CHECK(fd_neighbor_faces.device_neighbor_patches() == std::vector<size_t>{1});
   fd_neighbor_faces.gather(exec, to_device(exec, evolved),
                            to_device(exec, prims), to_device(exec, gammas),
                            to_device(exec, geometry), mesh_is_moving, normals,
@@ -467,12 +462,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
           prims, get<gr::Tags::SpacetimeMetric<DataVector, 3>>(gh_vars),
           get<gh::Tags::Phi<DataVector, 3>>(gh_vars),
           get<gh::Tags::Pi<DataVector, 3>>(gh_vars), 0);
-  const auto& ghost_data = fd_neighbor_faces.ghost_data();
-  REQUIRE(ghost_data.size() == 1);
-  if (on_device) {
-    // No messages, so no ghost data for them, but the ghost variables and the
-    // packaged data of each face in the outboxes
-    CHECK(ghost_data[0].empty());
+  // The ghost variables and the packaged data of each face in the outboxes
+  {
     const auto read = [](const auto& outbox, const DirectionalId<3>& key) {
       const auto [offset, size] = outbox.faces.at(key);
       const auto host = Kokkos::create_mirror_view_and_copy(
@@ -492,24 +483,10 @@ void test(const gsl::not_null<std::mt19937*> generator,
       CHECK(read(ghost_variables_outbox, key) == expected_ghost_data);
       CHECK(read(packaged_outbox, key) == host_packaged_data[face]);
     }
-  } else {
-    DataVector sent(ghost_data[0].size());
-    for (size_t i = 0; i < sent.size(); ++i) {
-      sent[i] = ghost_data[0][i];
-    }
-    CHECK(sent == expected_ghost_data);
   }
-  fd_neighbor_faces.reconstruct(
-      exec,
-      [&neighbor_data, on_device](const size_t host_face) -> const DataVector& {
-        if (on_device) {
-          ERROR("The faces don't read their neighbors' data from messages");
-        }
-        return neighbor_data.at(host_face);
-      },
-      on_device ? std::vector<std::pair<size_t, size_t>>{{1, buffer}}
-                : std::vector<std::pair<size_t, size_t>>{},
-      boundary_correction.valencia_correction(), *equations_of_state.evolution);
+  fd_neighbor_faces.reconstruct(exec, {{1, buffer}},
+                                boundary_correction.valencia_correction(),
+                                *equations_of_state.evolution);
   const Approx custom_approx = Approx::custom().epsilon(1.0e-11).scale(1.0);
   for (size_t face = 0; face < face_directions.size(); ++face) {
     CAPTURE(face_directions[face]);
@@ -582,12 +559,6 @@ SPECTRE_TEST_CASE("Unit.GhValenciaDivClean.DgPatch.FdNeighborFacesKokkos",
       false};
   test(make_not_null(&generator), bns_adaptive_order, true, fix,
        hybrid_spectral());
-  // The faces exchanging their data with FD patches of the process in device
-  // memory
-  test(make_not_null(&generator), monotonised_central, false, no_fix,
-       polytrope(), true);
-  test(make_not_null(&generator), bns_adaptive_order, true, fix,
-       hybrid_spectral(), true);
 }
 }  // namespace
 }  // namespace grmhd::GhValenciaDivClean::dg_patch

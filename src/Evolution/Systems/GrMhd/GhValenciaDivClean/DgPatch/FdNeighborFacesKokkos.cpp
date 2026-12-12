@@ -9,7 +9,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -41,7 +40,6 @@
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Parity.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
-#include "Parallel/NodeLoopKokkos.hpp"
 #include "PointwiseFunctions/Hydro/EquationsOfState/EquationOfState.hpp"
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
@@ -526,7 +524,6 @@ FdNeighborFaces::FdNeighborFaces(
   }
   status_ = decltype(status_){exec};
   const size_t number_of_points = dg_mesh_.number_of_grid_points();
-  std::vector<std::optional<size_t>> index_of_slot(elements_.size());
   std::vector<std::optional<size_t>> index_of_device_slot(elements_.size());
   std::vector<size_t> device_slots{};
   std::vector<std::vector<size_t>> slots_in_direction(face_directions_.size());
@@ -539,36 +536,21 @@ FdNeighborFaces::FdNeighborFaces(
                         << "has " << elements_.size() << " elements and "
                         << face_directions_.size() << " face directions");
     }
-    if (face.on_device) {
-      if (not index_of_device_slot[face.slot].has_value()) {
-        index_of_device_slot[face.slot] = device_slots.size();
-        device_slots.push_back(face.slot);
-      }
-      if (not alg::found(device_neighbor_patches_, face.neighbor_patch)) {
-        device_neighbor_patches_.push_back(face.neighbor_patch);
-      }
-    } else {
-      if (not index_of_slot[face.slot].has_value()) {
-        index_of_slot[face.slot] = host_slots_.size();
-        host_slots_.push_back(face.slot);
-      }
-      in_direction_[face.face].has_host_faces = true;
+    if (not index_of_device_slot[face.slot].has_value()) {
+      index_of_device_slot[face.slot] = device_slots.size();
+      device_slots.push_back(face.slot);
+    }
+    if (not alg::found(device_neighbor_patches_, face.neighbor_patch)) {
+      device_neighbor_patches_.push_back(face.neighbor_patch);
     }
     in_direction_[face.face].faces.push_back(i);
     slots_in_direction[face.face].push_back(face.slot);
   }
-  slots_ = to_device(exec, host_slots_, "DG patch FD neighbor slots");
-  evolved_ = PatchVariables<subcell::evolved_tags_on_device, PinnedSpace>{
-      exec, number_of_points, host_slots_.size()};
-  primitives_ = PatchVariables<hydro::grmhd_tags<DataVector>, PinnedSpace>{
-      exec, number_of_points, host_slots_.size()};
-  ghost_data_.resize(host_slots_.size());
-  ghost_data_by_slot_.resize(elements_.size());
   std::ranges::sort(device_neighbor_patches_);
 
-  // The outboxes for the FD patches of this process: the ghost variables of
-  // the elements (as `PrimitiveGhostVariables`, on the DG grid) and the
-  // packaged data on the faces
+  // The outboxes for the FD patches: the ghost variables of the elements (as
+  // `PrimitiveGhostVariables`, on the DG grid) and the packaged data on the
+  // faces
   const size_t ghost_variables_size =
       number_of_ghost_variables * number_of_points;
   constexpr size_t number_of_packaged_components =
@@ -579,9 +561,6 @@ FdNeighborFaces::FdNeighborFaces(
       packaged_writes(face_directions_.size());
   size_t packaged_total = 0;
   for (const Face& face : faces_) {
-    if (not face.on_device) {
-      continue;
-    }
     const DirectionalId<3> key{face_directions_[face.face],
                                elements_[face.slot].id()};
     ghost_variables_outbox.faces.emplace(
@@ -722,10 +701,6 @@ FdNeighborFaces::FdNeighborFaces(
         exec, subcell_face_points, number_of_faces};
     const size_t ghost_cells_size =
         number_of_faces * number_of_ghost_variables * slab_points;
-    in_direction.host_ghost_cells = Kokkos::View<double*, PinnedSpace>{
-        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                           "DG patch FD neighbors' ghost cells"),
-        ghost_cells_size};
     in_direction.ghost_cells = Kokkos::View<double*>{
         Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
                            "DG patch FD neighbors' ghost cells"),
@@ -774,13 +749,7 @@ void FdNeighborFaces::gather(
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::FdNeighborFaces::gather"};
   using evolution::dg::dg_patch::gather_device_elements;
-  using evolution::dg::dg_patch::gather_elements;
-  // For the ghost data sent in messages
-  if (not host_slots_.empty()) {
-    gather_elements(exec, evolved_.view(), evolved_variables.view(), slots_);
-    gather_elements(exec, primitives_.view(), primitives.view(), slots_);
-  }
-  // The outboxes for the FD patches of this process
+  // The outboxes for the FD patches
   if (device_slots_.extent(0) > 0) {
     if (buffer > 1) {
       ERROR("There is no buffer " << buffer << " of the outboxes");
@@ -833,31 +802,8 @@ void FdNeighborFaces::gather(
   }
 }
 
-const std::vector<gsl::span<const double>>& FdNeighborFaces::ghost_data() {
-  if (faces_.empty()) {
-    return ghost_data_by_slot_;
-  }
-  const Kokkos::Profiling::ScopedRegion region{
-      "GhValenciaDivClean::dg_patch::FdNeighborFaces::ghost_data"};
-  Parallel::parallel_for_on_node(host_slots_.size(), [this](const size_t i) {
-    Variables<hydro::grmhd_tags<DataVector>> primitives{};
-    set_data_ref_to_element(make_not_null(&primitives), primitives_, i);
-    Variables<subcell::evolved_tags_on_device> evolved{};
-    set_data_ref_to_element(make_not_null(&evolved), evolved_, i);
-    // As `prepare_neighbor_data` with the ghost data on the DG grid
-    ghost_data_[i] = subcell::PrimitiveGhostVariables::apply(
-        primitives, get<gr::Tags::SpacetimeMetric<DataVector, 3>>(evolved),
-        get<gh::Tags::Phi<DataVector, 3>>(evolved),
-        get<gh::Tags::Pi<DataVector, 3>>(evolved), 0);
-    ghost_data_by_slot_[host_slots_[i]] = {ghost_data_[i].data(),
-                                           ghost_data_[i].size()};
-  });
-  return ghost_data_by_slot_;
-}
-
 void FdNeighborFaces::reconstruct(
     const Kokkos::DefaultExecutionSpace& exec,
-    const std::function<const DataVector&(size_t)>& neighbor_data,
     const std::vector<std::pair<size_t, size_t>>& notices, const Hll& hll,
     const EquationOfState& equation_of_state) {
   if (faces_.empty()) {
@@ -868,34 +814,6 @@ void FdNeighborFaces::reconstruct(
   if (not ghost_cell_reads_built_) {
     build_ghost_cell_reads(exec);
   }
-  // The ghost cells of the neighbors whose data isn't exchanged in device
-  // memory into pinned memory, on the PEs of the
-  // node that are idle
-  Parallel::parallel_for_on_node(
-      face_directions_.size(), [&](const size_t face) {
-        InDirection& in_direction = in_direction_[face];
-        if (not in_direction.has_host_faces) {
-          return;
-        }
-        const size_t size =
-            in_direction.host_ghost_cells.extent(0) / in_direction.faces.size();
-        for (size_t k = 0; k < in_direction.faces.size(); ++k) {
-          const Face& neighbor_face = faces_[in_direction.faces[k]];
-          if (neighbor_face.on_device) {
-            continue;
-          }
-          const DataVector& data = neighbor_data(neighbor_face.host_face);
-          if (data.size() != size) {
-            ERROR("Got " << data.size()
-                         << " values from the FD neighbor of element "
-                         << elements_[neighbor_face.slot].id()
-                         << " in direction " << face_directions_[face]
-                         << " instead of " << size << " ghost values");
-          }
-          std::copy_n(data.begin(), size,
-                      &in_direction.host_ghost_cells(k * size));
-        }
-      });
   status_.reset(exec);
   for (size_t face = 0; face < face_directions_.size(); ++face) {
     if (not in_direction_[face].faces.empty()) {
@@ -918,9 +836,6 @@ void FdNeighborFaces::build_ghost_cell_reads(
         blocks{};
     for (size_t k = 0; k < number_of_faces; ++k) {
       const Face& face = faces_[in_direction.faces[k]];
-      if (not face.on_device) {
-        continue;
-      }
       auto it =
           std::ranges::find(in_direction.neighbor_patches, face.neighbor_patch);
       if (it == in_direction.neighbor_patches.end()) {
@@ -961,12 +876,7 @@ void FdNeighborFaces::reconstruct_in_direction(
   InDirection& in_direction = in_direction_[face];
   const Direction<3>& direction = face_directions_[face];
   const bool upper = direction.side() == Side::Upper;
-  // The ghost cells from the host, and then those in the outboxes of the FD
-  // patches of this process, which the copy from the host overwrites
-  if (in_direction.has_host_faces) {
-    Kokkos::deep_copy(exec, in_direction.ghost_cells,
-                      in_direction.host_ghost_cells);
-  }
+  // The ghost cells from the outboxes of the FD patches
   for (size_t i = 0; i < in_direction.neighbor_patches.size(); ++i) {
     const size_t neighbor_patch = in_direction.neighbor_patches[i];
     const auto notice = std::ranges::find_if(

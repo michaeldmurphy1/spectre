@@ -20,12 +20,12 @@
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Tags.hpp"
-#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/GhostZonesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
@@ -52,6 +52,11 @@ class PatchTable;
 /// \endcond
 
 namespace evolution::dg::subcell::fd_patch {
+/// Boundary data that an element of a patch sends to a neighbor outside the
+/// patch (FD patches send none: they exchange all data in device memory)
+template <size_t Dim>
+using OutgoingBoundaryData = evolution::patches::OutgoingBoundaryData<Dim>;
+
 /*!
  * \brief The elements of a patch of FD elements: the parts of FD patches that
  * don't depend on the evolved system, i.e. the elements and their maps (see
@@ -64,13 +69,23 @@ namespace evolution::dg::subcell::fd_patch {
  * 1. compute the ghost variables of all elements (`PatchVariables`, one for
  *    each `GhostVariablesPart`, see `GhostZones`) and pass them to
  *    `fill_ghost_zones()`, and, if `has_external_faces()`, to
- *    `enqueue_boundary_data()`, and after fencing get the messages from
- *    `boundary_data_to_send()`,
- * 2. pass the received messages to `receive()`, which fills the remaining
+ *    `enqueue_boundary_data()`, and after waiting for the device notify the
+ *    `device_neighbor_patches()` in the process and send the `remote_data()`
+ *    to the others,
+ * 2. pass the received notices to `receive()`, which fills the remaining
  *    ghost zones of `padded_ghost_variables()` and the
  *    `received_mortar_data()`, laid out as described by
  *    `packaged_data_from_dg()`,
  * 3. compute the time derivative with the geometry (see `update_geometry()`).
+ *
+ * All data of the faces with neighbors outside the patch is exchanged in
+ * device memory: the patch publishes the ghost data of its external faces in
+ * the outbox `fd_ghost_cells` (see `evolution::patches::DeviceOutbox`), and
+ * reads the ghost data of its FD neighbors from their patches' outboxes
+ * `fd_ghost_cells`, and the ghost variables and packaged data of its DG
+ * neighbors from their patches' outboxes `dg_ghost_variables` and
+ * `dg_packaged`. Remote patches get the data in messages (see
+ * `remote_data()`).
  */
 class FdPatchElements : public evolution::patches::PatchElements {
  public:
@@ -100,14 +115,6 @@ class FdPatchElements : public evolution::patches::PatchElements {
    * `TimeDependentGeometry`), as systems that evolve the spacetime need, and
    * supports grid to inertial maps that aren't affine. Without it the maps
    * must be affine.
-   *
-   * The faces with neighbors in DG patches exchange their data with them in
-   * device memory (see `device_neighbor_patches()`): the patch publishes its
-   * ghost data for them in the outbox `fd_ghost_cells` (see
-   * `evolution::patches::DeviceOutbox`), and reads their ghost variables and
-   * packaged data from their outboxes `dg_ghost_variables` and
-   * `dg_packaged`. Remote patches get the data in messages (see
-   * `remote_data()`).
    */
   FdPatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
@@ -247,35 +254,25 @@ class FdPatchElements : public evolution::patches::PatchElements {
   /// Enqueue computing the boundary data for the neighbors outside the patch
   /// from the unpadded `ghost_variables` (one batch for each part, see
   /// `GhostZones`) into the next buffer of the outbox (`device_data_buffer()`)
-  /// and copying it to the host. Read it with `boundary_data_to_send()` after
-  /// fencing `exec`.
+  /// and gathering the data for remote patches (`remote_data()`). The patch
+  /// must wait for the device before notifying the neighbor patches.
   void enqueue_boundary_data(
       const Kokkos::DefaultExecutionSpace& exec,
       const std::vector<Kokkos::View<const double*>>& ghost_variables);
 
-  /// The boundary data for the neighbors outside the patch, from the last
-  /// `enqueue_boundary_data()`, valid until `next_time_step_id` (see
-  /// `pack_boundary_data`). The execution space instance of
-  /// `enqueue_boundary_data()` must have been fenced since.
-  std::vector<OutgoingBoundaryData<3>> boundary_data_to_send(
-      const TimeStepId& next_time_step_id, int tci_status,
-      size_t integration_order) const;
-
-  /// Whether `messages` and `device_messages` hold all the data the patch
-  /// receives in a substep
+  /// Whether `device_messages` hold the notices of all neighbor patches of a
+  /// substep. There must be no `messages`.
   bool received_all(
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
           messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const;
 
-  /// Fill the ghost zones from the received boundary data and from the
-  /// outboxes of the DG patches that the `device_messages` name, and keep the
-  /// data from DG neighbors in `received_mortar_data()`. Must be called after
-  /// `fill_ghost_zones()` in each substep. The copies to the device are only
-  /// enqueued; their host buffers are reused in the next `receive()`, so the
-  /// boundary data of the next substep must be sent (which waits for the
-  /// device) before then.
+  /// Fill the ghost zones from the buffers of the outboxes of the neighbor
+  /// patches that the `device_messages` name, and keep the data from DG
+  /// neighbors in `received_mortar_data()`, enqueued on `exec`. Must be called
+  /// after `fill_ghost_zones()` in each substep. There must be no
+  /// `messages`.
   void receive(
       const Kokkos::DefaultExecutionSpace& exec,
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
@@ -291,10 +288,10 @@ class FdPatchElements : public evolution::patches::PatchElements {
   }
 
   /// @{
-  /// The DG patches with which the patch exchanges the data of faces in
-  /// device memory, in increasing order, and the buffer of the outbox
-  /// that the last `enqueue_boundary_data()` wrote (see
-  /// `evolution::patches::Tags::DeviceDataInbox`)
+  /// The patches of the neighbors of the elements, with which the patch
+  /// exchanges the data of faces in device memory, in increasing order, and
+  /// the buffer of the outbox that the last `enqueue_boundary_data()` wrote
+  /// (see `evolution::patches::Tags::DeviceDataInbox`)
   const std::vector<size_t>& device_neighbor_patches() const {
     return device_neighbor_patches_;
   }
@@ -355,28 +352,21 @@ class FdPatchElements : public evolution::patches::PatchElements {
   // patch writes the next one (see `evolution::patches::DeviceOutbox`)
   std::array<Kokkos::View<double*>, 2> send_data_{};
   size_t device_data_buffer_ = 1;
-  // The external faces whose data is exchanged in device memory, their
-  // neighbor patches, and the copies of their data from the outboxes of each
-  // neighbor patch, built at the first `receive()` (once all patches of the
-  // process have published their outboxes)
-  std::vector<bool> device_faces_{};
-  std::vector<size_t> device_face_patches_{};
+  // The patch of the neighbor of each external face, the neighbor patches,
+  // and the copies of the faces' data from the outboxes of each neighbor
+  // patch, built at the first `receive()` (once all patches have published
+  // their outboxes and the data of remote patches arrived)
+  std::vector<size_t> face_patches_{};
   std::vector<size_t> device_neighbor_patches_{};
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   struct DeviceReads {
-    std::array<Kokkos::View<double*>, 2> ghost_variables{};
+    std::array<Kokkos::View<double*>, 2> ghost_data{};
     std::array<Kokkos::View<double*>, 2> packaged_data{};
     evolution::patches::DeviceBlockCopies ghost_copies{};
     evolution::patches::DeviceBlockCopies packaged_copies{};
   };
   std::vector<DeviceReads> device_reads_{};
   void build_device_reads(const Kokkos::DefaultExecutionSpace& exec);
-  // Host copies of the buffers, kept so they aren't allocated every substep,
-  // and pinned so that copies don't wait for the device
-  using HostBuffer = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>;
-  HostBuffer host_received_ghost_data_{};
-  HostBuffer host_received_mortar_data_{};
-  HostBuffer host_send_data_{};
 };
 
 }  // namespace evolution::dg::subcell::fd_patch

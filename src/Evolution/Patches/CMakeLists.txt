@@ -29,6 +29,7 @@ spectre_target_headers(
   PatchState.hpp
   PatchTable.hpp
   PatchVariantKokkos.hpp
+  PrepareExchangeKokkos.hpp
   RemoteOutboxesKokkos.hpp
   RepatchKokkos.hpp
   RunOnZerothElement.hpp

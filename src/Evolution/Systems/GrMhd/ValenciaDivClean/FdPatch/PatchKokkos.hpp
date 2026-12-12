@@ -22,7 +22,6 @@
 #include "Domain/ElementMap.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Domain/Structure/Element.hpp"
-#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/ElementBox.hpp"
 #include "Evolution/DgSubcell/FdPatch/FdPatchElementsKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchBaseKokkos.hpp"
@@ -226,12 +225,11 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
       const CellSpacetimeVariables& cell_spacetime_variables,
       const FaceSpacetimeVariables& face_spacetime_variables);
 
-  /// Compute the ghost variables and fill the ghost zones between the
-  /// elements of the patch, and return the boundary data for the neighbors
-  /// outside the patch for the substep `time_step_id`, valid until
-  /// `next_time_step_id`. The `integration_order` is that of the time stepper
-  /// history. The received boundary data goes to `FdPatchElements::receive()`.
-  /// (The substep and the functions of time aren't needed here.)
+  /// Compute the ghost variables, write the data for the neighbors outside
+  /// the patch into its outbox (see `FdPatchElements`) and fill the ghost
+  /// zones between the elements of the patch. FD patches send no boundary data
+  /// messages, so the result is empty. (The substep, the integration order and
+  /// the functions of time aren't needed here.)
   std::vector<evolution::dg::subcell::fd_patch::OutgoingBoundaryData<3>>
   prepare_send(const Kokkos::DefaultExecutionSpace& exec,
                const EvolvedVariables& evolved_variables,

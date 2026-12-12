@@ -28,6 +28,7 @@
 #include "Evolution/Initialization/InitialData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/PrepareExchangeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Tag.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservatives.hpp"
@@ -85,6 +86,10 @@ fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
   const auto& patch_table =
       db::get<evolution::dg::subcell::fd_patch::Tags::PatchTable<3>>(box);
   const double time = db::get<::Tags::Time>(box);
+  evolution::patches::prepare_exchange(
+      patch,
+      patch_table.procs(cache, cache.get_resource_info().procs_to_ignore()),
+      cache);
 
   const auto& exec = Parallel::device_execution_space();
   const auto& functions_of_time =

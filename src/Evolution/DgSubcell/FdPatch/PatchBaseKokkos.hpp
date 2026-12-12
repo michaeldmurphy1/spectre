@@ -169,8 +169,7 @@ class PatchBase {
           messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) {
-    patch_elements_.receive(exec, messages, device_messages,
-                            number_of_rdmp_values_);
+    patch_elements_.receive(exec, messages, device_messages);
   }
 
   /// @{
@@ -211,12 +210,9 @@ class PatchBase {
   PatchBase& operator=(PatchBase&&) = default;
   ~PatchBase() = default;
 
-  /// Set the elements of the patch, whose neighbors send
-  /// `number_of_rdmp_values` RDMP values with their ghost data
-  void set_patch_elements(FdPatchElements patch_elements,
-                          const size_t number_of_rdmp_values) {
+  /// Set the elements of the patch
+  void set_patch_elements(FdPatchElements patch_elements) {
     patch_elements_ = std::move(patch_elements);
-    number_of_rdmp_values_ = number_of_rdmp_values;
   }
 
   /*!
@@ -261,7 +257,6 @@ class PatchBase {
 
  private:
   FdPatchElements patch_elements_{};
-  size_t number_of_rdmp_values_ = 0;
   // The variables of the elements copied to the host for the element boxes
   template <typename Tag>
   struct host_copy {

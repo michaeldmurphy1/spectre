@@ -38,7 +38,6 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservativeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservativeOptions.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/PrimitiveGhostData.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/RdmpTciDataKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/System.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphere.hpp"
@@ -143,9 +142,6 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
  public:
   using ElementVariables = typename evolution::dg::subcell::fd_patch::PatchBase<
       System, element_variables_tags>::ElementVariables;
-
-  /// The number of RDMP values that every element sends and receives
-  static constexpr size_t number_of_rdmp_values = 8;
 
   /// @{
   /// The state of the elements, in the DataBox of the patch
@@ -373,8 +369,6 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
       initial_values_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
-  // Buffers of the RDMP data, kept so they aren't allocated every substep
-  subcell::RdmpTciDataBuffers rdmp_tci_data_buffers_{};
 };
 }  // namespace grmhd::ValenciaDivClean::fd_patch
 #endif  // SPECTRE_KOKKOS

@@ -33,7 +33,6 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/KastaunEtAl.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/NewmanHamlin.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PalenzuelaEtAl.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/RdmpTciDataKokkos.hpp"
 #include "Evolution/VariableFixing/LimitLorentzFactorOnDeviceKokkos.hpp"
 #include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/QuadratureWeights.hpp"
@@ -188,30 +187,28 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                tmpl::front<subcell::gh_tags_on_device>>);
   // The cell geometry includes the inverse Jacobian of the FD derivatives of
   // the GH variables and the grid coordinates of the damping functions
-  this->set_patch_elements(
-      patch_ns::FdPatchElements{
-          exec,
-          domain,
-          patch_table,
-          patch,
-          initial_refinement_levels,
-          time,
-          functions_of_time,
-          hydro_reconstructor.ghost_zone_size(),
-          {patch_ns::GhostVariablesPart{
-               .number_of_variables = number_of_hydro_ghost_variables,
-               .variables_per_element = number_of_hydro_ghost_variables,
-               .fill_interior = false},
-           patch_ns::GhostVariablesPart{
-               .number_of_variables = number_of_gh_variables,
-               .variables_per_element =
-                   EvolvedVariables::number_of_independent_components}},
-          number_of_packaged_variables,
-          number_of_dg_packaged_variables,
-          dg_packaged_variables_offset,
-          true,
-          local_patches},
-      number_of_rdmp_values);
+  this->set_patch_elements(patch_ns::FdPatchElements{
+      exec,
+      domain,
+      patch_table,
+      patch,
+      initial_refinement_levels,
+      time,
+      functions_of_time,
+      hydro_reconstructor.ghost_zone_size(),
+      {patch_ns::GhostVariablesPart{
+           .number_of_variables = number_of_hydro_ghost_variables,
+           .variables_per_element = number_of_hydro_ghost_variables,
+           .fill_interior = false},
+       patch_ns::GhostVariablesPart{
+           .number_of_variables = number_of_gh_variables,
+           .variables_per_element =
+               EvolvedVariables::number_of_independent_components}},
+      number_of_packaged_variables,
+      number_of_dg_packaged_variables,
+      dg_packaged_variables_offset,
+      true,
+      local_patches});
 
   const size_t number_of_cells =
       patch_elements().subcell_mesh().number_of_grid_points();
@@ -303,8 +300,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   if (patch_elements().has_external_faces()) {
     patch_elements().enqueue_boundary_data(
         exec, {flat(ghost_variables_), flat(evolved_variables)});
-    ValenciaDivClean::subcell::enqueue_rdmp_tci_data_on_device(
-        exec, evolved_variables, make_not_null(&rdmp_tci_data_buffers_));
   }
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
@@ -321,8 +316,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     return {};
   }
   return patch_elements().boundary_data_to_send(
-      ValenciaDivClean::subcell::rdmp_tci_data_from_buffers(
-          rdmp_tci_data_buffers_),
       next_time_step_id, tci_status_sent, integration_order);
 }
 

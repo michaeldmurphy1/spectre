@@ -337,7 +337,6 @@ void FdPatchElements::enqueue_boundary_data(
 }
 
 std::vector<OutgoingBoundaryData<3>> FdPatchElements::boundary_data_to_send(
-    const std::vector<RdmpTciData>& rdmp_tci_data,
     const TimeStepId& next_time_step_id, const int tci_status,
     const size_t integration_order) const {
   const Kokkos::Profiling::ScopedRegion region{
@@ -345,7 +344,7 @@ std::vector<OutgoingBoundaryData<3>> FdPatchElements::boundary_data_to_send(
   return pack_boundary_data(
       ghost_zones_,
       gsl::span<const double>{host_send_data_.data(), host_send_data_.size()},
-      element_ids(), dg_mesh(), rdmp_tci_data, next_time_step_id, tci_status,
+      element_ids(), dg_mesh(), next_time_step_id, tci_status,
       integration_order, device_faces_);
 }
 
@@ -432,8 +431,7 @@ void FdPatchElements::receive(
     const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
         messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
-        device_messages,
-    const size_t number_of_rdmp_values) {
+        device_messages) {
   if (not has_external_faces()) {
     return;
   }
@@ -445,7 +443,7 @@ void FdPatchElements::receive(
       gsl::span<double>{host_ghost_data.data(), host_ghost_data.size()},
       gsl::span<double>{host_mortar_data.data(), host_mortar_data.size()},
       ghost_zones_, packaged_data_from_dg_, dg_mesh(), element_ids(), messages,
-      number_of_rdmp_values, device_faces_);
+      device_faces_);
   Kokkos::deep_copy(exec, received_ghost_data_, host_ghost_data);
   Kokkos::deep_copy(exec, received_mortar_data_, host_mortar_data);
   // The data of the faces with neighbors in DG patches of the process, read

@@ -36,7 +36,6 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/FixingAndRecoveryKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservatives.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservativeOptions.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/RdmpTciDataKokkos.hpp"
 #include "Evolution/Systems/RadiationTransport/NoNeutrinos/System.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphere.hpp"
 #include "Evolution/VariableFixing/LimitLorentzFactor.hpp"
@@ -153,10 +152,6 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
   using ElementVariables = typename evolution::dg::subcell::fd_patch::PatchBase<
       System, element_variables_tags,
       element_box_compute_tags>::ElementVariables;
-
-  /// The number of RDMP values that every element sends and receives, as for
-  /// ValenciaDivClean
-  static constexpr size_t number_of_rdmp_values = 8;
 
   /// @{
   /// The state of the elements, in the DataBox of the patch
@@ -438,8 +433,6 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
       initial_values_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
-  // Buffers of the RDMP data, kept so they aren't allocated every substep
-  ValenciaDivClean::subcell::RdmpTciDataBuffers rdmp_tci_data_buffers_{};
   // The observables computed on the device and their buffers, kept so they
   // aren't allocated every observation
   evolution::patches::device_compute::Scratch device_observables_scratch_{};

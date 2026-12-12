@@ -23,7 +23,6 @@
 #include "Domain/Tags.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
-#include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
@@ -227,18 +226,15 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                  neighbor}});
       }
     }
-    fd_neighbor_faces_ = FdNeighborFaces{
-        exec,
-        patch,
-        patch_elements_.dg_mesh(),
-        patch_elements_.elements(),
-        patch_elements_.face_directions(),
-        fd_neighbor_faces,
-        fd_patch::Patch<
-            OrderedListOfPrimitiveRecoverySchemes>::number_of_rdmp_values,
-        reconstructor,
-        reconstruction_method,
-        fix_to_atmosphere};
+    fd_neighbor_faces_ = FdNeighborFaces{exec,
+                                         patch,
+                                         patch_elements_.dg_mesh(),
+                                         patch_elements_.elements(),
+                                         patch_elements_.face_directions(),
+                                         fd_neighbor_faces,
+                                         reconstructor,
+                                         reconstruction_method,
+                                         fix_to_atmosphere};
   }
   {
     std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face>

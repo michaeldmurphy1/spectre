@@ -87,7 +87,6 @@ using ghost_tags = Tags::primitive_grmhd_and_spacetime_reconstruction_tags;
 using gamma_tags = VolumeTermsOnDevice::gamma_tags;
 using geometry_tags = domain::inertial_geometry_tags<3, true>;
 using BoundaryCorrection = BoundaryCorrectionOnDevice;
-constexpr size_t number_of_rdmp_values = 8;
 
 template <typename Tags>
 PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
@@ -298,8 +297,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
   const auto inverse_spatial_metric =
       determinant_and_inverse(spatial_metric).second;
 
-  // The faces in all directions, their FD neighbors' data (their ghost cells
-  // and RDMP data), and the unit normal covectors of the element on them
+  // The faces in all directions, their FD neighbors' data (their ghost
+  // cells), and the unit normal covectors of the element on them
   const auto& all_directions = Direction<3>::all_directions();
   const std::vector<Direction<3>> face_directions(all_directions.begin(),
                                                   all_directions.end());
@@ -328,8 +327,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
             subcell_mesh.extents(), ghost_zone_size,
             std::unordered_set{direction.opposite()}, 0, {})
             .at(direction.opposite());
-    DataVector& data = neighbor_data.emplace_back(
-        ghost_cells.size() + number_of_rdmp_values, 0.0);
+    DataVector& data = neighbor_data.emplace_back(ghost_cells.size(), 0.0);
     for (size_t i = 0; i < ghost_cells.size(); ++i) {
       data[i] = ghost_cells[i];
     }
@@ -378,11 +376,8 @@ void test(const gsl::not_null<std::mt19937*> generator,
     ghost_data[mortar_id] = evolution::dg::subcell::GhostData{1};
     DataVector& ghost_cells =
         ghost_data.at(mortar_id).neighbor_ghost_data_for_reconstruction();
-    ghost_cells.destructive_resize(neighbor_data[face].size() -
-                                   number_of_rdmp_values);
-    std::copy(neighbor_data[face].begin(),
-              std::prev(neighbor_data[face].end(),
-                        static_cast<std::ptrdiff_t>(number_of_rdmp_values)),
+    ghost_cells.destructive_resize(neighbor_data[face].size());
+    std::copy(neighbor_data[face].begin(), neighbor_data[face].end(),
               ghost_cells.begin());
     const size_t slice_index = direction.side() == Side::Lower
                                    ? 0
@@ -411,13 +406,11 @@ void test(const gsl::not_null<std::mt19937*> generator,
     evolution::patches::DeviceOutbox outbox{};
     std::vector<double> ghost_cells{};
     for (size_t face = 0; face < face_directions.size(); ++face) {
-      const size_t size = neighbor_data[face].size() - number_of_rdmp_values;
+      const size_t size = neighbor_data[face].size();
       outbox.faces.emplace(faces[face].neighbor_face,
                            std::pair{ghost_cells.size(), size});
-      ghost_cells.insert(
-          ghost_cells.end(), neighbor_data[face].begin(),
-          std::prev(neighbor_data[face].end(),
-                    static_cast<std::ptrdiff_t>(number_of_rdmp_values)));
+      ghost_cells.insert(ghost_cells.end(), neighbor_data[face].begin(),
+                         neighbor_data[face].end());
     }
     for (size_t buffer = 0; buffer < 2; ++buffer) {
       gsl::at(outbox.buffers, buffer) =
@@ -456,7 +449,6 @@ void test(const gsl::not_null<std::mt19937*> generator,
       {element},
       face_directions,
       faces,
-      number_of_rdmp_values,
       reconstructor,
       evolution::dg::subcell::fd::ReconstructionMethod::DimByDim,
       fix_to_atmosphere};
@@ -469,19 +461,17 @@ void test(const gsl::not_null<std::mt19937*> generator,
                            packaged_data, buffer);
   exec.fence();
   // The ghost data that the element sends, as `PrimitiveGhostVariables`
-  // computes it on the DG grid, with zero RDMP data in the messages
-  DataVector expected_ghost_data = subcell::PrimitiveGhostVariables::apply(
-      prims, get<gr::Tags::SpacetimeMetric<DataVector, 3>>(gh_vars),
-      get<gh::Tags::Phi<DataVector, 3>>(gh_vars),
-      get<gh::Tags::Pi<DataVector, 3>>(gh_vars), number_of_rdmp_values);
-  std::fill(std::prev(expected_ghost_data.end(),
-                      static_cast<std::ptrdiff_t>(number_of_rdmp_values)),
-            expected_ghost_data.end(), 0.0);
+  // computes it on the DG grid, without RDMP data
+  const DataVector expected_ghost_data =
+      subcell::PrimitiveGhostVariables::apply(
+          prims, get<gr::Tags::SpacetimeMetric<DataVector, 3>>(gh_vars),
+          get<gh::Tags::Phi<DataVector, 3>>(gh_vars),
+          get<gh::Tags::Pi<DataVector, 3>>(gh_vars), 0);
   const auto& ghost_data = fd_neighbor_faces.ghost_data();
   REQUIRE(ghost_data.size() == 1);
   if (on_device) {
-    // No messages, so no ghost data for them, but the ghost variables (without
-    // RDMP data) and the packaged data of each face in the outboxes
+    // No messages, so no ghost data for them, but the ghost variables and the
+    // packaged data of each face in the outboxes
     CHECK(ghost_data[0].empty());
     const auto read = [](const auto& outbox, const DirectionalId<3>& key) {
       const auto [offset, size] = outbox.faces.at(key);
@@ -497,12 +487,9 @@ void test(const gsl::not_null<std::mt19937*> generator,
         evolution::patches::published_device_outbox(0, "dg_ghost_variables");
     const auto packaged_outbox =
         evolution::patches::published_device_outbox(0, "dg_packaged");
-    const DataVector expected_ghost_variables{
-        expected_ghost_data.data(),
-        expected_ghost_data.size() - number_of_rdmp_values};
     for (size_t face = 0; face < face_directions.size(); ++face) {
       const DirectionalId<3> key{face_directions[face], element.id()};
-      CHECK(read(ghost_variables_outbox, key) == expected_ghost_variables);
+      CHECK(read(ghost_variables_outbox, key) == expected_ghost_data);
       CHECK(read(packaged_outbox, key) == host_packaged_data[face]);
     }
   } else {

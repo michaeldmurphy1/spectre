@@ -139,8 +139,8 @@ class HostFaces {
   /// `integration_order` of the time stepper history. FD neighbors (see
   /// `neighbor_is_fd()`) also get the `ghost_data` of the face's element
   /// (indexed by slot), as a DG element sends them its ghost variables on its
-  /// DG grid followed by its RDMP data (see
-  /// `evolution::dg::subcell::prepare_neighbor_data`).
+  /// DG grid (see `evolution::dg::subcell::prepare_neighbor_data`), but
+  /// without RDMP data, which no element of a patch uses.
   std::vector<evolution::patches::OutgoingBoundaryData<3>> messages(
       const std::vector<PackagedData>& packaged_data,
       const TimeStepId& next_time_step_id, size_t integration_order,
@@ -176,8 +176,8 @@ class HostFaces {
   }
 
   /// Whether the neighbor of the face `f` is an FD element, whose ghost data
-  /// (`neighbor_data()`, the neighbor's ghost cells of the interface followed
-  /// by its RDMP data) the caller reconstructs on the interface, as
+  /// (`neighbor_data()`, the neighbor's ghost cells of the interface) the
+  /// caller reconstructs on the interface, as
   /// `evolution::dg::subcell::neighbor_reconstructed_face_solution` does on
   /// the host. Such faces have `corrections_from_exterior()`, but
   /// `exterior_data()` leaves them alone.

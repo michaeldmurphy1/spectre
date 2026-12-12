@@ -312,8 +312,8 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
               << mortar.info.interface_data_policy() << " of the mortar "
               << mortar.id);
     }
-    // FD neighbors get the ghost variables of the element on its DG grid
-    // and its RDMP data, as `prepare_neighbor_data` sends them
+    // FD neighbors get the ghost variables of the element on its DG grid, as
+    // `prepare_neighbor_data` sends them (without RDMP data)
     std::optional<DataVector> ghost_cell_data{};
     if (mortar.neighbor_is_fd) {
       if (face.slot >= ghost_data.size() or ghost_data[face.slot].empty()) {
@@ -427,7 +427,7 @@ void HostFaces<BoundaryCorrection, EvolvedTags>::receive(Messages messages) {
     }
     mortar.received = true;
     if (mortar.neighbor_is_fd) {
-      // The neighbor's ghost cells and RDMP data, as they arrived
+      // The neighbor's ghost cells, as they arrived
       if (not data.ghost_cell_data.has_value()) {
         ERROR("Got no ghost data from the FD neighbor " << sender << " of "
                                                         << receiver);

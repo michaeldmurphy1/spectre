@@ -18,7 +18,6 @@
 #include "Evolution/DgSubcell/FdPatch/GhostZonesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
-#include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
@@ -109,7 +108,7 @@ void unpack_boundary_data(
     const Mesh<Dim>& dg_mesh, const std::vector<ElementId<Dim>>& element_ids,
     const typename evolution::patches::Tags::BoundaryDataInbox<
         Dim>::messages_type& messages,
-    const size_t number_of_rdmp_values, const std::vector<bool>& device_faces) {
+    const std::vector<bool>& device_faces) {
   if (ghost_data.size() != ghost_zones.external_data_size() or
       mortar_data.size() != packaged_data_from_dg.received_data_size()) {
     ERROR("The buffers have " << ghost_data.size() << " and "
@@ -138,12 +137,10 @@ void unpack_boundary_data(
     const DirectionalId<Dim> sender{face.direction, face.neighbor};
     const auto& data = received(index, receiver, sender);
     if (not data.ghost_cell_data.has_value() or
-        data.ghost_cell_data->size() !=
-            face.data_size + number_of_rdmp_values) {
+        data.ghost_cell_data->size() != face.data_size) {
       ERROR("Element " << receiver << " of an FD patch expected "
-                       << face.data_size << " ghost values and "
-                       << number_of_rdmp_values << " RDMP values from "
-                       << sender << " but got "
+                       << face.data_size << " ghost values from " << sender
+                       << " but got "
                        << (data.ghost_cell_data.has_value()
                                ? data.ghost_cell_data->size()
                                : 0_st)
@@ -205,15 +202,11 @@ template <size_t Dim>
 std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
     const GhostZones<Dim>& ghost_zones, const gsl::span<const double> send_data,
     const std::vector<ElementId<Dim>>& element_ids, const Mesh<Dim>& dg_mesh,
-    const std::vector<RdmpTciData>& rdmp_tci_data,
     const TimeStepId& next_time_step_id, const int tci_status,
     const size_t integration_order, const std::vector<bool>& device_faces) {
-  if (send_data.size() != ghost_zones.send_data_size() or
-      rdmp_tci_data.size() != element_ids.size()) {
-    ERROR("Got " << send_data.size() << " values to send and the RDMP data of "
-                 << rdmp_tci_data.size() << " elements but expected "
-                 << ghost_zones.send_data_size() << " values and "
-                 << element_ids.size() << " elements");
+  if (send_data.size() != ghost_zones.send_data_size()) {
+    ERROR("Got " << send_data.size() << " values to send but expected "
+                 << ghost_zones.send_data_size());
   }
   const Mesh<Dim> subcell_mesh = fd::mesh(
       dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
@@ -230,16 +223,9 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
   Parallel::parallel_for_on_node(sending.size(), [&](const size_t m) {
     const size_t f = sending[m];
     const auto& face = faces[f];
-    const RdmpTciData& rdmp = rdmp_tci_data[face.slot];
-    const size_t rdmp_size =
-        rdmp.max_variables_values.size() + rdmp.min_variables_values.size();
-    DataVector ghost_cell_data{face.send_size + rdmp_size};
+    DataVector ghost_cell_data{face.send_size};
     const auto sent = send_data.subspan(face.send_offset, face.send_size);
-    auto end = std::copy(sent.begin(), sent.end(), ghost_cell_data.begin());
-    end = std::copy(rdmp.max_variables_values.begin(),
-                    rdmp.max_variables_values.end(), end);
-    std::copy(rdmp.min_variables_values.begin(),
-              rdmp.min_variables_values.end(), end);
+    std::copy(sent.begin(), sent.end(), ghost_cell_data.begin());
     result[m] = OutgoingBoundaryData<Dim>{
         .receiver = face.neighbor,
         .sender = DirectionalId<Dim>{face.direction_from_neighbor,
@@ -275,15 +261,14 @@ std::vector<OutgoingBoundaryData<Dim>> pack_boundary_data(
       const std::vector<ElementId<DIM(data)>>& element_ids,                 \
       const typename evolution::patches::Tags::BoundaryDataInbox<DIM(       \
           data)>::messages_type& messages,                                  \
-      size_t number_of_rdmp_values, const std::vector<bool>& device_faces); \
+      const std::vector<bool>& device_faces);                               \
   template std::vector<OutgoingBoundaryData<DIM(data)>> pack_boundary_data( \
       const GhostZones<DIM(data)>& ghost_zones,                             \
       gsl::span<const double> send_data,                                    \
       const std::vector<ElementId<DIM(data)>>& element_ids,                 \
-      const Mesh<DIM(data)>& dg_mesh,                                       \
-      const std::vector<RdmpTciData>& rdmp_tci_data,                        \
-      const TimeStepId& next_time_step_id, int tci_status,                  \
-      size_t integration_order, const std::vector<bool>& device_faces);
+      const Mesh<DIM(data)>& dg_mesh, const TimeStepId& next_time_step_id,  \
+      int tci_status, size_t integration_order,                             \
+      const std::vector<bool>& device_faces);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

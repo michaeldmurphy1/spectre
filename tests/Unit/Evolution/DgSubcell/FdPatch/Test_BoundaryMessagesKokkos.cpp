@@ -27,7 +27,6 @@
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
-#include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
@@ -47,7 +46,6 @@
 
 namespace {
 namespace fd_patch = evolution::dg::subcell::fd_patch;
-using evolution::dg::subcell::RdmpTciData;
 using Inbox = evolution::patches::Tags::BoundaryDataInbox<1>;
 template <size_t Dim>
 using Interpolants =
@@ -74,12 +72,6 @@ Kokkos::View<double*> to_device(const HostView& host) {
       Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
           host.data(), host.size()));
   return result;
-}
-
-RdmpTciData make_rdmp(const size_t slot) {
-  const auto value = static_cast<double>(slot);
-  return RdmpTciData{.max_variables_values = {value, value + 1.0},
-                     .min_variables_values = {-value, -value - 1.0}};
 }
 
 // Three periodic blocks in a row, each with two elements, so each element has
@@ -156,9 +148,7 @@ void test_exchange_between_patches() {
     const auto outgoing = fd_patch::pack_boundary_data(
         ghost_zones[patch],
         gsl::span<const double>{host_send_data.data(), host_send_data.size()},
-        patches.element_ids(patch), dg_mesh,
-        std::vector<RdmpTciData>{make_rdmp(0), make_rdmp(1)}, next_time_step_id,
-        3, 2);
+        patches.element_ids(patch), dg_mesh, next_time_step_id, 3, 2);
     REQUIRE(outgoing.size() == 2);
     for (const auto& message : outgoing) {
       CHECK(message.data.volume_mesh == dg_mesh);
@@ -169,18 +159,9 @@ void test_exchange_between_patches() {
       CHECK(message.data.validity_range == next_time_step_id);
       CHECK(message.data.tci_status == 3);
       CHECK(message.data.integration_order == 2);
-      // The sliced data, then the RDMP maxima and minima
-      REQUIRE(message.data.ghost_cell_data->size() ==
-              number_of_variables * ghost_width + 4);
-      const size_t slot = patches.location(message.sender.id()).slot;
-      const DataVector& ghost_cell_data = message.data.ghost_cell_data.value();
-      DataVector rdmp(4);
-      std::copy_n(&ghost_cell_data[number_of_variables * ghost_width], 4,
-                  rdmp.begin());
-      CHECK(rdmp == DataVector{static_cast<double>(slot),
-                               static_cast<double>(slot) + 1.0,
-                               -static_cast<double>(slot),
-                               -static_cast<double>(slot) - 1.0});
+      // Only the sliced data, no RDMP data
+      CHECK(message.data.ghost_cell_data->size() ==
+            number_of_variables * ghost_width);
       const size_t receiver_patch = patches.location(message.receiver).patch;
       CHECK(receiver_patch != patch);
       Inbox::insert_into_inbox(
@@ -201,7 +182,7 @@ void test_exchange_between_patches() {
     fd_patch::unpack_boundary_data(
         gsl::span<double>{host_external_data.data(), host_external_data.size()},
         gsl::span<double>{}, ghost_zones[patch], packaged_data_from_dg[patch],
-        dg_mesh, element_ids, messages, 4);
+        dg_mesh, element_ids, messages);
     const auto padded_vars = fd::device::make_volume_view(
         exec, "padded", 2, number_of_variables, Index<1>{7}, ghost_width);
     ghost_zones[patch].fill_from_patch(exec, padded_vars,
@@ -236,7 +217,7 @@ void test_exchange_between_patches() {
           gsl::span<double>{host_external_data.data(),
                             host_external_data.size()},
           gsl::span<double>{}, ghost_zones[1], packaged_data_from_dg[1],
-          dg_mesh, patches.element_ids(1), messages, 4),
+          dg_mesh, patches.element_ids(1), messages),
       Catch::Matchers::ContainsSubstring("didn't receive data from"));
 
   // The face of the element without messages exchanges its data in device
@@ -258,7 +239,7 @@ void test_exchange_between_patches() {
   fd_patch::unpack_boundary_data(
       gsl::span<double>{host_external_data.data(), host_external_data.size()},
       gsl::span<double>{}, ghost_zones[1], packaged_data_from_dg[1], dg_mesh,
-      patches.element_ids(1), messages, 4, device_faces);
+      patches.element_ids(1), messages, device_faces);
   for (size_t f = 0; f < external_faces.size(); ++f) {
     const auto& face = external_faces[f];
     for (size_t i = 0; i < face.data_size; ++i) {
@@ -270,9 +251,7 @@ void test_exchange_between_patches() {
   const auto outgoing = fd_patch::pack_boundary_data(
       ghost_zones[1],
       gsl::span<const double>{send_data.data(), send_data.size()},
-      patches.element_ids(1), dg_mesh,
-      std::vector<RdmpTciData>{make_rdmp(0), make_rdmp(1)}, next_time_step_id,
-      3, 2, device_faces);
+      patches.element_ids(1), dg_mesh, next_time_step_id, 3, 2, device_faces);
   REQUIRE(outgoing.size() == 1);
   CHECK(outgoing[0].receiver == external_faces[1 - device_face].neighbor);
 }
@@ -340,7 +319,7 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
     data.volume_mesh = dg_mesh;
     data.volume_mesh_ghost_cell_data = dg_mesh;
     data.ghost_cell_data = make_with_random_values<DataVector>(
-        generator, make_not_null(&dist), DataVector(face.data_size + 4));
+        generator, make_not_null(&dist), DataVector(face.data_size));
     data.boundary_correction_data = make_with_random_values<DataVector>(
         generator, make_not_null(&dist), DataVector(mortar_face.data_size));
     data.boundary_correction_mesh =
@@ -363,7 +342,7 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
   fd_patch::unpack_boundary_data(
       gsl::span<double>{ghost_data.data(), ghost_data.size()},
       gsl::span<double>{mortar_data.data(), mortar_data.size()}, ghost_zones,
-      packaged_data_from_dg, dg_mesh, element_ids, messages, 4);
+      packaged_data_from_dg, dg_mesh, element_ids, messages);
   CHECK(ghost_data == expected_ghost_data);
   CHECK(mortar_data == expected_mortar_data);
 
@@ -389,8 +368,8 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
           gsl::span<double>{ghost_data.data(), ghost_data.size()},
           gsl::span<double>{mortar_data.data(), mortar_data.size()},
           ghost_zones, packaged_data_from_dg, dg_mesh, element_ids,
-          wrong_messages, 4),
-      Catch::Matchers::ContainsSubstring("ghost values and 4 RDMP values"));
+          wrong_messages),
+      Catch::Matchers::ContainsSubstring("but got 10 values"));
 
   // A DG neighbor whose mesh has the same number of points but another
   // quadrature, which would be projected with the wrong matrix
@@ -412,7 +391,7 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
           gsl::span<double>{ghost_data.data(), ghost_data.size()},
           gsl::span<double>{mortar_data.data(), mortar_data.size()},
           ghost_zones, packaged_data_from_dg, dg_mesh, element_ids,
-          other_mesh_messages, 4),
+          other_mesh_messages),
       Catch::Matchers::ContainsSubstring("expected ghost data on"));
   auto other_mortar_messages = messages;
   std::get<2>(*find_message(other_mortar_messages)).boundary_correction_mesh =
@@ -422,7 +401,7 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
           gsl::span<double>{ghost_data.data(), ghost_data.size()},
           gsl::span<double>{mortar_data.data(), mortar_data.size()},
           ghost_zones, packaged_data_from_dg, dg_mesh, element_ids,
-          other_mortar_messages, 4),
+          other_mortar_messages),
       Catch::Matchers::ContainsSubstring("expected mortar data on"));
 
   // The data sent to DG neighbors is keyed by the opposite direction
@@ -431,9 +410,7 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
       gsl::span<const double>{
           std::vector<double>(ghost_zones.send_data_size()).data(),
           ghost_zones.send_data_size()},
-      element_ids, dg_mesh,
-      std::vector<RdmpTciData>(element_ids.size(), make_rdmp(0)), time_step_id,
-      0, 1);
+      element_ids, dg_mesh, time_step_id, 0, 1);
   REQUIRE(outgoing.size() == ghost_zones.external_faces().size());
   for (size_t i = 0; i < outgoing.size(); ++i) {
     const auto& external_face = ghost_zones.external_faces()[i];

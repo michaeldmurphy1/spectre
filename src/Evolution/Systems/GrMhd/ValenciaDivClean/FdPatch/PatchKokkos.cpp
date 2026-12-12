@@ -47,7 +47,6 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PalenzuelaEtAl.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PrimitiveFromConservativeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/PrimitiveGhostDataKokkos.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/RdmpTciDataKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/System.hpp"
 #include "Evolution/VariableFixing/FixToAtmosphereOnDeviceKokkos.hpp"
@@ -144,28 +143,26 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
 
   using ghost_tags = subcell::PrimitiveGhostVariables::ghost_variables_tag_list;
-  this->set_patch_elements(
-      patch_ns::FdPatchElements{
-          exec,
-          domain,
-          patch_table,
-          patch,
-          initial_refinement_levels,
-          time,
-          functions_of_time,
-          reconstructor_on_device.ghost_zone_size(),
-          // The time derivative reads the cells of the elements from
-          // `ghost_variables_`, so only the ghost zones are filled
-          {patch_ns::GhostVariablesPart{
-              .number_of_variables =
-                  Variables<ghost_tags>::number_of_independent_components,
-              .variables_per_element =
-                  Variables<ghost_tags>::number_of_independent_components,
-              .fill_interior = false}},
-          number_of_packaged_variables,
-          number_of_packaged_variables,
-          0},
-      number_of_rdmp_values);
+  this->set_patch_elements(patch_ns::FdPatchElements{
+      exec,
+      domain,
+      patch_table,
+      patch,
+      initial_refinement_levels,
+      time,
+      functions_of_time,
+      reconstructor_on_device.ghost_zone_size(),
+      // The time derivative reads the cells of the elements from
+      // `ghost_variables_`, so only the ghost zones are filled
+      {patch_ns::GhostVariablesPart{
+          .number_of_variables =
+              Variables<ghost_tags>::number_of_independent_components,
+          .variables_per_element =
+              Variables<ghost_tags>::number_of_independent_components,
+          .fill_interior = false}},
+      number_of_packaged_variables,
+      number_of_packaged_variables,
+      0});
 
   const size_t number_of_cells =
       patch_elements().subcell_mesh().number_of_grid_points();
@@ -253,7 +250,7 @@ template <typename OrderedListOfPrimitiveRecoverySchemes>
 std::vector<patch_ns::OutgoingBoundaryData<3>>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
-    const EvolvedVariables& evolved_variables,
+    const EvolvedVariables& /*evolved_variables*/,
     const PrimitiveVariables& primitives,
     const CellSpacetimeVariables& /*cell_spacetime_variables*/,
     const FaceSpacetimeVariables& /*face_spacetime_variables*/,
@@ -266,8 +263,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
       exec, make_not_null(&ghost_variables_), primitives);
   if (patch_elements().has_external_faces()) {
     patch_elements().enqueue_boundary_data(exec, {flat(ghost_variables_)});
-    subcell::enqueue_rdmp_tci_data_on_device(
-        exec, evolved_variables, make_not_null(&rdmp_tci_data_buffers_));
   }
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
@@ -280,7 +275,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     return {};
   }
   return patch_elements().boundary_data_to_send(
-      subcell::rdmp_tci_data_from_buffers(rdmp_tci_data_buffers_),
       next_time_step_id, tci_status_sent, integration_order);
 }
 

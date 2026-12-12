@@ -24,7 +24,6 @@
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/GhostZonesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
-#include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
@@ -255,11 +254,10 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const std::vector<Kokkos::View<const double*>>& ghost_variables);
 
   /// The boundary data for the neighbors outside the patch, from the last
-  /// `enqueue_boundary_data()` and the RDMP data of the elements, valid until
-  /// `next_time_step_id` (see `pack_boundary_data`). The execution space
-  /// instance of `enqueue_boundary_data()` must have been fenced since.
+  /// `enqueue_boundary_data()`, valid until `next_time_step_id` (see
+  /// `pack_boundary_data`). The execution space instance of
+  /// `enqueue_boundary_data()` must have been fenced since.
   std::vector<OutgoingBoundaryData<3>> boundary_data_to_send(
-      const std::vector<RdmpTciData>& rdmp_tci_data,
       const TimeStepId& next_time_step_id, int tci_status,
       size_t integration_order) const;
 
@@ -271,10 +269,9 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const;
 
-  /// Fill the ghost zones from the received boundary data, whose ghost data
-  /// ends with `number_of_rdmp_values` RDMP values, and from the outboxes of
-  /// the DG patches that the `device_messages` name, and keep the data from DG
-  /// neighbors in `received_mortar_data()`. Must be called after
+  /// Fill the ghost zones from the received boundary data and from the
+  /// outboxes of the DG patches that the `device_messages` name, and keep the
+  /// data from DG neighbors in `received_mortar_data()`. Must be called after
   /// `fill_ghost_zones()` in each substep. The copies to the device are only
   /// enqueued; their host buffers are reused in the next `receive()`, so the
   /// boundary data of the next substep must be sent (which waits for the
@@ -284,8 +281,7 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
           messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages,
-      size_t number_of_rdmp_values);
+          device_messages);
 
   /// @{
   /// The DG patches of the process with which the patch exchanges the data of

@@ -77,7 +77,7 @@ using HostFaces =
  * 2. Once the device is done, `ghost_data()` holds the ghost variables that
  *    the elements send to their FD neighbors, as
  *    `evolution::dg::subcell::prepare_neighbor_data` sends them on the DG grid
- *    (`subcell::PrimitiveGhostVariables`), followed by the RDMP data.
+ *    (`subcell::PrimitiveGhostVariables`), without the RDMP data.
  * 3. After the neighbors' ghost cells are received (see
  *    `HostFaces::neighbor_is_fd()`), `reconstruct()` copies them to the
  *    device and enqueues reconstructing the neighbors' packaged data on the
@@ -106,7 +106,7 @@ using HostFaces =
  *
  * The elements of DG patches never switch to FD, and their FD neighbors never
  * switch to DG (with `AlwaysUseSubcells`) and don't use the RDMP data of
- * their neighbors, so the RDMP data sent is zero.
+ * their neighbors, so no RDMP data is sent.
  */
 class FdNeighborFaces {
  public:
@@ -149,8 +149,7 @@ class FdNeighborFaces {
   /// `dg_mesh`) of a patch whose faces are in the `face_directions`, whose
   /// neighbors' packaged data is reconstructed with the `reconstructor` and
   /// the `reconstruction_method` (which must be `DimByDim`) and fixed with
-  /// the `fix_to_atmosphere`, as on the host. The ghost data has
-  /// `number_of_rdmp_values` RDMP values. For the faces exchanged in device
+  /// the `fix_to_atmosphere`, as on the host. For the faces exchanged in device
   /// memory, the `patch` publishes the outboxes `dg_ghost_variables` (the
   /// ghost variables of their elements) and `dg_packaged` (their packaged
   /// data), which their FD patches read (see
@@ -159,8 +158,7 @@ class FdNeighborFaces {
       const Kokkos::DefaultExecutionSpace& exec, size_t patch,
       const Mesh<3>& dg_mesh, const std::vector<Element<3>>& elements,
       const std::vector<Direction<3>>& face_directions,
-      const std::vector<Face>& faces, size_t number_of_rdmp_values,
-      const Reconstructor& reconstructor,
+      const std::vector<Face>& faces, const Reconstructor& reconstructor,
       evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method,
       const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere);
 
@@ -205,7 +203,7 @@ class FdNeighborFaces {
   /// the last `gather()`, with the `hll` correction and the
   /// `equation_of_state`. For faces not exchanged in device memory,
   /// `neighbor_data` returns the data that the neighbor of the face with a
-  /// `Face::host_face` sent: its ghost cells followed by its RDMP data (see
+  /// `Face::host_face` sent: its ghost cells (see
   /// `HostFaces::neighbor_data()`), which is copied to the device first. The
   /// other faces read the ghost cells from the outboxes of their FD patches,
   /// whose buffers the `notices` (patch and buffer, see
@@ -305,7 +303,6 @@ class FdNeighborFaces {
   Index<3> subcell_extents_{};
   std::vector<Element<3>> elements_{};
   std::vector<Direction<3>> face_directions_{};
-  size_t number_of_rdmp_values_ = 0;
   size_t ghost_zone_size_ = 0;
   size_t spacetime_reconstruction_degree_ = 0;
   ValenciaDivClean::fd::ReconstructorOnDevice hydro_reconstructor_{};

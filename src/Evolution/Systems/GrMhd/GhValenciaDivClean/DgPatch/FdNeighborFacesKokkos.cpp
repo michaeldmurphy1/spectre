@@ -493,8 +493,7 @@ FdNeighborFaces::FdNeighborFaces(
     const Kokkos::DefaultExecutionSpace& exec, const size_t patch,
     const Mesh<3>& dg_mesh, const std::vector<Element<3>>& elements,
     const std::vector<Direction<3>>& face_directions,
-    const std::vector<Face>& faces, const size_t number_of_rdmp_values,
-    const Reconstructor& reconstructor,
+    const std::vector<Face>& faces, const Reconstructor& reconstructor,
     const evolution::dg::subcell::fd::ReconstructionMethod
         reconstruction_method,
     const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere)
@@ -506,7 +505,6 @@ FdNeighborFaces::FdNeighborFaces(
               .extents()),
       elements_(elements),
       face_directions_(face_directions),
-      number_of_rdmp_values_(number_of_rdmp_values),
       faces_(faces) {
   if (faces_.empty()) {
     return;
@@ -849,10 +847,7 @@ const std::vector<gsl::span<const double>>& FdNeighborFaces::ghost_data() {
     ghost_data_[i] = subcell::PrimitiveGhostVariables::apply(
         primitives, get<gr::Tags::SpacetimeMetric<DataVector, 3>>(evolved),
         get<gh::Tags::Phi<DataVector, 3>>(evolved),
-        get<gh::Tags::Pi<DataVector, 3>>(evolved), number_of_rdmp_values_);
-    std::fill(ghost_data_[i].end() -
-                  static_cast<std::ptrdiff_t>(number_of_rdmp_values_),
-              ghost_data_[i].end(), 0.0);
+        get<gh::Tags::Pi<DataVector, 3>>(evolved), 0);
     ghost_data_by_slot_[host_slots_[i]] = {ghost_data_[i].data(),
                                            ghost_data_[i].size()};
   });
@@ -873,7 +868,7 @@ void FdNeighborFaces::reconstruct(
     build_ghost_cell_reads(exec);
   }
   // The ghost cells of the neighbors whose data isn't exchanged in device
-  // memory, without their RDMP data, into pinned memory, on the PEs of the
+  // memory into pinned memory, on the PEs of the
   // node that are idle
   Parallel::parallel_for_on_node(
       face_directions_.size(), [&](const size_t face) {
@@ -889,13 +884,12 @@ void FdNeighborFaces::reconstruct(
             continue;
           }
           const DataVector& data = neighbor_data(neighbor_face.host_face);
-          if (data.size() != size + number_of_rdmp_values_) {
+          if (data.size() != size) {
             ERROR("Got " << data.size()
                          << " values from the FD neighbor of element "
                          << elements_[neighbor_face.slot].id()
                          << " in direction " << face_directions_[face]
-                         << " instead of " << size << " ghost values and "
-                         << number_of_rdmp_values_ << " RDMP values");
+                         << " instead of " << size << " ghost values");
           }
           std::copy_n(data.begin(), size,
                       &in_direction.host_ghost_cells(k * size));

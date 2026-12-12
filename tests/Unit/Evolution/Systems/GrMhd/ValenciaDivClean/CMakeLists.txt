@@ -55,7 +55,6 @@ if (SPECTRE_KOKKOS)
     FiniteDifference/Test_FaceViewsKokkos.cpp
     Subcell/Test_ComputeFluxesKokkos.cpp
     Subcell/Test_PrimitiveGhostDataKokkos.cpp
-    Subcell/Test_RdmpTciDataKokkos.cpp
     Subcell/Test_TimeDerivativeKokkos.cpp
     Test_ConservativeFromPrimitiveKokkos.cpp
     Test_FixConservativesKokkos.cpp

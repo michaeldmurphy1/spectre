@@ -115,6 +115,8 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
   }
   std::vector<std::vector<size_t>> rows(number_of_directions);
   std::vector<std::vector<size_t>> matrix_offsets(number_of_directions);
+  std::vector<std::vector<size_t>> raw_slots(number_of_directions);
+  std::vector<std::vector<size_t>> raw_offsets(number_of_directions);
   size_t matrix_size = 0;
   interpolated_data_ = interpolated_faces.device_neighbor_data();
   for (const InterpolatingFace& face : interpolating_) {
@@ -123,17 +125,30 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
                              << " isn't one of the " << number_of_directions
                              << " directions of the patch");
     }
+    if (face.interpolated >= interpolated_faces.size()) {
+      ERROR("The face " << face.id << " is the interpolated face "
+                        << face.interpolated << " of only "
+                        << interpolated_faces.size());
+    }
+    interpolated_blocks_.emplace_back(
+        interpolated_faces.data_offset(face.interpolated),
+        interpolated_faces.data_size(face.interpolated));
+    read_patches_.push_back(face.neighbor_patch);
+    if (face.neighbor_interpolates) {
+      // The neighbor interpolates the face's data itself
+      const size_t size = face_points_[face.face] * number_of_components_;
+      outbox_.faces.emplace(face.id, std::pair{outbox_size, size});
+      raw_slots[face.face].push_back(face.slot);
+      raw_offsets[face.face].push_back(outbox_size);
+      outbox_size += size;
+      continue;
+    }
     if (face.to_neighbor.columns() != face_points_[face.face] or
         face.to_neighbor.rows() != face.neighbor_points.size()) {
       ERROR("The matrix of the face "
             << face.id << " is " << face.to_neighbor.rows() << "x"
             << face.to_neighbor.columns() << " instead of "
             << face.neighbor_points.size() << "x" << face_points_[face.face]);
-    }
-    if (face.interpolated >= interpolated_faces.size()) {
-      ERROR("The face " << face.id << " is the interpolated face "
-                        << face.interpolated << " of only "
-                        << interpolated_faces.size());
     }
     const size_t size = face.neighbor_points.size() * number_of_components_;
     outbox_.faces.emplace(face.id, std::pair{outbox_size, size});
@@ -144,10 +159,13 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
     matrix_offsets[face.face].push_back(matrix_size);
     outbox_size += size;
     matrix_size += face.to_neighbor.rows() * face.to_neighbor.columns();
-    interpolated_blocks_.emplace_back(
-        interpolated_faces.data_offset(face.interpolated),
-        interpolated_faces.data_size(face.interpolated));
-    read_patches_.push_back(face.neighbor_patch);
+  }
+  raw_in_direction_.resize(number_of_directions);
+  for (size_t face = 0; face < number_of_directions; ++face) {
+    raw_in_direction_[face].slots = to_device(
+        exec, raw_slots[face], "DG patch non-conforming faces with raw data");
+    raw_in_direction_[face].offsets = to_device(
+        exec, raw_offsets[face], "DG patch non-conforming faces with raw data");
   }
   interpolating_in_direction_.resize(number_of_directions);
   for (size_t face = 0; face < number_of_directions; ++face) {
@@ -172,6 +190,9 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
       Kokkos::create_mirror(Kokkos::HostSpace{}, matrices_);
   size_t matrix_offset = 0;
   for (const InterpolatingFace& face : interpolating_) {
+    if (face.neighbor_interpolates) {
+      continue;
+    }
     const Matrix& matrix = face.to_neighbor;
     for (size_t column = 0; column < matrix.columns(); ++column) {
       for (size_t row = 0; row < matrix.rows(); ++row) {
@@ -212,14 +233,18 @@ void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
   for (size_t face = 0; face < face_points_.size(); ++face) {
     const ConstView& batch = batches[face];
     const size_t number_of_points = face_points_[face];
-    // The faces with several neighbors: their data, as it is
-    if (const InDirection& averaging = averaging_in_direction_[face];
-        averaging.slots.extent(0) > 0) {
-      const auto slots = averaging.slots;
-      const auto offsets = averaging.offsets;
+    // The faces with several neighbors, and those whose neighbor interpolates
+    // their data itself: their data, as it is
+    for (const InDirection* const raw :
+         {&averaging_in_direction_[face], &raw_in_direction_[face]}) {
+      if (raw->slots.extent(0) == 0) {
+        continue;
+      }
+      const auto slots = raw->slots;
+      const auto offsets = raw->offsets;
       const size_t size = number_of_points * number_of_components;
       Kokkos::parallel_for(
-          "dg_patch::DeviceNonconformingFaces::write_averaging",
+          "dg_patch::DeviceNonconformingFaces::write_raw",
           Kokkos::RangePolicy<>(exec, 0, slots.extent(0) * size),
           KOKKOS_LAMBDA(const size_t index) {
             const size_t i = index % size;
@@ -427,7 +452,7 @@ void DeviceNonconformingFaces::apply(const Kokkos::DefaultExecutionSpace& exec,
   const size_t number_of_points = face_points_[direction];
   const size_t number_of_components = number_of_components_;
   // A thread for each point, component and face, summing the values at the
-  // point as `HostFaces::receive()` does, starting from zero
+  // point as an element's `receive_boundary_data` does, starting from zero
   Kokkos::parallel_for(
       "dg_patch::DeviceNonconformingFaces::apply",
       Kokkos::RangePolicy<>(

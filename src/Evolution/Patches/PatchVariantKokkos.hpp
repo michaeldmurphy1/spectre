@@ -50,8 +50,6 @@ class PatchVariant {
   using ElementVariables = typename FirstPatch::ElementVariables;
   using device_observable_sources =
       typename FirstPatch::device_observable_sources;
-  /// The TCI status that the elements send to their neighbors
-  static constexpr int tci_status_sent = FirstPatch::tci_status_sent;
 
   static_assert((... and
                  std::is_same_v<typename Patches::state_tags, state_tags>),
@@ -64,8 +62,6 @@ class PatchVariant {
                  std::is_same_v<typename Patches::device_observable_sources,
                                 device_observable_sources>),
                 "All patches must have the same sources of observables.");
-  static_assert((... and (Patches::tci_status_sent == tci_status_sent)),
-                "All patches must send the same TCI status.");
 
   PatchVariant() = default;
   PatchVariant(const PatchVariant&) = delete;

@@ -22,13 +22,12 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingAndFdFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
-#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Evolution/Patches/TagsKokkos.hpp"
@@ -95,15 +94,12 @@ using System = patches::System;
  * 1. `prepare_send()`: update the geometry to the time of the substep,
  *    compute the volume terms of the time derivative
  *    (`VolumeTermsOnDevice`) and the packaged data on all faces
- *    (`package_data_on_faces_on_device`), and copy the packaged data of the
- *    faces processed on the host (see
- *    `evolution::dg::dg_patch::DgPatchElements`) to the host, which packs it
- *    into the boundary data for the neighbors (`HostFaces`);
- * 2. `receive()`: store the neighbors' boundary data on the host;
- * 3. `compute_time_derivative()`: compute the boundary corrections, on the
- *    device for faces with neighbors in the patch and on the host for the
- *    other faces, lift them into the volume terms and record the time
- *    derivative in the history;
+ *    (`package_data_on_faces_on_device`), and write the data of the faces
+ *    with neighbors in other patches into the patch's outboxes (see below);
+ * 2. `receive()`: store the notices of the neighbor patches;
+ * 3. `compute_time_derivative()`: compute the boundary corrections on all
+ *    faces from the neighbors' data, lift them into the volume terms and
+ *    record the time derivative in the history;
  * 4. `update_variables()`: update the evolved variables, then fix the
  *    conserved variables and recover the primitive variables, fix them to the
  *    atmosphere, limit the Lorentz factor and recompute the conserved
@@ -117,16 +113,16 @@ using System = patches::System;
  * `ComputeTimeDerivative`).
  *
  * Elements next to FD elements (of FD patches) exchange their data with them
- * through the host, as DG elements do: they send their ghost variables, and
- * the neighbors' packaged data on the faces is reconstructed on the device
- * from the neighbors' ghost cells with the FD `reconstructor` (see
- * `FdNeighborFaces`).
+ * as DG elements do: they send their ghost variables, and the neighbors'
+ * packaged data on the faces is reconstructed from the neighbors' ghost cells
+ * with the FD `reconstructor` (see `FdNeighborFaces`).
  *
- * The faces with neighbors in other patches of this process exchange their
- * data with them in device memory instead of through the host: conforming
- * faces between DG patches (`evolution::dg::dg_patch::DeviceFaceExchange`),
- * faces with FD neighbors (`FdNeighborFaces`), and the faces of
- * non-conforming interfaces
+ * All faces with neighbors in other patches (or with neighbors in the patch
+ * that need projections) exchange their data with them in device memory
+ * (copied between processes, see `evolution::patches::RemoteOutboxes`):
+ * conforming faces between DG patches, including h-refined ones
+ * (`evolution::dg::dg_patch::DeviceFaceExchange`), faces with FD neighbors
+ * (`FdNeighborFaces`), and the faces of non-conforming interfaces
  * (`evolution::dg::dg_patch::DeviceNonconformingFaces`).
  *
  * The state and the operations are split as for FD patches (see
@@ -150,8 +146,6 @@ class Patch {
   using EvolvedVariables = typename evolved_variables_tag::type;
   using PrimitiveVariables = typename primitive_variables_tag::type;
   /// @}
-  using BoundaryMessages =
-      typename evolution::patches::Tags::BoundaryDataInbox<3>::messages_type;
   /// Host copies of the variables of an element on the DG grid, as for FD
   /// patches (see `patches::element_variables_tags`)
   using ElementVariables =
@@ -172,8 +166,8 @@ class Patch {
    * \brief Set up the operations of the patch `patch` of `patch_table`.
    *
    * This sets up the `patch_elements()` (with the geometry at the `time`), the
-   * faces processed on the host (with the initial meshes of the neighbors,
-   * from the `initial_extents` and the `quadrature`), and the time
+   * faces with FD and non-conforming neighbors (with the initial meshes of the
+   * neighbors, from the `initial_extents` and the `quadrature`), and the time
    * derivative. The `damping_functions` are those of \f$\gamma_0\f$,
    * \f$\gamma_1\f$ and \f$\gamma_2\f$, and the `gauge` is the gauge
    * condition (`std::nullopt` for the harmonic gauge, see
@@ -237,38 +231,30 @@ class Patch {
 
   /*!
    * \brief Compute the volume terms of the substep `time_step_id` and the
-   * packaged data on the faces, and return the boundary data for the
-   * neighbors outside the patch (and for the faces in the patch that are
-   * processed on the host), valid until `next_time_step_id`.
+   * packaged data on the faces, and write the data of the faces into the
+   * patch's outboxes for the neighbor patches. (`next_time_step_id` gives
+   * whether the substep completes a step.)
    *
-   * \details The `integration_order` is that of the time stepper history, and
-   * the `functions_of_time` are those of the maps and the damping functions.
-   * Waits for the device once, after which it reports failures of the last
-   * substep (see `check_last_step()`).
+   * \details The `functions_of_time` are those of the maps and the damping
+   * functions. Waits for the device once, after which it reports failures of
+   * the last substep (see `check_last_step()`).
    */
-  std::vector<evolution::patches::OutgoingBoundaryData<3>> prepare_send(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const EvolvedVariables& evolved_variables,
-      const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
-      const TimeStepId& next_time_step_id, size_t integration_order,
-      const domain::FunctionsOfTimeMap& functions_of_time);
-
-  /// The TCI status that the elements send to their neighbors: 0, as DG
-  /// elements that can't use FD
-  static constexpr int tci_status_sent = 0;
+  void prepare_send(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives,
+                    const TimeStepId& time_step_id,
+                    const TimeStepId& next_time_step_id,
+                    const domain::FunctionsOfTimeMap& functions_of_time);
 
   /// @{
-  /// Whether `messages` hold all the boundary data of the substep, and the
-  /// `device_messages` the notices of all patches that exchange data with the
-  /// patch in device memory, and store them (see
-  /// `evolution::dg::dg_patch::HostFaces` and
+  /// Whether the `device_messages` hold the notices of all patches that
+  /// exchange data with the patch in device memory, and store them (see
   /// `evolution::dg::dg_patch::DeviceFaceExchange`)
   bool received_all(
-      const BoundaryMessages& messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const;
   void receive(
-      const Kokkos::DefaultExecutionSpace& exec, BoundaryMessages messages,
+      const Kokkos::DefaultExecutionSpace& exec,
       evolution::patches::Tags::DeviceDataInbox::messages_type device_messages);
   /// @}
 
@@ -443,10 +429,12 @@ class Patch {
   shell_filter_geometry() const;
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
-  HostFaces host_faces_{};
-  // The host faces whose neighbor's data the device interpolates to their
-  // points, and that interpolation
-  std::vector<size_t> interpolated_host_faces_{};
+  // The faces with FD and non-conforming neighbors
+  evolution::dg::dg_patch::NonconformingAndFdFaces
+      nonconforming_and_fd_faces_{};
+  // Those whose neighbor's data they interpolate to their points, and that
+  // interpolation
+  std::vector<size_t> interpolating_faces_{};
   evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
   // The faces of non-conforming interfaces whose data is exchanged with
   // other patches in device memory
@@ -454,7 +442,7 @@ class Patch {
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
-  // The faces with FD neighbors, whose data the host exchanges with them
+  // The faces with FD neighbors
   FdNeighborFaces fd_neighbor_faces_{};
   // The exchange of faces with other patches in device memory, the buffer of
   // the last `prepare_send()` and the notices of the last `receive()`
@@ -497,37 +485,22 @@ class Patch {
   std::vector<PatchVariables<packaged_data_tags>> exterior_data_{};
   std::vector<PatchVariables<subcell::evolved_tags_on_device>> corrections_{};
   std::vector<Kokkos::View<bool*>> use_hydro_speeds_{};
-  // For each face direction, the packaged data and the boundary corrections
-  // of the faces processed on the host in it (see
-  // `DgPatchElements::host_faces_in_direction`), in pinned host memory that
-  // the device writes and reads directly
-  using PinnedSpace = Kokkos::SharedHostPinnedSpace;
-  std::vector<PatchVariables<packaged_data_tags, PinnedSpace>>
-      host_packaged_data_{};
-  std::vector<PatchVariables<subcell::evolved_tags_on_device, PinnedSpace>>
-      host_corrections_{};
-  // For each face direction, the neighbors' packaged data at the points of
-  // the faces processed on the host whose boundary corrections the device
-  // computes (see `HostFaces::corrections_from_exterior`), in pinned memory
-  std::vector<PatchVariables<packaged_data_tags, PinnedSpace>> host_exterior_{};
-  // For each face direction, the faces whose boundary terms the device
-  // computes: those with neighbors in the patch and the faces processed on
-  // the host whose corrections follow from the neighbors' data on the face
+  // For each face direction, the faces whose boundary terms are computed at
+  // the points of the faces: those with neighbors at the same points, with
+  // FD or non-conforming neighbors, and the exchanged faces whose data isn't
+  // projected
   std::vector<Kokkos::View<bool*>> boundary_terms_at_face_points_{};
-  // Faces in one direction with the same mortar onto which their data is
-  // projected, whose boundary corrections the device computes on the mortar:
-  // faces processed on the host (see `HostFaces::corrections_on_mortar`) or
-  // exchanged faces (see `DgPatchElements::exchanged_faces()`), their indices
-  // there and slots, the meshes, the projections, the neighbors' data on the
-  // mortars (for faces processed on the host in pinned memory, and on the
-  // device), and the data and corrections on the faces and mortars. The
-  // packaged data on the mortars is that of the last `prepare_send()`. The
-  // corrections of a mortar that covers part of its face (h refinement) add
-  // up with those of the other mortars of the face (`adds_corrections`).
+  // Exchanged faces in one direction with the same mortar onto which their
+  // data is projected (see `DgPatchElements::exchanged_faces()`), whose
+  // boundary corrections are computed on the mortar: their indices there and
+  // slots, the meshes, the projections, the neighbors' data on the mortars,
+  // and the data and corrections on the faces and mortars. The packaged data
+  // on the mortars is that of the last `prepare_send()`. The corrections of a
+  // mortar that covers part of its face (h refinement) add up with those of
+  // the other mortars of the face (`adds_corrections`).
   using MortarSize = std::array<Spectral::SegmentSize, 2>;
   struct MortarFaces {
     size_t face = 0;
-    bool exchanged = false;
     Mesh<2> face_mesh{};
     Mesh<2> mortar_mesh{};
     MortarSize mortar_size{};
@@ -537,7 +510,6 @@ class Patch {
     Kokkos::View<size_t*> slots{};
     DeviceMatrixStages to_mortar{};
     DeviceMatrixStages from_mortar{};
-    PatchVariables<packaged_data_tags, PinnedSpace> host_exterior{};
     PatchVariables<packaged_data_tags> exterior{};
     PatchVariables<packaged_data_tags> packaged_on_face{};
     PatchVariables<packaged_data_tags> packaged_on_mortar{};
@@ -552,12 +524,6 @@ class Patch {
   // mortars of the `mortar_faces_` (see `DeviceFaceExchange`)
   std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>
   exchange_batches() const;
-  // The packaged data and corrections of each face processed on the host (in
-  // the order of `DgPatchElements::host_faces()`), referring to the pinned
-  // batches. The packaged data is that of the last `prepare_send()`.
-  std::vector<typename HostFaces::PackagedData> host_face_packaged_data_{};
-  std::vector<typename HostFaces::Corrections> host_face_corrections_{};
-  std::vector<typename HostFaces::PackagedData> host_face_exterior_{};
   PatchVariables<subcell::fixing_metric_tags> fixing_metric_{};
   // The time derivative in the latest record of the history, for the element
   // boxes

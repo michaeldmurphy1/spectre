@@ -228,7 +228,7 @@ Variables<host_inertial_cell_tags> FdPatchElements::host_inertial_cell_geometry(
   } else {
     // The grid coordinates and the logical to grid Jacobians, since the grid
     // to inertial map is the identity
-    PatchVariables<host_inertial_cell_tags, Kokkos::HostSpace> host_cells{
+    const PatchVariables<host_inertial_cell_tags, Kokkos::HostSpace> host_cells{
         logical_to_grid_.host_cells.view()};
     set_data_ref_to_element(make_not_null(&result), host_cells, slot);
   }
@@ -316,8 +316,6 @@ void FdPatchElements::enqueue_boundary_data(
 }
 
 bool FdPatchElements::received_all(
-    const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-    /*messages*/,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) const {
   return device_messages.size() >= device_neighbor_patches_.size();
@@ -405,15 +403,8 @@ void FdPatchElements::build_device_reads(
 
 void FdPatchElements::receive(
     const Kokkos::DefaultExecutionSpace& exec,
-    const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-        messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) {
-  if (not messages.empty()) {
-    ERROR("FD patch " << patch() << " got " << messages.size()
-                      << " boundary data messages, but FD patches exchange "
-                         "all data in device memory");
-  }
   if (not has_external_faces()) {
     return;
   }

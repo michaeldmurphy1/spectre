@@ -81,7 +81,7 @@ class Received {
   // Runs `function` on the entry of the reader and writer under the lock
   template <typename Function>
   void with_entry(const size_t reader, const size_t writer,
-                  Function&& function) {
+                  const Function& function) {
     const std::scoped_lock lock{mutex_};
     if (not finalize_hook_pushed_) {
       // The device memory must be freed before Kokkos is finalized
@@ -145,7 +145,7 @@ RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
       const DirectionalId<3>& key = keys[o][k];
       const auto add_reader = [&](const ElementId<3>& reader_element) {
         const size_t reader = patch_table.location(reader_element).patch;
-        if (not is_remote(reader, patch)) {
+        if (not is_remote(patch, reader)) {
           return;
         }
         auto& reader_blocks = blocks_of_readers[reader];
@@ -244,7 +244,7 @@ void RemoteOutboxes::enqueue(const Kokkos::DefaultExecutionSpace& exec,
     return;
   }
   const Kokkos::Profiling::ScopedRegion region{"RemoteOutboxes::enqueue"};
-  for (Reader& reader : reader_data_) {
+  for (const Reader& reader : reader_data_) {
     for (const Reads& reads : reader.reads) {
       reads.copies.apply(exec, reader.buffer, gsl::at(reads.buffers, buffer));
     }
@@ -262,8 +262,9 @@ std::vector<std::pair<size_t, RemoteData>> RemoteOutboxes::data() {
       data.layout = reader.layout;
       reader.layout_sent = true;
     }
-    data.data.assign(reader.host_buffer.data(),
-                     reader.host_buffer.data() + reader.host_buffer.size());
+    const gsl::span<const double> values{reader.host_buffer.data(),
+                                         reader.host_buffer.size()};
+    data.data.assign(values.begin(), values.end());
   }
   return result;
 }
@@ -293,6 +294,12 @@ std::pair<size_t, size_t> receive_remote_data(
         set_remote_device_outbox(reader, writer, layout.name,
                                  std::move(outbox));
       }
+    }
+    if (entry.buffer.empty() and not data.data.empty()) {
+      ERROR("The patch " << reader << " got data of the remote patch " << writer
+                         << " without its layout, which the "
+                            "first data after the patch was "
+                            "built has");
     }
     if (entry.buffer.size() != data.data.size()) {
       ERROR("The patch " << reader << " got " << data.data.size()

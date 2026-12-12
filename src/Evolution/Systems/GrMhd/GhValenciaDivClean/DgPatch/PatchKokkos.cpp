@@ -25,7 +25,6 @@
 #include "Evolution/DgSubcell/Mesh.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -185,29 +184,31 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
 
   // The faces
-  std::vector<std::pair<size_t, Direction<3>>> host_faces{};
-  for (const auto& [slot, face] : patch_elements_.host_faces()) {
-    host_faces.emplace_back(slot, patch_elements_.face_directions()[face]);
+  std::vector<std::pair<size_t, Direction<3>>> nonconforming_and_fd_faces{};
+  for (const auto& [slot, face] :
+       patch_elements_.nonconforming_and_fd_faces()) {
+    nonconforming_and_fd_faces.emplace_back(
+        slot, patch_elements_.face_directions()[face]);
   }
-  // The neighbors' data of the faces with non-conforming neighbors that the
-  // faces interpolate to their points is interpolated on the device, and the
-  // faces with FD neighbors, or of non-conforming interfaces, exchange their
-  // data with them in device memory
-  host_faces_ = HostFaces{domain,
-                          patch_table,
-                          patch_elements_.elements(),
-                          mesh,
-                          host_faces,
-                          initial_refinement_levels,
-                          initial_extents,
-                          quadrature,
-                          true};
+  // The faces with FD and non-conforming neighbors, which exchange their data
+  // with them in device memory and reconstruct or interpolate it there
+  nonconforming_and_fd_faces_ =
+      evolution::dg::dg_patch::NonconformingAndFdFaces{
+          domain,
+          patch_table,
+          patch_elements_.elements(),
+          mesh,
+          nonconforming_and_fd_faces,
+          initial_refinement_levels,
+          initial_extents,
+          quadrature};
   // The faces with FD neighbors
   {
     std::vector<FdNeighborFaces::Face> fd_neighbor_faces{};
-    for (size_t f = 0; f < host_faces_.size(); ++f) {
-      if (host_faces_.neighbor_is_fd(f)) {
-        const auto [slot, face] = patch_elements_.host_faces()[f];
+    for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
+      if (nonconforming_and_fd_faces_.neighbor_is_fd(f)) {
+        const auto [slot, face] =
+            patch_elements_.nonconforming_and_fd_faces()[f];
         const Element<3>& element = patch_elements_.elements()[slot];
         const Direction<3>& direction = patch_elements_.face_directions()[face];
         const auto& neighbors = element.neighbors().at(direction);
@@ -234,19 +235,20 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   {
     std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face>
         interpolated{};
-    for (size_t f = 0; f < host_faces_.size(); ++f) {
-      if (host_faces_.interpolated_on_device(f)) {
-        interpolated_host_faces_.push_back(f);
+    for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
+      if (nonconforming_and_fd_faces_.interpolates_neighbor(f)) {
+        interpolating_faces_.push_back(f);
         interpolated.push_back(
-            {.direction = patch_elements_.host_faces()[f].second,
-             .slot = patch_elements_.host_faces()[f].first,
-             .matrix = host_faces_.interpolation_matrix(f)});
+            {.direction =
+                 patch_elements_.nonconforming_and_fd_faces()[f].second,
+             .slot = patch_elements_.nonconforming_and_fd_faces()[f].first,
+             .matrix = nonconforming_and_fd_faces_.interpolation_matrix(f)});
       }
     }
     if (not interpolated.empty()) {
       interpolated_faces_ = evolution::dg::dg_patch::DeviceInterpolatedFaces{
           exec, interpolated, patch_elements_.face_directions().size(),
-          HostFaces::PackagedData::number_of_independent_components};
+          Variables<packaged_data_tags>::number_of_independent_components};
     }
   }
   // The faces of non-conforming interfaces exchanged in device memory
@@ -255,12 +257,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         evolution::dg::dg_patch::DeviceNonconformingFaces;
     std::vector<NonconformingFaces::InterpolatingFace> interpolating{};
     std::vector<NonconformingFaces::AveragingFace> averaging{};
-    for (size_t f = 0; f < host_faces_.size(); ++f) {
-      if (not host_faces_.exchanged_on_device(f) or
-          host_faces_.neighbor_is_fd(f)) {
+    for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
+      if (nonconforming_and_fd_faces_.neighbor_is_fd(f)) {
         continue;
       }
-      const auto [slot, face] = patch_elements_.host_faces()[f];
+      const auto [slot, face] = patch_elements_.nonconforming_and_fd_faces()[f];
       const Element<3>& element = patch_elements_.elements()[slot];
       const Direction<3>& direction = patch_elements_.face_directions()[face];
       const auto& neighbors = element.neighbors().at(direction);
@@ -271,7 +272,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                               direction.opposite()),
                                           neighbor}};
       };
-      if (host_faces_.averages_neighbors(f)) {
+      if (nonconforming_and_fd_faces_.averages_neighbors(f)) {
         auto& averaging_face =
             averaging.emplace_back(NonconformingFaces::AveragingFace{
                 .face = face,
@@ -291,10 +292,12 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
             .neighbor_patch = neighbor_patch,
             .neighbor = neighbor_id,
             .interpolated = static_cast<size_t>(
-                std::distance(interpolated_host_faces_.begin(),
-                              std::ranges::find(interpolated_host_faces_, f))),
-            .to_neighbor = host_faces_.matrix_to_neighbor(f),
-            .neighbor_points = host_faces_.neighbor_points(f)});
+                std::distance(interpolating_faces_.begin(),
+                              std::ranges::find(interpolating_faces_, f))),
+            .to_neighbor = nonconforming_and_fd_faces_.matrix_to_neighbor(f),
+            .neighbor_points = nonconforming_and_fd_faces_.neighbor_points(f),
+            .neighbor_interpolates =
+                nonconforming_and_fd_faces_.neighbor_interpolates(f)});
       }
     }
     std::vector<size_t> face_points{};
@@ -306,7 +309,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         exec,
         patch,
         face_points,
-        HostFaces::PackagedData::number_of_independent_components,
+        Variables<packaged_data_tags>::number_of_independent_components,
         std::move(interpolating),
         std::move(averaging),
         interpolated_faces_};
@@ -333,9 +336,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     boundary_faces_ =
         BoundaryFaces{exec, patch_elements_, std::move(boundary_conditions)};
   }
-  host_face_packaged_data_.resize(host_faces.size());
-  host_face_corrections_.resize(host_faces.size());
-  host_face_exterior_.resize(host_faces.size());
   const auto& face_directions = patch_elements_.face_directions();
   for (size_t face = 0; face < face_directions.size(); ++face) {
     const size_t number_of_face_points =
@@ -348,7 +348,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                 number_of_elements);
     corrections_.emplace_back(exec, number_of_face_points, number_of_elements);
     use_hydro_speeds_.emplace_back();
-    const auto& in_direction = patch_elements_.host_faces_in_direction(face);
+    const auto& in_direction =
+        patch_elements_.nonconforming_and_fd_faces_in_direction(face);
     // The faces whose boundary terms are computed at the points of the faces
     auto& at_face_points = boundary_terms_at_face_points_.emplace_back(
         Kokkos::view_alloc(exec, "DG patch boundary terms at face points"),
@@ -361,10 +362,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       Kokkos::deep_copy(exec, host_at_face_points,
                         patch_elements_.gathered_faces(face).is_gathered);
       exec.fence("DG patch boundary terms at face points");
-      for (const size_t f : in_direction.host_faces) {
-        if (host_faces_.corrections_from_exterior(f)) {
-          host_at_face_points(patch_elements_.host_faces()[f].first) = true;
-        }
+      // The neighbors' data of the faces with FD and non-conforming
+      // neighbors is at the points of the faces
+      for (const size_t f : in_direction.faces) {
+        host_at_face_points(
+            patch_elements_.nonconforming_and_fd_faces()[f].first) = true;
       }
       for (const auto& exchanged : patch_elements_.exchanged_faces()) {
         if (exchanged.face == face and not exchanged.projected) {
@@ -374,40 +376,18 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       Kokkos::deep_copy(exec, at_face_points, host_at_face_points);
       exec.fence("DG patch boundary terms at face points");
     }
-    if (in_direction.host_faces.empty()) {
-      host_packaged_data_.emplace_back();
-      host_corrections_.emplace_back();
-      host_exterior_.emplace_back();
-      continue;
-    }
-    auto& packaged = host_packaged_data_.emplace_back(
-        exec, number_of_face_points, in_direction.host_faces.size());
-    auto& corrections = host_corrections_.emplace_back(
-        exec, number_of_face_points, in_direction.host_faces.size());
-    auto& exterior = host_exterior_.emplace_back(
-        exec, number_of_face_points, in_direction.host_faces.size());
-    for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
-      const size_t f = in_direction.host_faces[k];
-      set_data_ref_to_element(make_not_null(&host_face_packaged_data_[f]),
-                              packaged, k);
-      set_data_ref_to_element(make_not_null(&host_face_corrections_[f]),
-                              corrections, k);
-      set_data_ref_to_element(make_not_null(&host_face_exterior_[f]), exterior,
-                              k);
-    }
   }
 
-  // The faces whose corrections the device computes on their mortars,
-  // grouped by direction and mortar: those processed on the host and the
-  // exchanged faces whose data is projected
+  // The exchanged faces whose data is projected onto their mortars, whose
+  // corrections the device computes on the mortars, grouped by direction and
+  // mortar
   const auto add_mortar_face =
-      [this](const bool exchanged, const size_t index, const size_t face,
-             const size_t slot, const Mesh<2>& face_mesh,
-             const Mesh<2>& mortar_mesh, const MortarSize& mortar_size) {
+      [this](const size_t index, const size_t face, const size_t slot,
+             const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+             const MortarSize& mortar_size) {
         auto group =
             std::ranges::find_if(mortar_faces_, [&](const MortarFaces& faces) {
-              return faces.exchanged == exchanged and faces.face == face and
-                     faces.mortar_mesh == mortar_mesh and
+              return faces.face == face and faces.mortar_mesh == mortar_mesh and
                      faces.mortar_size == mortar_size;
             });
         if (group == mortar_faces_.end()) {
@@ -416,7 +396,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           group = mortar_faces_.insert(
               mortar_faces_.end(),
               MortarFaces{.face = face,
-                          .exchanged = exchanged,
                           .face_mesh = face_mesh,
                           .mortar_mesh = mortar_mesh,
                           .mortar_size = mortar_size,
@@ -428,14 +407,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         group->faces.push_back(index);
         group->host_slots.push_back(slot);
       };
-  for (size_t f = 0; f < host_faces.size(); ++f) {
-    if (host_faces_.corrections_on_mortar(f)) {
-      add_mortar_face(false, f, patch_elements_.host_faces()[f].second,
-                      patch_elements_.host_faces()[f].first,
-                      host_faces_.face_mesh(f), host_faces_.mortar_mesh(f),
-                      host_faces_.mortar_size(f));
-    }
-  }
   const auto& exchanged_faces = patch_elements_.exchanged_faces();
   // The slots of the faces with several mortars in each direction, whose
   // corrections are the sum of those of their mortars
@@ -444,7 +415,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const auto& exchanged = exchanged_faces[k];
     if (exchanged.projected) {
       add_mortar_face(
-          true, k, exchanged.face, exchanged.slot,
+          k, exchanged.face, exchanged.slot,
           mesh.on_interface(face_directions[exchanged.face].dimension()),
           exchanged.mortar_mesh, exchanged.mortar_size);
     }
@@ -497,18 +468,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         exec, mortar_points, number_of_faces};
     faces.corrections_on_face = PatchVariables<subcell::evolved_tags_on_device>{
         exec, face_points, number_of_faces};
-    if (faces.exchanged) {
-      for (size_t j = 0; j < number_of_faces; ++j) {
-        exchange_batches[faces.faces[j]] = {face_directions.size() + g, j};
-      }
-    } else {
-      faces.host_exterior = PatchVariables<packaged_data_tags, PinnedSpace>{
-          exec, mortar_points, number_of_faces};
-      for (size_t j = 0; j < number_of_faces; ++j) {
-        set_data_ref_to_element(
-            make_not_null(&host_face_exterior_[faces.faces[j]]),
-            faces.host_exterior, j);
-      }
+    for (size_t j = 0; j < number_of_faces; ++j) {
+      exchange_batches[faces.faces[j]] = {face_directions.size() + g, j};
     }
   }
   // Each side sends its data on the mortar and receives the neighbor's there,
@@ -548,9 +509,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
                                      << " elements, but the patch has "
                                      << number_of_elements);
   }
-  PatchVariables<patches::initial_data_tags, Kokkos::HostSpace> host_batch{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_points,
-      number_of_elements};
+  const PatchVariables<patches::initial_data_tags, Kokkos::HostSpace>
+      host_batch{Kokkos::DefaultHostExecutionSpace{}, number_of_points,
+                 number_of_elements};
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<patches::initial_data_tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, slot);
@@ -772,12 +733,11 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<evolution::patches::OutgoingBoundaryData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
     const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
-    const TimeStepId& next_time_step_id, const size_t integration_order,
+    const TimeStepId& next_time_step_id,
     const domain::FunctionsOfTimeMap& functions_of_time) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::prepare_send"};
@@ -845,14 +805,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
         volume_terms_, inverse_jacobian, mesh_velocity,
         boundary_correction_->valencia_correction(),
         fixing_.equation_of_state());
-    // Only the faces processed on the host, which the device writes into
-    // pinned host memory
-    const auto& in_direction = patch_elements_.host_faces_in_direction(face);
-    if (not in_direction.host_faces.empty()) {
-      evolution::dg::dg_patch::gather_elements(
-          exec, host_packaged_data_[face].view(), packaged_data_[face].view(),
-          in_direction.slots);
-    }
   }
   // The data of the faces on external boundaries for their boundary
   // conditions, which the host applies after the wait below
@@ -869,17 +821,15 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     faces.to_mortar.apply(exec, faces.packaged_on_mortar.view(),
                           faces.packaged_on_face.view());
   }
-  // The faces that other patches of the process read in device memory,
-  // complete after the wait below, before the notices are sent
+  // The faces that other patches read in device memory, complete after the
+  // wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
   // The faces of non-conforming interfaces exchanged in device memory, in the
   // same buffer
   nonconforming_faces_.write(exec, exchange_batches(), device_data_buffer_);
-  // The data of the elements with FD neighbors: for their ghost data, which
-  // the host computes after the wait below for the neighbors outside this
-  // process, the outboxes for the FD patches of this process (in the same
-  // buffer as the faces exchanged with DG patches), and the first steps of
-  // the reconstruction of the neighbors' data
+  // The data of the elements with FD neighbors: the outboxes for the FD
+  // patches (in the same buffer as the faces exchanged with DG patches), and
+  // the first steps of the reconstruction of the neighbors' data
   fd_neighbor_faces_.gather(exec, evolved_variables, primitives,
                             volume_terms_.gammas(), geometry.inertial(),
                             patch_elements_.mesh_is_moving(), normals_,
@@ -901,11 +851,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     // costs nothing, but the exchange doesn't depend on how it waits.
     exec.fence("GhValenciaDivClean::dg_patch::face_exchange");
   }
-
-  stage.emplace("GhValenciaDivClean::dg_patch::host_messages");
-  // The messages copy the packaged data, which the next substep overwrites
-  return host_faces_.messages(host_face_packaged_data_, next_time_step_id,
-                              integration_order);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -924,22 +869,19 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::exchange_batches() const {
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 bool Patch<OrderedListOfPrimitiveRecoverySchemes>::received_all(
-    const BoundaryMessages& messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) const {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::received_all"};
-  return host_faces_.received_all(messages) and
-         device_messages.size() >= device_neighbor_patches_.size();
+  return device_messages.size() >= device_neighbor_patches_.size();
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::receive(
-    const Kokkos::DefaultExecutionSpace& /*exec*/, BoundaryMessages messages,
+    const Kokkos::DefaultExecutionSpace& /*exec*/,
     evolution::patches::Tags::DeviceDataInbox::messages_type device_messages) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::receive"};
-  host_faces_.receive(std::move(messages));
   // One notice from each neighbor patch, read in `compute_time_derivative()`
   std::ranges::sort(device_messages);
   std::vector<size_t> senders{};
@@ -972,10 +914,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   auto& dt_variables = dt_variables_;
   deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
 
-  // The boundary corrections of the faces processed on the host that need
-  // projections, which are copied to the device first, so that the device
-  // corrections of the other faces overwrite the rest of the batches. For the
-  // other faces processed on the host, the neighbors' data on the faces.
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
   // The boundary conditions on external boundaries, from the data of the last
   // `prepare_send()`, into pinned memory that the device reads below. The
@@ -986,48 +924,16 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
                           patch_elements_.mesh_is_moving());
   }
-  if (host_faces_.size() > 0) {
-    stage.emplace("GhValenciaDivClean::dg_patch::host_corrections");
-    // Into the pinned memory, which the device reads directly. The previous
-    // substep's reads are done, since `prepare_send()` waited for the device.
-    host_faces_.exterior_data(make_not_null(&host_face_exterior_));
+  if (nonconforming_and_fd_faces_.size() > 0) {
+    stage.emplace("GhValenciaDivClean::dg_patch::nonconforming_and_fd_faces");
     // The neighbors' data of faces with FD neighbors, reconstructed from their
-    // ghost cells on the device
+    // ghost cells
     fd_neighbor_faces_.reconstruct(exec, device_notices_,
                                    boundary_correction_->valencia_correction(),
                                    fixing_.equation_of_state());
-    // The neighbors' data that the device interpolates, through pinned memory
-    // unless it is in device memory (copied after the pinned memory)
-    Parallel::parallel_for_on_node(
-        interpolated_host_faces_.size(), [this](const size_t i) {
-          if (host_faces_.exchanged_on_device(interpolated_host_faces_[i])) {
-            return;
-          }
-          const DataVector& data =
-              host_faces_.neighbor_data(interpolated_host_faces_[i]);
-          const gsl::span<double> destination =
-              interpolated_faces_.neighbor_data(i);
-          ASSERT(data.size() == destination.size(),
-                 "The neighbor's data of interpolated face "
-                     << interpolated_host_faces_[i] << " has " << data.size()
-                     << " values instead of " << destination.size());
-          for (size_t k = 0; k < data.size(); ++k) {
-            destination[k] = data[k];
-          }
-        });
-    interpolated_faces_.copy_to_device(exec);
+    // The neighbors' data of faces with non-conforming neighbors, which is
+    // interpolated or averaged below
     nonconforming_faces_.read(exec, device_notices_);
-    host_faces_.boundary_corrections(make_not_null(&host_face_corrections_),
-                                     host_face_packaged_data_,
-                                     *boundary_correction_, false);
-    for (size_t face = 0; face < corrections_.size(); ++face) {
-      const auto& in_direction = patch_elements_.host_faces_in_direction(face);
-      if (not in_direction.host_faces.empty()) {
-        evolution::dg::dg_patch::scatter_elements(
-            exec, corrections_[face].view(), host_corrections_[face].view(),
-            in_direction.slots);
-      }
-    }
   }
 
   // The boundary corrections of the faces with neighbors in the patch, and
@@ -1043,18 +949,16 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   for (size_t face = 0; face < face_directions.size(); ++face) {
     patch_elements_.gather_exterior(exec, exterior_data_[face].view(), packaged,
                                     face);
-    // The neighbors' data of the faces processed on the host
-    const auto& in_direction = patch_elements_.host_faces_in_direction(face);
-    if (not in_direction.host_faces.empty()) {
-      evolution::dg::dg_patch::scatter_elements(
-          exec, exterior_data_[face].view(), host_exterior_[face].view(),
-          in_direction.slots);
-      // Those whose neighbor's data is interpolated on the device
+    // The neighbors' data of the faces with FD and non-conforming neighbors
+    const auto& in_direction =
+        patch_elements_.nonconforming_and_fd_faces_in_direction(face);
+    if (not in_direction.faces.empty()) {
+      // Those whose neighbor's data is interpolated
       interpolated_faces_.apply(exec, face, exterior_data_[face].view());
-      // Those whose FD neighbor's data is reconstructed on the device
+      // Those whose FD neighbor's data is reconstructed
       fd_neighbor_faces_.scatter_exterior(exec, face,
                                           exterior_data_[face].view());
-      // Those whose non-conforming neighbors' data is averaged on the device
+      // Those whose non-conforming neighbors' data is averaged
       nonconforming_faces_.apply(exec, face, exterior_data_[face].view());
     }
     // The neighbors' data of the faces exchanged in device memory
@@ -1069,20 +973,15 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
           exec, corrections_[face].view(), multi_mortar_slots_[face]);
     }
     // The faces whose corrections are computed on their mortars, as
-    // `HostFaces::boundary_corrections` does
+    // `ApplyBoundaryCorrections` does before lifting
     for (size_t g = 0; g < mortar_faces_.size(); ++g) {
       MortarFaces& faces = mortar_faces_[g];
       if (faces.face != face) {
         continue;
       }
       // The data on the mortars is that of the last `prepare_send()`
-      if (faces.exchanged) {
-        face_exchange_.gather(exec, faces.exterior.view(),
-                              face_directions.size() + g, device_notices_);
-      } else {
-        Kokkos::deep_copy(exec, faces.exterior.view(),
-                          faces.host_exterior.view());
-      }
+      face_exchange_.gather(exec, faces.exterior.view(),
+                            face_directions.size() + g, device_notices_);
       boundary_terms_on_device(exec, make_not_null(&faces.corrections),
                                faces.packaged_on_mortar, faces.exterior);
       faces.from_mortar.apply(exec, faces.corrections_on_face.view(),
@@ -1112,7 +1011,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     // on the host
     if (const auto& boundary_in_direction =
             patch_elements_.boundary_faces_in_direction(face);
-        not boundary_in_direction.host_faces.empty()) {
+        not boundary_in_direction.faces.empty()) {
       evolution::dg::dg_patch::scatter_elements(
           exec, exterior_data_[face].view(),
           boundary_faces_.exterior(face).view(), boundary_in_direction.slots);

@@ -9,8 +9,6 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
-  CheckOptions.hpp
-  ConvertElementStateKokkos.hpp
   ElementBox.hpp
   FdPatchElementsKokkos.hpp
   GeometryKokkos.hpp

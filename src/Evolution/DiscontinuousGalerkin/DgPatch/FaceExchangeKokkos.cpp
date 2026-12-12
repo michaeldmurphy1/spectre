@@ -31,7 +31,7 @@ constexpr const char* mortars_outbox_name = "dg_mortars";
 
 // The outbox and key of the data on the mortar of the `face` that the
 // neighbor writes
-std::pair<const char*, DirectionalId<3>> neighbor_data(
+std::pair<const char*, DirectionalId<3>> neighbor_block(
     const DgPatchElements::ExchangedFace& face,
     const DirectionalId<3>& face_id) {
   if (face.neighbor_has_mortars) {
@@ -209,7 +209,7 @@ void DeviceFaceExchange::build_gathers(
         .neighbor_patch = key.first,
         .destination = key.second,
         .buffers = outbox(key.first,
-                          neighbor_data(first, face_ids_[faces.front()]).first)
+                          neighbor_block(first, face_ids_[faces.front()]).first)
                        .buffers,
         .points_per_face = 0,
         .elements =
@@ -228,7 +228,7 @@ void DeviceFaceExchange::build_gathers(
     for (size_t j = 0; j < faces.size(); ++j) {
       const auto& face = exchanged_faces_[faces[j]];
       const auto [name, neighbor_key] =
-          neighbor_data(face, face_ids_[faces[j]]);
+          neighbor_block(face, face_ids_[faces[j]]);
       const auto& neighbor_outbox = outbox(face.neighbor_patch, name);
       const auto source = neighbor_outbox.faces.find(neighbor_key);
       if (source == neighbor_outbox.faces.end() or

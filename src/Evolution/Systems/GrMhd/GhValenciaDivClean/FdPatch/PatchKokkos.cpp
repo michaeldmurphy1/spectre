@@ -230,8 +230,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
                                      << " elements, but the patch has "
                                      << number_of_elements);
   }
-  PatchVariables<patches::initial_data_tags, Kokkos::HostSpace> host_batch{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_cells, number_of_elements};
+  const PatchVariables<patches::initial_data_tags, Kokkos::HostSpace>
+      host_batch{Kokkos::DefaultHostExecutionSpace{}, number_of_cells,
+                 number_of_elements};
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<patches::initial_data_tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, slot);
@@ -282,12 +283,11 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::element_variables(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<patch_ns::OutgoingBoundaryData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
     const PrimitiveVariables& primitives, const TimeStepId& /*time_step_id*/,
-    const TimeStepId& /*next_time_step_id*/, const size_t /*integration_order*/,
+    const TimeStepId& /*next_time_step_id*/,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::fd_patch::Patch::prepare_send"};
@@ -309,7 +309,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   stage.emplace("GhValenciaDivClean::fd_patch::fill_ghost_zones");
   patch_elements().fill_ghost_zones(
       exec, {flat(ghost_variables_), flat(evolved_variables)});
-  return {};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

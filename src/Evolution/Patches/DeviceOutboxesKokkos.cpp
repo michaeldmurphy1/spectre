@@ -169,8 +169,8 @@ void set_remote_patches(std::vector<bool> remote_patches) {
   Registry::instance().set_remote_patches(std::move(remote_patches));
 }
 
-bool is_remote(const size_t reader, const size_t writer) {
-  return Registry::instance().is_remote(reader, writer);
+bool is_remote(const size_t patch, const size_t other_patch) {
+  return Registry::instance().is_remote(patch, other_patch);
 }
 
 bool has_remote_patches() { return Registry::instance().has_remote(); }

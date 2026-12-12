@@ -26,7 +26,6 @@ struct MockPatch {
   using state_tags = tmpl::list<State>;
   using ElementVariables = double;
   using device_observable_sources = int;
-  static constexpr int tci_status_sent = 0;
 
   MockPatch() = default;
   explicit MockPatch(std::vector<std::string>* const calls_in)
@@ -132,7 +131,6 @@ using Patch = evolution::patches::PatchVariant<FdPatch, DgPatch>;
 static_assert(std::is_same_v<Patch::state_tags, tmpl::list<State>>);
 static_assert(std::is_same_v<Patch::ElementVariables, double>);
 static_assert(std::is_same_v<Patch::device_observable_sources, int>);
-static_assert(Patch::tci_status_sent == 0);
 
 // Each operation reaches the patch that the variant holds
 template <typename HeldPatch, int Id>

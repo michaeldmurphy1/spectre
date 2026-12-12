@@ -48,11 +48,10 @@ namespace evolution::dg::subcell::fd_patch {
  * system (see `make_element_box`). The derived patch adds the batched
  * physics.
  *
- * The elements of FD patches never switch to DG, so no TCI runs. They send
- * the TCI status `tci_status_sent` to their neighbors, which is what FD
- * elements send on the host with `AlwaysUseSubcells` (the only option FD
- * patches support), since their TCI decision is reset to 0 at initialization
- * and never recomputed.
+ * The elements of FD patches never switch to DG, so no TCI runs. The TCI
+ * decision in the DataBoxes of the elements is 0, as that of FD elements on
+ * the host with `AlwaysUseSubcells` (the only option FD patches support),
+ * which is reset to 0 at initialization and never recomputed.
  */
 template <typename System, typename ElementVariablesTags,
           typename ElementBoxComputeTags = tmpl::list<>>
@@ -63,9 +62,6 @@ class PatchBase {
                 "element boxes.");
 
  public:
-  /// The TCI status that the elements of the patch send to their neighbors
-  static constexpr int tci_status_sent = 0;
-
   /// Host copies of the variables of an element (`ElementVariablesTags`, e.g.
   /// the evolved, primitive and spacetime variables), as the DataBox of an FD
   /// element of the system holds them (see `make_element_box`)
@@ -116,13 +112,15 @@ class PatchBase {
                         const TimeDelta& time_step,
                         ElementVariables variables) const {
     const Element<3>& element = patch_elements_.elements()[slot];
+    // No TCI runs (see the class documentation)
+    constexpr int tci_decision = 0;
     return evolution::dg::subcell::fd_patch::make_element_box<
         Metavariables, ElementVariablesTags, ElementBoxComputeTags>(
         cache, element, patch_elements_.dg_mesh(),
         ElementMap<3, Frame::Grid>{element.id(),
                                    domain.blocks()[element.id().block_id()]},
         patch_elements_.grid_to_inertial_map(slot).get_clone(), time,
-        time_step_id, time_step, tci_status_sent,
+        time_step_id, time_step, tci_decision,
         patch_elements_.host_cell_geometry(slot),
         patch_elements_.host_inertial_cell_geometry(slot),
         std::move(variables));
@@ -152,24 +150,19 @@ class PatchBase {
                                                         functions_of_time);
   }
 
-  /// Whether `messages` and `device_messages` hold all the boundary data that
-  /// the patch receives in a substep (see `FdPatchElements::received_all()`)
+  /// Whether the `device_messages` hold the notices of all neighbor patches
+  /// of a substep (see `FdPatchElements::received_all()`)
   bool received_all(
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const {
-    return patch_elements_.received_all(messages, device_messages);
+    return patch_elements_.received_all(device_messages);
   }
 
-  /// Receive the boundary data of a substep (see `FdPatchElements::receive()`)
-  void receive(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
-      const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages) {
-    patch_elements_.receive(exec, messages, device_messages);
+  /// Receive the notices of a substep (see `FdPatchElements::receive()`)
+  void receive(const Kokkos::DefaultExecutionSpace& exec,
+               const evolution::patches::Tags::DeviceDataInbox::messages_type&
+                   device_messages) {
+    patch_elements_.receive(exec, device_messages);
   }
 
   /// @{

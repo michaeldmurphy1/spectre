@@ -9,7 +9,8 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
-  BoundaryMessagesKokkos.hpp
+  CheckOptions.hpp
+  ConvertElementStateKokkos.hpp
   ElementBox.hpp
   FdPatchElementsKokkos.hpp
   GeometryKokkos.hpp
@@ -21,7 +22,6 @@ spectre_target_headers(
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
-  BoundaryMessagesKokkos.cpp
   FdPatchElementsKokkos.cpp
   GeometryKokkos.cpp
   GhostZonesKokkos.cpp

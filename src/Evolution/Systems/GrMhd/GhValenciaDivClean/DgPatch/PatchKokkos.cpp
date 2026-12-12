@@ -213,10 +213,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         const auto& neighbors = element.neighbors().at(direction);
         const ElementId<3>& neighbor = *neighbors.begin();
         fd_neighbor_faces.push_back(
-            {.host_face = f,
-             .slot = slot,
+            {.slot = slot,
              .face = face,
-             .on_device = host_faces_.exchanged_on_device(f),
              .neighbor_patch = patch_table.location(neighbor).patch,
              .neighbor_face = DirectionalId<3>{
                  neighbors.orientation(neighbor)(direction.opposite()),
@@ -867,9 +865,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
-  if (not boundary_faces_.empty() or not fd_neighbor_faces_.empty()) {
-    // The host reads the data of the faces on external boundaries and with
-    // FD neighbors
+  if (not boundary_faces_.empty()) {
+    // The host reads the data of the faces on external boundaries
     exec.fence("GhValenciaDivClean::dg_patch::host_read_faces");
   }
   if (not device_neighbor_patches_.empty()) {
@@ -883,8 +880,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   stage.emplace("GhValenciaDivClean::dg_patch::host_messages");
   // The messages copy the packaged data, which the next substep overwrites
   return host_faces_.messages(host_face_packaged_data_, next_time_step_id,
-                              integration_order,
-                              fd_neighbor_faces_.ghost_data());
+                              integration_order);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -972,16 +968,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     host_faces_.exterior_data(make_not_null(&host_face_exterior_));
     // The neighbors' data of faces with FD neighbors, reconstructed from their
     // ghost cells on the device
-    fd_neighbor_faces_.reconstruct(
-        exec,
-        [this](const size_t f) -> const DataVector& {
-          if (not host_faces_.neighbor_is_fd(f)) {
-            ERROR("The host face " << f << " has no FD neighbor");
-          }
-          return host_faces_.neighbor_data(f);
-        },
-        device_notices_, boundary_correction_->valencia_correction(),
-        fixing_.equation_of_state());
+    fd_neighbor_faces_.reconstruct(exec, device_notices_,
+                                   boundary_correction_->valencia_correction(),
+                                   fixing_.equation_of_state());
     // The neighbors' data that the device interpolates, through pinned memory
     // unless it is in device memory (copied after the pinned memory)
     Parallel::parallel_for_on_node(

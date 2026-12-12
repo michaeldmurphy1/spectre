@@ -4,7 +4,6 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -61,27 +60,24 @@ using HostFaces =
 
 /*!
  * \brief The faces of the elements of a DG patch whose neighbors are FD
- * elements (of FD patches), whose data is exchanged with them through the
- * host, as DG elements do with FD neighbors.
+ * elements (of FD patches), whose data is exchanged with them in device
+ * memory as DG elements exchange it with FD neighbors.
  *
  * \details Each substep:
- * 1. `gather()` enqueues copying the volume data of the elements with such
- *    faces (the evolved and primitive variables) into pinned host memory, for
- *    the ghost data, and the steps of the reconstruction of the neighbors'
- *    packaged data on the faces that don't need the neighbors' data: the
- *    projection of the GH and primitive variables of the elements to the
- *    subcells next to the faces that the reconstruction reads (as many as the
- *    reconstructor's ghost zone), and of the constraint damping parameters,
- *    the mesh velocity and the unit normal covector on the faces to the
- *    subcell faces.
- * 2. Once the device is done, `ghost_data()` holds the ghost variables that
- *    the elements send to their FD neighbors, as
- *    `evolution::dg::subcell::prepare_neighbor_data` sends them on the DG grid
- *    (`subcell::PrimitiveGhostVariables`), without the RDMP data.
- * 3. After the neighbors' ghost cells are received (see
- *    `HostFaces::neighbor_is_fd()`), `reconstruct()` copies them to the
- *    device and enqueues reconstructing the neighbors' packaged data on the
- *    faces, as `subcell::NeighborPackagedData` does on the host:
+ * 1. `gather()` enqueues writing the outboxes for the FD patches: the ghost
+ *    variables of the elements with such faces, as
+ *    `evolution::dg::subcell::prepare_neighbor_data` gives them on the DG grid
+ *    (`subcell::PrimitiveGhostVariables`), and their
+ *    packaged data on the faces. It also enqueues the steps of the
+ *    reconstruction of the neighbors' packaged data on the faces that don't
+ *    need the neighbors' data: the projection of the GH and primitive
+ *    variables of the elements to the subcells next to the faces that the
+ *    reconstruction reads (as many as the reconstructor's ghost zone), and of
+ *    the constraint damping parameters, the mesh velocity and the unit normal
+ *    covector on the faces to the subcell faces.
+ * 2. Once notified of the neighbors' ghost cells in the outboxes of their
+ *    patches, `reconstruct()` enqueues reconstructing the neighbors' packaged
+ *    data on the faces, as `subcell::NeighborPackagedData` does on the host:
  *    - the hydro variables (with the FD reconstruction of the patch, see
  *      `subcell::hydro_reconstructor_on_device`) and the GH variables (with
  *      unlimited reconstruction) on the neighbor's side of the face, along the
@@ -98,7 +94,7 @@ using HostFaces =
  *    - the `UpwindPenalty` packaged data with the same normal, and
  *    - the reconstruction of the packaged data from the subcell faces to the
  *      DG faces, dimension by dimension.
- * 4. `scatter_exterior()` writes the result into the exterior data of the
+ * 3. `scatter_exterior()` writes the result into the exterior data of the
  *    faces in a direction.
  *
  * The results agree with the host to roundoff. Failures of the fix to the
@@ -110,7 +106,6 @@ using HostFaces =
  */
 class FdNeighborFaces {
  public:
-  using PinnedSpace = Kokkos::SharedHostPinnedSpace;
   using EquationOfState = EquationsOfState::EquationOfState<true, 3>;
   using Reconstructor = fd::Reconstructor<patches::System>;
   using Hll = ValenciaDivClean::BoundaryCorrections::Hll;
@@ -121,19 +116,14 @@ class FdNeighborFaces {
   using face_gamma_tags =
       tmpl::list<gh::Tags::ConstraintGamma1, gh::Tags::ConstraintGamma2>;
 
-  /// A face with an FD neighbor: its index in the `HostFaces`, the slot of
-  /// its element and its direction (an index of the patch's face directions).
-  /// If the neighbor is in an FD patch of this process, the face exchanges its
-  /// data with it in device memory (`on_device`, see
-  /// `HostFaces::exchanged_on_device()`): its ghost cells are read from the
-  /// outbox `fd_ghost_cells` of the `neighbor_patch` (see
+  /// A face with an FD neighbor: the slot of its element and its direction
+  /// (an index of the patch's face directions). Its ghost cells are read from
+  /// the outbox `fd_ghost_cells` of the `neighbor_patch` (see
   /// `evolution::patches::DeviceOutbox`), at its face with this element (its
   /// direction and element, `neighbor_face`).
   struct Face {
-    size_t host_face = 0;
     size_t slot = 0;
     size_t face = 0;
-    bool on_device = false;
     size_t neighbor_patch = 0;
     DirectionalId<3> neighbor_face{};
   };
@@ -165,9 +155,7 @@ class FdNeighborFaces {
   /// Whether there are faces with FD neighbors
   bool empty() const { return faces_.empty(); }
 
-  /// Enqueue copying the volume data of the elements with FD neighbors whose
-  /// data isn't exchanged in device memory into pinned host memory, writing
-  /// the `buffer` of the outboxes for the FD patches of this process (the
+  /// Enqueue writing the `buffer` of the outboxes for the FD patches (the
   /// ghost variables of the elements and their `packaged_data` on the faces
   /// in each direction), and the steps of the reconstruction that don't need
   /// the neighbors' data, on `exec` (see the class documentation), from the
@@ -186,35 +174,20 @@ class FdNeighborFaces {
       const std::vector<PatchVariables<packaged_data_tags>>& packaged_data,
       size_t buffer);
 
-  /// The FD patches of this process with which the faces exchange their data
-  /// in device memory, in increasing order
+  /// The FD patches with which the faces exchange their data in device
+  /// memory, in increasing order
   const std::vector<size_t>& device_neighbor_patches() const {
     return device_neighbor_patches_;
   }
 
-  /// The ghost data of each element (by slot) for its FD neighbors whose
-  /// data isn't exchanged in device memory, from the data of the last
-  /// `gather()`, after the device finished it, and empty for the other
-  /// elements. Valid until the next call.
-  const std::vector<gsl::span<const double>>& ghost_data();
-
   /// Enqueue the reconstruction of the neighbors' packaged data on the faces
-  /// on `exec`, from the ghost cells that the neighbors sent and the data of
-  /// the last `gather()`, with the `hll` correction and the
-  /// `equation_of_state`. For faces not exchanged in device memory,
-  /// `neighbor_data` returns the data that the neighbor of the face with a
-  /// `Face::host_face` sent: its ghost cells (see
-  /// `HostFaces::neighbor_data()`), which is copied to the device first. The
-  /// other faces read the ghost cells from the outboxes of their FD patches,
-  /// whose buffers the `notices` (patch and buffer, see
-  /// `evolution::patches::Tags::DeviceDataInbox`) name. The pinned memory of
-  /// the ghost cells must not be in use by the device, e.g. after the wait in
-  /// the patch's `prepare_send()`.
-  void reconstruct(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const std::function<const DataVector&(size_t)>& neighbor_data,
-      const std::vector<std::pair<size_t, size_t>>& notices, const Hll& hll,
-      const EquationOfState& equation_of_state);
+  /// on `exec`, from the ghost cells in the outboxes of the neighbors' FD
+  /// patches, whose buffers the `notices` (patch and buffer, see
+  /// `evolution::patches::Tags::DeviceDataInbox`) name, and the data of the
+  /// last `gather()`, with the `hll` correction and the `equation_of_state`.
+  void reconstruct(const Kokkos::DefaultExecutionSpace& exec,
+                   const std::vector<std::pair<size_t, size_t>>& notices,
+                   const Hll& hll, const EquationOfState& equation_of_state);
 
   /// Enqueue writing the packaged data of the last `reconstruct()` into the
   /// `exterior` data (indexed by face point, component and slot) of the faces
@@ -264,13 +237,10 @@ class FdNeighborFaces {
     PatchVariables<face_gamma_tags> gammas_on_faces{};
     PatchVariables<face_mesh_velocity_tags> mesh_velocity_on_faces{};
     PatchVariables<face_conormal_tags> conormal_on_faces{};
-    // The neighbors' ghost cells, in pinned memory and on the device
-    Kokkos::View<double*, PinnedSpace> host_ghost_cells{};
+    // The neighbors' ghost cells
     Kokkos::View<double*> ghost_cells{};
-    bool has_host_faces = false;
-    // For the faces exchanged in device memory, the copies of the ghost cells
-    // from the outboxes of each FD patch, and those outboxes' buffers, built
-    // at the first `reconstruct()`
+    // The copies of the ghost cells from the outboxes of each FD patch, and
+    // those outboxes' buffers, built at the first `reconstruct()`
     std::vector<size_t> neighbor_patches{};
     std::vector<std::array<Kokkos::View<double*>, 2>> neighbor_outboxes{};
     std::vector<evolution::patches::DeviceBlockCopies> ghost_cell_reads{};
@@ -315,23 +285,14 @@ class FdNeighborFaces {
   // The failures of the fix to the atmosphere on the faces
   DeferredPointwiseStatus<ValenciaDivClean::fd::face_atmosphere_snapshot_tags>
       status_{};
-  // The faces exchanged in device memory: the FD patches, the slots of their
-  // elements, and the outboxes of the ghost variables of these elements and of
-  // the packaged data on the faces
+  // The FD patches, the slots of the elements with FD neighbors, and the
+  // outboxes of the ghost variables of these elements and of the packaged
+  // data on the faces
   std::vector<size_t> device_neighbor_patches_{};
   Kokkos::View<size_t*> device_slots_{};
   std::array<Kokkos::View<double*>, 2> ghost_variables_outbox_{};
   std::array<Kokkos::View<double*>, 2> packaged_outbox_{};
   bool ghost_cell_reads_built_ = false;
-  // The slots of the elements with FD neighbors whose data isn't exchanged in
-  // device memory and their volume data in pinned memory, and their ghost
-  // data, also by slot
-  std::vector<size_t> host_slots_{};
-  Kokkos::View<size_t*> slots_{};
-  PatchVariables<subcell::evolved_tags_on_device, PinnedSpace> evolved_{};
-  PatchVariables<hydro::grmhd_tags<DataVector>, PinnedSpace> primitives_{};
-  std::vector<DataVector> ghost_data_{};
-  std::vector<gsl::span<const double>> ghost_data_by_slot_{};
 };
 }  // namespace grmhd::GhValenciaDivClean::dg_patch
 #endif  // SPECTRE_KOKKOS

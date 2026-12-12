@@ -57,7 +57,7 @@
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
-#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
+#include "Evolution/Patches/PrepareExchangeKokkos.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
@@ -220,24 +220,6 @@ element_filters(const db::DataBox<DbTagsList>& box,
   return result;
 }
 
-// Which patches are remote for the patches of this process (node), given the
-// processor of each patch: those in other processes, or all with
-// `evolution::patches::Tags::TreatAllPatchesAsRemote`
-template <typename Metavariables>
-std::vector<bool> remote_patches(
-    const std::vector<size_t>& procs,
-    const Parallel::GlobalCache<Metavariables>& cache) {
-  const auto my_node = Parallel::my_node<size_t>(cache);
-  const bool all_remote =
-      Parallel::get<evolution::patches::Tags::TreatAllPatchesAsRemote>(cache);
-  std::vector<bool> result(procs.size());
-  for (size_t patch = 0; patch < procs.size(); ++patch) {
-    result[patch] =
-        all_remote or Parallel::node_of<size_t>(procs[patch], cache) != my_node;
-  }
-  return result;
-}
-
 // The patch of the `evolution::patches::PatchElementArray` member `array_index`
 // in the `patch_table`, of the method of the patch there, with the geometry at
 // `::Tags::Time`
@@ -261,14 +243,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
                    << ". Restarts from checkpoints must use the same "
                       "processors and nodes.");
   }
-  // The outboxes of the patch's previous build (see `RebuildFromElementStates`)
-  // and its copies of those of remote patches go: the new patch publishes the
-  // ones it has. The other patches read them when they first exchange data,
-  // after all patches are built, and remote patches send the layout of their
-  // data again.
-  evolution::patches::withdraw_device_outboxes(patch);
-  evolution::patches::withdraw_remote_data(patch);
-  evolution::patches::set_remote_patches(remote_patches(procs, cache));
+  // E.g. after `RebuildFromElementStates`
+  evolution::patches::prepare_exchange(patch, procs, cache);
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),

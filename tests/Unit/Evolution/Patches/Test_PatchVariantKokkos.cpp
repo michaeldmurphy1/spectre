@@ -74,6 +74,10 @@ struct MockPatch {
     return neighbor_patches;
   }
   size_t device_data_buffer() const { return static_cast<size_t>(20 * Id); }
+  std::vector<size_t> remote_data() {
+    record("remote_data", 0);
+    return {static_cast<size_t>(Id)};
+  }
   void save_initial_values(const int state) {
     record("save_initial_values", state);
   }
@@ -168,6 +172,8 @@ void test_forwarding() {
   CHECK(&const_patch.device_neighbor_patches() ==
         &std::get<HeldPatch>(patch.variant()).neighbor_patches);
   CHECK(const_patch.device_data_buffer() == static_cast<size_t>(20 * Id));
+  CHECK(patch.remote_data() == std::vector<size_t>{static_cast<size_t>(Id)});
+  CHECK(calls.back() == expected("remote_data", 0));
 
   patch.save_initial_values(9);
   CHECK(calls.back() == expected("save_initial_values", 9));
@@ -204,7 +210,7 @@ void test_forwarding() {
   CHECK(calls.back() == expected("with_element_box", 16));
   CHECK(box_value == 17);
   CHECK(got_dg_box == (Id == 2));
-  CHECK(calls.size() == 19);
+  CHECK(calls.size() == 20);
 
   // Moving keeps the held patch
   const Patch moved_patch = std::move(patch);

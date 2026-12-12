@@ -133,16 +133,17 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  * - a face with a single conforming neighbor in the patch, without projection
  *   onto the mortar: the exterior data is gathered from the neighbor's
  *   packaged data on the device (`gathered_faces()`, `gather_exterior()`);
- * - a face with a single conforming neighbor in another DG patch of the same
- *   process (`local_patches`) with the same bases on the face: the patches
- *   exchange the packaged data in device memory, projected onto the mortar
- *   where it has more points than the face (`exchanged_faces()`);
+ * - a face with a single conforming neighbor in another DG patch with the same
+ *   bases on the face: the patches exchange the packaged data in device
+ *   memory (copied between processes, see
+ *   `evolution::patches::RemoteOutboxes`), projected onto the mortar where it
+ *   has more points than the face (`exchanged_faces()`);
  * - a face on an external boundary (`boundary_faces()`), whose boundary
  *   condition the system's patch applies;
- * - any other face (neighbors in patches on other processes, several or
- *   non-conforming neighbors, mortars that need projections): the
- *   `host_faces()`, whose data the patch exchanges and processes on the host,
- *   as an element does (see the system's patch).
+ * - any other face (several or non-conforming neighbors, FD neighbors, mortars
+ *   that need projections): the `host_faces()`, whose data the patch exchanges
+ *   and processes on the host, as an element does, unless the system's patch
+ *   handles it (see the system's patch).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -154,15 +155,12 @@ class DgPatchElements : public evolution::patches::PatchElements {
   ~DgPatchElements() = default;
 
   /// Set up the elements of the patch `patch` of `patch_table`, their faces,
-  /// and their geometry at the `time`. The `local_patches` (indexed by patch,
-  /// or empty for none) are the patches in the same process, with which the
-  /// patch exchanges data in device memory.
+  /// and their geometry at the `time`
   DgPatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
       const evolution::patches::PatchTable<3>& patch_table, size_t patch,
       const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
-      double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
-      const std::vector<bool>& local_patches = {});
+      double time, const ::domain::FunctionsOfTimeMap& functions_of_time);
 
   /// The geometry of the elements at the last `update_geometry()`
   const Geometry& geometry() const { return geometry_; }
@@ -211,8 +209,8 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return host_faces_;
   }
 
-  /// A face whose packaged data the patch exchanges with another patch of the
-  /// same process in device memory: the element's slot and the index of the
+  /// A face whose packaged data the patch exchanges with another patch in
+  /// device memory: the element's slot and the index of the
   /// face's direction in `face_directions()`, the neighbor (in the
   /// `neighbor_patch`) and the direction of the face from the neighbor, the
   /// mortar (its mesh and size in our frame, and whether the face's data is
@@ -232,9 +230,9 @@ class DgPatchElements : public evolution::patches::PatchElements {
     std::vector<size_t> neighbor_points{};
   };
 
-  /// The faces whose data the patch exchanges with other patches of its
-  /// process in device memory. The exchange is symmetric: the neighbors'
-  /// faces are their patches' `exchanged_faces()`.
+  /// The faces whose data the patch exchanges with other patches in device
+  /// memory. The exchange is symmetric: the neighbors' faces are their
+  /// patches' `exchanged_faces()`.
   const std::vector<ExchangedFace>& exchanged_faces() const {
     return exchanged_faces_;
   }

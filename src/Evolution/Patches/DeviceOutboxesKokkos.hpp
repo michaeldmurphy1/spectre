@@ -16,14 +16,16 @@
 #ifdef SPECTRE_KOKKOS
 namespace evolution::patches {
 /*!
- * \brief Data that a patch writes into device memory for other patches of
- * its process to read, e.g. the data of its faces with their elements.
+ * \brief Data that a patch writes into device memory for other patches to
+ * read, e.g. the data of its faces with their elements.
  *
  * \details The patch writes one of the two `buffers` in each substep,
- * alternating between them, and notifies the reading patches with the index of
- * the buffer (see `Tags::DeviceDataInbox`). The data of each face of the
- * writing patch, keyed by its direction and element, is at an offset in the
- * buffers and has a size (see `DeviceBlockCopies` to read it).
+ * alternating between them, and notifies the reading patches of its process
+ * with the index of the buffer (see `Tags::DeviceDataInbox`). The data of each
+ * face of the writing patch, keyed by its direction and element, is at an
+ * offset in the buffers and has a size (see `DeviceBlockCopies` to read it).
+ * Patches in other processes read a copy of the data that they get in a
+ * message (see `RemoteOutboxes` and `device_outbox()`).
  *
  * Alternating the buffers lets the readers read the data of a substep while
  * the patch writes that of the next one. The patch must wait for the device
@@ -53,10 +55,45 @@ void publish_device_outbox(size_t patch, const std::string& name,
 /// error if it hasn't published one, e.g. because it isn't constructed yet.
 DeviceOutbox published_device_outbox(size_t patch, const std::string& name);
 
-/// Remove the outboxes that the `patch` published in this process, e.g. before
-/// it is built again with other elements (which publishes the outboxes it
-/// has then), so that no patch reads an outbox it no longer writes
+/// The outboxes that the `patch` published in this process, with their names
+std::vector<std::pair<std::string, DeviceOutbox>> published_device_outboxes(
+    size_t patch);
+
+/// Remove the outboxes that the `patch` published in this process and its
+/// copies of the outboxes of patches in other processes (see
+/// `receive_remote_data()`), e.g. before it is built again with other elements
+/// (which publishes the outboxes it has then), so that no patch reads an
+/// outbox it no longer writes
 void withdraw_device_outboxes(size_t patch);
+
+/// Set which patches (indexed by patch) are remote for the patches of this
+/// process: the patches exchange data with them in messages (see
+/// `RemoteOutboxes`) instead of reading their outboxes in device memory. These
+/// are the patches in other processes, or for tests all patches. A patch is
+/// never remote for itself.
+void set_remote_patches(std::vector<bool> remote_patches);
+
+/// Whether the patches exchange data in messages: whether one of them is
+/// remote for the patches of this process (the other one is in this process,
+/// see `set_remote_patches()`)
+bool is_remote(size_t patch, size_t other_patch);
+
+/// Whether any patch is remote for the patches of this process (see
+/// `set_remote_patches()`)
+bool has_remote_patches();
+
+/// The outbox with the `name` of the `writer` patch as the `reader` patch
+/// reads it: the outbox that the writer published, or the reader's copy of it
+/// if the writer is remote (see `receive_remote_data()`). An error if there is
+/// none, e.g. because the writer isn't constructed yet or no data of a remote
+/// writer arrived yet.
+DeviceOutbox device_outbox(size_t reader, size_t writer,
+                           const std::string& name);
+
+/// Set the `reader`'s copy of the outbox with the `name` of the remote
+/// `writer` (see `receive_remote_data()`)
+void set_remote_device_outbox(size_t reader, size_t writer,
+                              const std::string& name, DeviceOutbox outbox);
 
 /*!
  * \brief Copies of blocks of contiguous values from one array in device memory

@@ -27,6 +27,7 @@
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
@@ -100,13 +101,13 @@ class FdPatchElements : public evolution::patches::PatchElements {
    * supports grid to inertial maps that aren't affine. Without it the maps
    * must be affine.
    *
-   * The faces with neighbors in DG patches of the same process (the
-   * `local_patches`, indexed by patch, or empty for none) exchange their data
-   * with them in device memory (see `device_neighbor_patches()`): the patch
-   * publishes its ghost data for them in the outbox `fd_ghost_cells` (see
+   * The faces with neighbors in DG patches exchange their data with them in
+   * device memory (see `device_neighbor_patches()`): the patch publishes its
+   * ghost data for them in the outbox `fd_ghost_cells` (see
    * `evolution::patches::DeviceOutbox`), and reads their ghost variables and
    * packaged data from their outboxes `dg_ghost_variables` and
-   * `dg_packaged`.
+   * `dg_packaged`. Remote patches get the data in messages (see
+   * `remote_data()`).
    */
   FdPatchElements(
       const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
@@ -116,8 +117,7 @@ class FdPatchElements : public evolution::patches::PatchElements {
       size_t ghost_width, std::vector<GhostVariablesPart> ghost_variables_parts,
       size_t number_of_packaged_variables,
       size_t number_of_dg_packaged_variables,
-      size_t dg_packaged_variables_offset, bool compute_cell_geometry = false,
-      const std::vector<bool>& local_patches = {});
+      size_t dg_packaged_variables_offset, bool compute_cell_geometry = false);
 
   /// The subcell mesh of the elements
   const Mesh<3>& subcell_mesh() const { return subcell_mesh_; }
@@ -280,9 +280,16 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages);
 
+  /// The data of the outbox of the last `enqueue_boundary_data()` for the
+  /// remote patches that read it, after the device finished it (see
+  /// `evolution::patches::RemoteOutboxes`)
+  std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
+    return remote_outboxes_.data();
+  }
+
   /// @{
-  /// The DG patches of the process with which the patch exchanges the data of
-  /// faces in device memory, in increasing order, and the buffer of the outbox
+  /// The DG patches with which the patch exchanges the data of faces in
+  /// device memory, in increasing order, and the buffer of the outbox
   /// that the last `enqueue_boundary_data()` wrote (see
   /// `evolution::patches::Tags::DeviceDataInbox`)
   const std::vector<size_t>& device_neighbor_patches() const {
@@ -352,6 +359,7 @@ class FdPatchElements : public evolution::patches::PatchElements {
   std::vector<bool> gathered_faces_{};
   std::vector<size_t> device_face_patches_{};
   std::vector<size_t> device_neighbor_patches_{};
+  evolution::patches::RemoteOutboxes remote_outboxes_{};
   struct DeviceReads {
     std::array<Kokkos::View<double*>, 2> ghost_variables{};
     std::array<Kokkos::View<double*>, 2> packaged_data{};

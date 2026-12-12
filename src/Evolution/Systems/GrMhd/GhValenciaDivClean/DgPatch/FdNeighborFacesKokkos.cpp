@@ -497,7 +497,8 @@ FdNeighborFaces::FdNeighborFaces(
     const evolution::dg::subcell::fd::ReconstructionMethod
         reconstruction_method,
     const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere)
-    : dg_mesh_(dg_mesh),
+    : patch_(patch),
+      dg_mesh_(dg_mesh),
       subcell_extents_(
           evolution::dg::subcell::fd::mesh(
               dg_mesh_,
@@ -925,16 +926,16 @@ void FdNeighborFaces::build_ghost_cell_reads(
       if (it == in_direction.neighbor_patches.end()) {
         in_direction.neighbor_patches.push_back(face.neighbor_patch);
         in_direction.neighbor_outboxes.push_back(
-            evolution::patches::published_device_outbox(face.neighbor_patch,
-                                                        "fd_ghost_cells")
+            evolution::patches::device_outbox(patch_, face.neighbor_patch,
+                                              "fd_ghost_cells")
                 .buffers);
         blocks.emplace_back();
         it = std::prev(in_direction.neighbor_patches.end());
       }
       const auto index = static_cast<size_t>(
           std::distance(in_direction.neighbor_patches.begin(), it));
-      const auto outbox = evolution::patches::published_device_outbox(
-          face.neighbor_patch, "fd_ghost_cells");
+      const auto outbox = evolution::patches::device_outbox(
+          patch_, face.neighbor_patch, "fd_ghost_cells");
       const auto published = outbox.faces.find(face.neighbor_face);
       if (published == outbox.faces.end() or published->second.second != size) {
         ERROR("The FD patch " << face.neighbor_patch << " doesn't publish "

@@ -78,8 +78,7 @@ DgPatchElements::DgPatchElements(
     const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
     const evolution::patches::PatchTable<3>& patch_table, const size_t patch,
     const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
-    const double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
-    const std::vector<bool>& local_patches)
+    const double time, const ::domain::FunctionsOfTimeMap& functions_of_time)
     : evolution::patches::PatchElements(
           exec, domain, patch_table, patch, initial_refinement_levels,
           evolution::patches::Method::DiscontinuousGalerkin),
@@ -140,8 +139,6 @@ DgPatchElements::DgPatchElements(
           neighbors.size() == 1 and neighbors.are_conforming();
       bool on_device = single_conforming and location.patch == patch;
       bool exchanged = single_conforming and location.patch != patch and
-                       location.patch < local_patches.size() and
-                       local_patches[location.patch] and
                        patch_table.method(location.patch) ==
                            evolution::patches::Method::DiscontinuousGalerkin;
       const OrientationMap<3>& orientation = neighbors.orientation(neighbor_id);

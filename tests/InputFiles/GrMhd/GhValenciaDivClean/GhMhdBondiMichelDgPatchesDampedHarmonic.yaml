@@ -330,6 +330,7 @@ Patches:
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
 
 Observers:
   VolumeFileName: "GhMhdBondiMichelDgPatchesDampedHarmonicVolume"

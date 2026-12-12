@@ -15,16 +15,19 @@
 namespace evolution::dg::dg_patch {
 /*!
  * \brief The exchange of the packaged data on the
- * `DgPatchElements::exchanged_faces()` between DG patches of the same process
- * in device memory.
+ * `DgPatchElements::exchanged_faces()` between DG patches in device memory.
  *
  * \details Each patch writes the packaged data of its exchanged faces on their
  * mortars (projected where `DgPatchElements::ExchangedFace::projected`) into
- * one of two outboxes in device memory (`write()`), alternating between them,
- * and publishes the outboxes in its process on construction. Its neighbor
- * patches (`neighbor_patches()`) are notified with the index of the outbox
- * (the `evolution::patches::Tags::DeviceDataInbox`), and gather the exterior
- * data on the mortars from it, oriented (`gather()`).
+ * one of the two buffers of its outbox `"dg_faces"` in device memory
+ * (`write()`, see `evolution::patches::DeviceOutbox`), alternating between
+ * them, and publishes the outbox in its process on construction. Its neighbor
+ * patches (`neighbor_patches()`) are notified with the index of the buffer
+ * (the `evolution::patches::Tags::DeviceDataInbox`), or get the data if they
+ * are remote (see `evolution::patches::RemoteOutboxes`), and gather the
+ * exterior data on the mortars from it, oriented (`gather()`). In the outbox,
+ * the data of each face is indexed by mortar point and component, with as
+ * many points for each face as the largest mortar of the patch has.
  *
  * The patch keeps the batches of the data: each exchanged face `k` reads its
  * data from the element `sources[k].second` of the batch
@@ -53,7 +56,7 @@ class DeviceFaceExchange {
   /// packaged data has `number_of_components` components, with the `sources`
   /// and `destinations` of the data of each of the
   /// `elements.exchanged_faces()` (batch, element). Publishes the patch's
-  /// outboxes in the process.
+  /// outbox in the process.
   DeviceFaceExchange(
       const Kokkos::DefaultExecutionSpace& exec, size_t patch,
       const DgPatchElements& elements, size_t number_of_components,
@@ -66,30 +69,32 @@ class DeviceFaceExchange {
   }
 
   /// Write the packaged data of the exchanged faces on their mortars from the
-  /// source `batches` into the next outbox, enqueued on `exec`. Returns the
-  /// index of the outbox, for the notices to the neighbors. The patch must
-  /// wait for the device before notifying them.
+  /// source `batches` into the next buffer of the outbox, enqueued on `exec`.
+  /// Returns the index of the buffer, for the notices to the neighbors. The
+  /// patch must wait for the device before notifying them.
   size_t write(const Kokkos::DefaultExecutionSpace& exec,
                const std::vector<ConstView>& batches);
 
   /// Gather the neighbors' data on the mortars of the exchanged faces whose
   /// destination is the batch `destination` into the `exterior` (that batch)
-  /// from the outboxes of the neighbor patches that the `notices` (neighbor
-  /// patch and outbox) name, enqueued on `exec`. Entries of other faces are
-  /// left unchanged.
+  /// from the buffers of the outboxes of the neighbor patches that the
+  /// `notices` (neighbor patch and buffer) name, enqueued on `exec`. Entries of
+  /// other faces are left unchanged.
   void gather(const Kokkos::DefaultExecutionSpace& exec, const View& exterior,
               size_t destination,
               const std::vector<std::pair<size_t, size_t>>& notices);
 
  private:
   // The faces of one destination batch whose exterior data is in one
-  // neighbor patch: the neighbor's outboxes, the elements in the destination,
-  // the index of the neighbor's face in its outboxes, and for each point of
-  // the mortars the point of the neighbor's data
+  // neighbor patch: the buffers of the neighbor's outbox and the number of
+  // points of each of its faces there, the elements in the destination, the
+  // offset of the neighbor's face in its outbox, and for each point of the
+  // mortars the point of the neighbor's data
   struct Gather {
     size_t neighbor_patch = 0;
     size_t destination = 0;
-    std::array<Kokkos::View<double***, Kokkos::LayoutLeft>, 2> outboxes{};
+    std::array<Kokkos::View<double*>, 2> buffers{};
+    size_t points_per_face = 0;
     Kokkos::View<size_t*> elements{};
     Kokkos::View<size_t*> sources{};
     Kokkos::View<size_t**> points{};
@@ -106,19 +111,17 @@ class DeviceFaceExchange {
   size_t patch_ = 0;
   size_t next_buffer_ = 0;
   size_t number_of_faces_ = 0;
+  size_t number_of_components_ = 0;
   std::vector<size_t> neighbor_patches_{};
   std::vector<DgPatchElements::ExchangedFace> exchanged_faces_{};
   std::vector<std::pair<size_t, size_t>> destinations_{};
   std::vector<Write> writes_{};
-  std::array<Kokkos::View<double***, Kokkos::LayoutLeft>, 2> outboxes_{};
+  std::array<Kokkos::View<double*>, 2> buffers_{};
+  size_t points_per_face_ = 0;
   // Built at the first `gather()`, when the neighbors have published their
   // outboxes
   std::vector<Gather> gathers_{};
   bool gathers_built_ = false;
 };
-
-/// Remove the outboxes that the `patch` published in this process (see
-/// `DeviceFaceExchange`), e.g. before it is built again with other elements
-void withdraw_published_faces(size_t patch);
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

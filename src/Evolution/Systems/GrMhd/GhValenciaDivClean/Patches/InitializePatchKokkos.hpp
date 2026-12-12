@@ -47,7 +47,6 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
@@ -58,6 +57,7 @@
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
@@ -220,15 +220,20 @@ element_filters(const db::DataBox<DbTagsList>& box,
   return result;
 }
 
-// Which patches are in this process (node), given the processor of each patch
+// Which patches are remote for the patches of this process (node), given the
+// processor of each patch: those in other processes, or all with
+// `evolution::patches::Tags::TreatAllPatchesAsRemote`
 template <typename Metavariables>
-std::vector<bool> local_patches(
+std::vector<bool> remote_patches(
     const std::vector<size_t>& procs,
     const Parallel::GlobalCache<Metavariables>& cache) {
   const auto my_node = Parallel::my_node<size_t>(cache);
+  const bool all_remote =
+      Parallel::get<evolution::patches::Tags::TreatAllPatchesAsRemote>(cache);
   std::vector<bool> result(procs.size());
   for (size_t patch = 0; patch < procs.size(); ++patch) {
-    result[patch] = Parallel::node_of<size_t>(procs[patch], cache) == my_node;
+    result[patch] =
+        all_remote or Parallel::node_of<size_t>(procs[patch], cache) != my_node;
   }
   return result;
 }
@@ -257,10 +262,13 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
                       "processors and nodes.");
   }
   // The outboxes of the patch's previous build (see `RebuildFromElementStates`)
-  // go: the new patch publishes the ones it has. The other patches read them
-  // when they first exchange data, after all patches are built.
+  // and its copies of those of remote patches go: the new patch publishes the
+  // ones it has. The other patches read them when they first exchange data,
+  // after all patches are built, and remote patches send the layout of their
+  // data again.
   evolution::patches::withdraw_device_outboxes(patch);
-  evolution::dg::dg_patch::withdraw_published_faces(patch);
+  evolution::patches::withdraw_remote_data(patch);
+  evolution::patches::set_remote_patches(remote_patches(procs, cache));
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
@@ -295,7 +303,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
         damping_functions,
         gauge,
         element_filters(box, patch_table, patch),
-        local_patches(procs, cache),
         Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(cache)}};
   }
   return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
@@ -314,8 +321,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
       db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
       damping_functions, gauge,
-      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation,
-      local_patches(procs, cache)}};
+      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation}};
 }
 
 // Recovers the primitive variables of an element that changed between DG and

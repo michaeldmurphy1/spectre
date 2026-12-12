@@ -521,7 +521,9 @@ class Patch {
   // there and slots, the meshes, the projections, the neighbors' data on the
   // mortars (for faces processed on the host in pinned memory, and on the
   // device), and the data and corrections on the faces and mortars. The
-  // packaged data on the mortars is that of the last `prepare_send()`.
+  // packaged data on the mortars is that of the last `prepare_send()`. The
+  // corrections of a mortar that covers part of its face (h refinement) add
+  // up with those of the other mortars of the face (`adds_corrections`).
   using MortarSize = std::array<Spectral::SegmentSize, 2>;
   struct MortarFaces {
     size_t face = 0;
@@ -529,6 +531,7 @@ class Patch {
     Mesh<2> face_mesh{};
     Mesh<2> mortar_mesh{};
     MortarSize mortar_size{};
+    bool adds_corrections = false;
     std::vector<size_t> faces{};
     std::vector<size_t> host_slots{};
     Kokkos::View<size_t*> slots{};
@@ -542,6 +545,8 @@ class Patch {
     PatchVariables<subcell::evolved_tags_on_device> corrections_on_face{};
   };
   std::vector<MortarFaces> mortar_faces_{};
+  // The slots of the faces with several mortars in each direction
+  std::vector<Kokkos::View<size_t*>> multi_mortar_slots_{};
   // The batches of the data of the exchanged faces on their mortars: the
   // packaged data of the faces in each direction, followed by that on the
   // mortars of the `mortar_faces_` (see `DeviceFaceExchange`)

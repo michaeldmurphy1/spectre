@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "Domain/Structure/DirectionalId.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
@@ -19,15 +20,20 @@ namespace evolution::dg::dg_patch {
  *
  * \details Each patch writes the packaged data of its exchanged faces on their
  * mortars (projected where `DgPatchElements::ExchangedFace::projected`) into
- * one of the two buffers of its outbox `"dg_faces"` in device memory
- * (`write()`, see `evolution::patches::DeviceOutbox`), alternating between
- * them, and publishes the outbox in its process on construction. Its neighbor
- * patches (`neighbor_patches()`) are notified with the index of the buffer
- * (the `evolution::patches::Tags::DeviceDataInbox`), or get the data if they
- * are remote (see `evolution::patches::RemoteOutboxes`), and gather the
- * exterior data on the mortars from it, oriented (`gather()`). In the outbox,
- * the data of each face is indexed by mortar point and component, with as
- * many points for each face as the largest mortar of the patch has.
+ * one of the two buffers of its outboxes in device memory (`write()`, see
+ * `evolution::patches::DeviceOutbox`), alternating between them, and
+ * publishes the outboxes in its process on construction: `"dg_faces"` with
+ * the data of the faces with one mortar, keyed by the face, and `"dg_mortars"`
+ * with the data of the faces with several mortars (h refinement) on each
+ * mortar, keyed by the neighbor's face. Its neighbor patches
+ * (`neighbor_patches()`) are notified with the index of the buffer (the
+ * `evolution::patches::Tags::DeviceDataInbox`), or get the data if they are
+ * remote (see `evolution::patches::RemoteOutboxes`), and gather the exterior
+ * data on the mortars from it, oriented (`gather()`). The patch also reads its
+ * own outboxes, for mortars with neighbors in the patch that need
+ * projections. In the outboxes, the data of each mortar is indexed by mortar
+ * point and component, with as many points for each mortar as the largest
+ * mortar of the patch has.
  *
  * The patch keeps the batches of the data: each exchanged face `k` reads its
  * data from the element `sources[k].second` of the batch
@@ -63,7 +69,7 @@ class DeviceFaceExchange {
       const std::vector<std::pair<size_t, size_t>>& sources,
       const std::vector<std::pair<size_t, size_t>>& destinations);
 
-  /// The patches that read the faces of this patch, in increasing order
+  /// The other patches that read the faces of this patch, in increasing order
   const std::vector<size_t>& neighbor_patches() const {
     return neighbor_patches_;
   }
@@ -110,10 +116,13 @@ class DeviceFaceExchange {
 
   size_t patch_ = 0;
   size_t next_buffer_ = 0;
+  size_t last_buffer_ = 0;
   size_t number_of_faces_ = 0;
   size_t number_of_components_ = 0;
   std::vector<size_t> neighbor_patches_{};
   std::vector<DgPatchElements::ExchangedFace> exchanged_faces_{};
+  // The direction and element of each exchanged face
+  std::vector<DirectionalId<3>> face_ids_{};
   std::vector<std::pair<size_t, size_t>> destinations_{};
   std::vector<Write> writes_{};
   std::array<Kokkos::View<double*>, 2> buffers_{};

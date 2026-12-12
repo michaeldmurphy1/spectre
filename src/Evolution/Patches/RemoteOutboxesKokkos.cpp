@@ -143,6 +143,23 @@ RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
     });
     for (size_t k = 0; k < keys[o].size(); ++k) {
       const DirectionalId<3>& key = keys[o][k];
+      const auto add_reader = [&](const ElementId<3>& reader_element) {
+        const size_t reader = patch_table.location(reader_element).patch;
+        if (not is_remote(reader, patch)) {
+          return;
+        }
+        auto& reader_blocks = blocks_of_readers[reader];
+        reader_blocks.resize(outboxes.size());
+        auto& faces = reader_blocks[o][outbox.faces.at(key)];
+        if (not alg::found(faces, k)) {
+          faces.push_back(k);
+        }
+      };
+      // The reading face, or the neighbors of the writing face
+      if (outbox.keyed_by_reader) {
+        add_reader(key.id());
+        continue;
+      }
       const auto element = elements_by_id.find(key.id());
       if (element == elements_by_id.end()) {
         ERROR("The outbox '" << name << "' of the patch " << patch
@@ -155,16 +172,7 @@ RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
         continue;
       }
       for (const ElementId<3>& neighbor : in_direction->second) {
-        const size_t reader = patch_table.location(neighbor).patch;
-        if (not is_remote(reader, patch)) {
-          continue;
-        }
-        auto& reader_blocks = blocks_of_readers[reader];
-        reader_blocks.resize(outboxes.size());
-        auto& faces = reader_blocks[o][outbox.faces.at(key)];
-        if (not alg::found(faces, k)) {
-          faces.push_back(k);
-        }
+        add_reader(neighbor);
       }
     }
   }

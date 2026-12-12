@@ -7,8 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <map>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,7 +22,24 @@
 
 namespace evolution::dg::dg_patch {
 namespace {
-constexpr const char* outbox_name = "dg_faces";
+// The data of the mortars of faces with one mortar, keyed by the face, and of
+// faces with several mortars (h refinement), keyed by the neighbor's face (see
+// `evolution::patches::DeviceOutbox::keyed_by_reader`). They share the
+// buffers.
+constexpr const char* faces_outbox_name = "dg_faces";
+constexpr const char* mortars_outbox_name = "dg_mortars";
+
+// The outbox and key of the data on the mortar of the `face` that the
+// neighbor writes
+std::pair<const char*, DirectionalId<3>> neighbor_data(
+    const DgPatchElements::ExchangedFace& face,
+    const DirectionalId<3>& face_id) {
+  if (face.neighbor_has_mortars) {
+    return {mortars_outbox_name, face_id};
+  }
+  return {faces_outbox_name,
+          DirectionalId<3>{face.neighbor_direction, face.neighbor}};
+}
 
 template <typename T>
 Kokkos::View<T*> to_device(const Kokkos::DefaultExecutionSpace& exec,
@@ -62,7 +79,11 @@ DeviceFaceExchange::DeviceFaceExchange(
   std::vector<std::pair<size_t, std::vector<size_t>>> source_faces{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     const auto& face = exchanged_faces_[k];
-    if (not alg::found(neighbor_patches_, face.neighbor_patch)) {
+    face_ids_.emplace_back(elements.face_directions()[face.face],
+                           elements.elements()[face.slot].id());
+    // The patch reads its own outbox without notices
+    if (face.neighbor_patch != patch_ and
+        not alg::found(neighbor_patches_, face.neighbor_patch)) {
       neighbor_patches_.push_back(face.neighbor_patch);
     }
     points_per_face_ =
@@ -90,28 +111,37 @@ DeviceFaceExchange::DeviceFaceExchange(
             to_device(exec, source_elements, "DeviceFaceExchange elements")});
   }
   const size_t face_size = points_per_face_ * number_of_components;
-  evolution::patches::DeviceOutbox outbox{};
   for (auto& buffer : buffers_) {
     buffer = Kokkos::View<double*>{
         Kokkos::view_alloc(exec, "DeviceFaceExchange outbox"),
         face_size * number_of_faces_};
   }
-  outbox.buffers = buffers_;
+  evolution::patches::DeviceOutbox faces_outbox{.buffers = buffers_};
+  evolution::patches::DeviceOutbox mortars_outbox{.buffers = buffers_,
+                                                  .keyed_by_reader = true};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     const auto& face = exchanged_faces_[k];
-    outbox.faces.emplace(DirectionalId<3>{elements.face_directions()[face.face],
-                                          elements.elements()[face.slot].id()},
-                         std::pair{k * face_size, face_size});
+    const std::pair block{k * face_size, face_size};
+    if (face.number_of_mortars == 1) {
+      faces_outbox.faces.emplace(face_ids_[k], block);
+    } else {
+      // The data on the mortar is for the neighbor's face
+      mortars_outbox.faces.emplace(
+          DirectionalId<3>{face.neighbor_direction, face.neighbor}, block);
+    }
   }
   exec.fence("DeviceFaceExchange");
-  evolution::patches::publish_device_outbox(patch_, outbox_name,
-                                            std::move(outbox));
+  evolution::patches::publish_device_outbox(patch_, faces_outbox_name,
+                                            std::move(faces_outbox));
+  evolution::patches::publish_device_outbox(patch_, mortars_outbox_name,
+                                            std::move(mortars_outbox));
 }
 
 size_t DeviceFaceExchange::write(const Kokkos::DefaultExecutionSpace& exec,
                                  const std::vector<ConstView>& batches) {
   const size_t buffer = next_buffer_;
   next_buffer_ = 1 - next_buffer_;
+  last_buffer_ = buffer;
   if (number_of_faces_ == 0) {
     return buffer;
   }
@@ -140,11 +170,22 @@ size_t DeviceFaceExchange::write(const Kokkos::DefaultExecutionSpace& exec,
 
 void DeviceFaceExchange::build_gathers(
     const Kokkos::DefaultExecutionSpace& exec) {
-  std::unordered_map<size_t, evolution::patches::DeviceOutbox> neighbors{};
-  for (const size_t neighbor : neighbor_patches_) {
-    neighbors.emplace(neighbor, evolution::patches::device_outbox(
-                                    patch_, neighbor, outbox_name));
-  }
+  // The outboxes of the neighbor patches, as they are needed
+  std::map<std::pair<size_t, std::string>, evolution::patches::DeviceOutbox>
+      outboxes{};
+  const auto outbox =
+      [&](const size_t neighbor_patch,
+          const std::string& name) -> const evolution::patches::DeviceOutbox& {
+    auto it = outboxes.find(std::pair{neighbor_patch, name});
+    if (it == outboxes.end()) {
+      it = outboxes
+               .emplace(std::pair{neighbor_patch, name},
+                        evolution::patches::device_outbox(patch_,
+                                                          neighbor_patch, name))
+               .first;
+    }
+    return it->second;
+  };
   // The faces of each (neighbor patch, destination)
   std::vector<std::pair<std::pair<size_t, size_t>, std::vector<size_t>>>
       groups{};
@@ -160,36 +201,43 @@ void DeviceFaceExchange::build_gathers(
     }
   }
   for (const auto& [key, faces] : groups) {
-    const auto& outbox = neighbors.at(key.first);
     const size_t number_of_points =
         exchanged_faces_[faces.front()].neighbor_points.size();
-    Gather gather{.neighbor_patch = key.first,
-                  .destination = key.second,
-                  .buffers = outbox.buffers,
-                  .points_per_face = 0,
-                  .elements =
-                      Kokkos::View<size_t*>{
-                          Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
-                          faces.size()},
-                  .sources =
-                      Kokkos::View<size_t*>{
-                          Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
-                          faces.size()},
-                  .points = Kokkos::View<size_t**>{
-                      Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
-                      number_of_points, faces.size()}};
+    // Both outboxes of the neighbor patch share the buffers
+    const auto& first = exchanged_faces_[faces.front()];
+    Gather gather{
+        .neighbor_patch = key.first,
+        .destination = key.second,
+        .buffers = outbox(key.first,
+                          neighbor_data(first, face_ids_[faces.front()]).first)
+                       .buffers,
+        .points_per_face = 0,
+        .elements =
+            Kokkos::View<size_t*>{
+                Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
+                faces.size()},
+        .sources = Kokkos::View<size_t*>{Kokkos::view_alloc(
+                                             exec, "DeviceFaceExchange gather"),
+                                         faces.size()},
+        .points = Kokkos::View<size_t**>{
+            Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
+            number_of_points, faces.size()}};
     const auto host_elements = Kokkos::create_mirror_view(gather.elements);
     const auto host_sources = Kokkos::create_mirror_view(gather.sources);
     const auto host_points = Kokkos::create_mirror_view(gather.points);
     for (size_t j = 0; j < faces.size(); ++j) {
       const auto& face = exchanged_faces_[faces[j]];
-      const auto source = outbox.faces.find(
-          DirectionalId<3>{face.neighbor_direction, face.neighbor});
-      if (source == outbox.faces.end()) {
+      const auto [name, neighbor_key] =
+          neighbor_data(face, face_ids_[faces[j]]);
+      const auto& neighbor_outbox = outbox(face.neighbor_patch, name);
+      const auto source = neighbor_outbox.faces.find(neighbor_key);
+      if (source == neighbor_outbox.faces.end() or
+          neighbor_outbox.buffers[0].data() != gather.buffers[0].data()) {
         ERROR("The patch " << face.neighbor_patch
                            << " doesn't exchange the face of " << face.neighbor
                            << " in the direction " << face.neighbor_direction
-                           << " with the patch " << patch_);
+                           << " with the patch " << patch_ << " in its outbox '"
+                           << name << "'");
       }
       const auto [offset, size] = source->second;
       const size_t points_per_face = size / number_of_components_;
@@ -236,16 +284,21 @@ void DeviceFaceExchange::gather(
     if (gather.destination != destination) {
       continue;
     }
-    const auto notice = std::ranges::find_if(
-        notices, [&gather](const std::pair<size_t, size_t>& entry) {
-          return entry.first == gather.neighbor_patch;
-        });
-    if (notice == notices.end() or notice->second > 1) {
-      ERROR("No notice of the data of the patch "
-            << gather.neighbor_patch << " for the patch " << patch_);
+    // The patch's own outbox in the buffer it wrote last, or the buffer of a
+    // neighbor patch that its notice names
+    size_t buffer = last_buffer_;
+    if (gather.neighbor_patch != patch_) {
+      const auto notice = std::ranges::find_if(
+          notices, [&gather](const std::pair<size_t, size_t>& entry) {
+            return entry.first == gather.neighbor_patch;
+          });
+      if (notice == notices.end() or notice->second > 1) {
+        ERROR("No notice of the data of the patch "
+              << gather.neighbor_patch << " for the patch " << patch_);
+      }
+      buffer = notice->second;
     }
-    const Kokkos::View<const double*> outbox =
-        gsl::at(gather.buffers, notice->second);
+    const Kokkos::View<const double*> outbox = gsl::at(gather.buffers, buffer);
     const size_t points_per_face = gather.points_per_face;
     const auto elements = gather.elements;
     const auto sources = gather.sources;

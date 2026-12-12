@@ -100,7 +100,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
     offsets[face.face].push_back(outbox_size);
     outbox_size += size;
     for (const auto& neighbor : face.neighbors) {
-      neighbor_patches_.push_back(neighbor.first);
+      read_patches_.push_back(neighbor.first);
     }
   }
   averaging_in_direction_.resize(number_of_directions);
@@ -147,7 +147,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
     interpolated_blocks_.emplace_back(
         interpolated_faces.data_offset(face.interpolated),
         interpolated_faces.data_size(face.interpolated));
-    neighbor_patches_.push_back(face.neighbor_patch);
+    read_patches_.push_back(face.neighbor_patch);
   }
   interpolating_in_direction_.resize(number_of_directions);
   for (size_t face = 0; face < number_of_directions; ++face) {
@@ -182,14 +182,12 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
     matrix_offset += matrix.rows() * matrix.columns();
   }
   Kokkos::deep_copy(exec, matrices_, host_matrices);
-  std::ranges::sort(neighbor_patches_);
-  const auto [first, last] = std::ranges::unique(neighbor_patches_);
-  neighbor_patches_.erase(first, last);
-  if (std::ranges::binary_search(neighbor_patches_, patch)) {
-    ERROR("The patch " << patch
-                       << " can't exchange the data of non-conforming "
-                          "interfaces with itself in device memory");
-  }
+  std::ranges::sort(read_patches_);
+  const auto [first, last] = std::ranges::unique(read_patches_);
+  read_patches_.erase(first, last);
+  // The patch reads its own outbox without notices
+  std::ranges::remove_copy(read_patches_, std::back_inserter(neighbor_patches_),
+                           patch);
   for (auto& buffer : outbox_.buffers) {
     buffer = Kokkos::View<double*>{
         Kokkos::view_alloc(exec, "DG patch non-conforming faces outbox"),
@@ -202,7 +200,8 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
 
 void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
                                      const std::vector<ConstView>& batches,
-                                     const size_t buffer) const {
+                                     const size_t buffer) {
+  last_buffer_ = buffer;
   if (empty()) {
     return;
   }
@@ -255,17 +254,17 @@ void DeviceNonconformingFaces::build_reads(
     const Kokkos::DefaultExecutionSpace& exec) {
   using Block = evolution::patches::DeviceBlockCopies::Block;
   std::vector<evolution::patches::DeviceOutbox> outboxes{};
-  std::vector<std::vector<Block>> to_interpolated(neighbor_patches_.size());
-  std::vector<std::vector<Block>> to_staged(neighbor_patches_.size());
-  outboxes.reserve(neighbor_patches_.size());
-  for (const size_t neighbor_patch : neighbor_patches_) {
+  std::vector<std::vector<Block>> to_interpolated(read_patches_.size());
+  std::vector<std::vector<Block>> to_staged(read_patches_.size());
+  outboxes.reserve(read_patches_.size());
+  for (const size_t neighbor_patch : read_patches_) {
     outboxes.push_back(
         evolution::patches::device_outbox(patch_, neighbor_patch, outbox_name));
   }
   const auto neighbor_index = [this](const size_t neighbor_patch) {
-    return static_cast<size_t>(std::distance(
-        neighbor_patches_.begin(),
-        std::ranges::lower_bound(neighbor_patches_, neighbor_patch)));
+    return static_cast<size_t>(
+        std::distance(read_patches_.begin(),
+                      std::ranges::lower_bound(read_patches_, neighbor_patch)));
   };
   const auto published_face = [this, &outboxes](
                                   const size_t index,
@@ -274,7 +273,7 @@ void DeviceNonconformingFaces::build_reads(
     const auto& faces = outboxes[index].faces;
     const auto published = faces.find(neighbor_face);
     if (published == faces.end()) {
-      ERROR("The DG patch " << neighbor_patches_[index]
+      ERROR("The DG patch " << read_patches_[index]
                             << " doesn't publish the data of its face "
                             << neighbor_face << " for the face " << face);
     }
@@ -359,9 +358,9 @@ void DeviceNonconformingFaces::build_reads(
     averaging_in_direction_[face].point_offsets = to_device(
         exec, point_offsets[face], "DG patch averaging non-conforming faces");
   }
-  for (size_t index = 0; index < neighbor_patches_.size(); ++index) {
+  for (size_t index = 0; index < read_patches_.size(); ++index) {
     reads_.push_back(Read{
-        .neighbor_patch = neighbor_patches_[index],
+        .neighbor_patch = read_patches_[index],
         .buffers = outboxes[index].buffers,
         .to_interpolated =
             evolution::patches::DeviceBlockCopies{exec, to_interpolated[index]},
@@ -385,15 +384,21 @@ void DeviceNonconformingFaces::read(
     build_reads(exec);
   }
   for (const Read& read : reads_) {
-    const auto notice = std::ranges::find_if(
-        notices, [&read](const std::pair<size_t, size_t>& sender_and_buffer) {
-          return sender_and_buffer.first == read.neighbor_patch;
-        });
-    if (notice == notices.end()) {
-      ERROR("Got no notice of the data of the DG patch "
-            << read.neighbor_patch << " in device memory");
+    // The patch's own outbox in the buffer it wrote last, or the buffer of a
+    // neighbor patch that its notice names
+    size_t buffer = last_buffer_;
+    if (read.neighbor_patch != patch_) {
+      const auto notice = std::ranges::find_if(
+          notices, [&read](const std::pair<size_t, size_t>& sender_and_buffer) {
+            return sender_and_buffer.first == read.neighbor_patch;
+          });
+      if (notice == notices.end()) {
+        ERROR("Got no notice of the data of the DG patch "
+              << read.neighbor_patch << " in device memory");
+      }
+      buffer = notice->second;
     }
-    const auto& source = gsl::at(read.buffers, notice->second);
+    const auto& source = gsl::at(read.buffers, buffer);
     if (not read.to_interpolated.empty()) {
       read.to_interpolated.apply(exec, interpolated_data_, source);
     }

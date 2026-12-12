@@ -77,9 +77,8 @@ namespace evolution::dg::dg_patch {
  * caller interpolates it (`neighbor_data()` and `interpolation_matrix()`),
  * e.g. on the device, instead of `exterior_data()`. Also, the faces with FD
  * neighbors and the non-conforming interfaces whose faces are all in DG
- * patches (the face with several neighbors in a patch other than theirs)
- * exchange their data with the neighbors in device memory instead of messages
- * (see `exchanged_on_device()`).
+ * patches exchange their data with the neighbors in device memory instead of
+ * messages (see `exchanged_on_device()`).
  *
  * Each face's data is copied once per substep, into the messages; the
  * packaged data and the neighbors' data are used in place otherwise. The

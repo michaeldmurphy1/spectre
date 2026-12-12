@@ -43,6 +43,11 @@ struct DeviceOutbox {
   /// interpolated to them across a non-conforming interface), those points,
   /// in the order of the data
   std::unordered_map<DirectionalId<3>, std::vector<size_t>> points{};
+  /// Whether the `faces` are keyed by the direction and element of the
+  /// reading face instead of the writing face, e.g. for faces of the writer
+  /// with several neighbors (h refinement) whose data on each mortar is for
+  /// one neighbor
+  bool keyed_by_reader = false;
 };
 
 /// Publish the `outbox` of the `patch` with the `name` in the process, for

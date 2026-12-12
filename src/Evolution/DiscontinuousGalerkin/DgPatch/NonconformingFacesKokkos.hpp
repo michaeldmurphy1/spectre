@@ -92,7 +92,8 @@ class DeviceNonconformingFaces {
   /// Whether there are no faces
   bool empty() const { return interpolating_.empty() and averaging_.empty(); }
 
-  /// The patches of the neighbors of the faces, in increasing order
+  /// The patches of the neighbors of the faces other than this one, in
+  /// increasing order
   const std::vector<size_t>& neighbor_patches() const {
     return neighbor_patches_;
   }
@@ -102,7 +103,7 @@ class DeviceNonconformingFaces {
   /// outbox's `buffer`, enqueued on `exec`. The patch must wait for the device
   /// before notifying its neighbor patches.
   void write(const Kokkos::DefaultExecutionSpace& exec,
-             const std::vector<ConstView>& batches, size_t buffer) const;
+             const std::vector<ConstView>& batches, size_t buffer);
 
   /// Read the neighbors' data from the outboxes of the neighbor patches that
   /// the `notices` (neighbor patch and buffer) name, enqueued on `exec`: into
@@ -148,6 +149,9 @@ class DeviceNonconformingFaces {
   std::vector<InterpolatingFace> interpolating_{};
   std::vector<AveragingFace> averaging_{};
   std::vector<size_t> neighbor_patches_{};
+  // The patches whose outboxes the faces read, including this one
+  std::vector<size_t> read_patches_{};
+  size_t last_buffer_ = 0;
   evolution::patches::DeviceOutbox outbox_{};
   std::vector<InDirection> interpolating_in_direction_{};
   std::vector<InDirection> averaging_in_direction_{};

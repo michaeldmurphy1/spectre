@@ -96,7 +96,7 @@ void scatter_elements(
 
 /// @{
 /// As `gather_elements` and `scatter_elements`, between batches in device
-/// memory
+/// memory. With `add`, the scatter adds the `source` to the `destination`.
 void gather_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
@@ -106,8 +106,15 @@ void scatter_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
     const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
-    const Kokkos::View<const size_t*>& slots);
+    const Kokkos::View<const size_t*>& slots, bool add = false);
 /// @}
+
+/// Set the elements `slots` of the `batch` (indexed by point, component and
+/// element) to zero, enqueued on `exec`
+void zero_device_elements(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutLeft>& batch,
+    const Kokkos::View<const size_t*>& slots);
 
 /*!
  * \brief The projections of data on faces with the `face_mesh` to a mortar
@@ -133,17 +140,18 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  * - a face with a single conforming neighbor in the patch, without projection
  *   onto the mortar: the exterior data is gathered from the neighbor's
  *   packaged data on the device (`gathered_faces()`, `gather_exterior()`);
- * - a face with a single conforming neighbor in another DG patch with the same
- *   bases on the face: the patches exchange the packaged data in device
- *   memory (copied between processes, see
- *   `evolution::patches::RemoteOutboxes`), projected onto the mortar where it
- *   has more points than the face (`exchanged_faces()`);
+ * - a face with conforming DG neighbors with the same bases on the face,
+ *   unless it is a face of the first kind: the patches (or the patch itself)
+ *   exchange the packaged data on the mortars in device memory (copied
+ *   between processes, see `evolution::patches::RemoteOutboxes`), projected
+ *   onto a mortar where it has more points than the face or covers only part
+ *   of it (h refinement, `exchanged_faces()`);
  * - a face on an external boundary (`boundary_faces()`), whose boundary
  *   condition the system's patch applies;
- * - any other face (several or non-conforming neighbors, FD neighbors, mortars
- *   that need projections): the `host_faces()`, whose data the patch exchanges
- *   and processes on the host, as an element does, unless the system's patch
- *   handles it (see the system's patch).
+ * - any other face (non-conforming neighbors, FD neighbors, neighbors with
+ *   other bases on the face): the `host_faces()`, whose data the patch
+ *   exchanges and processes on the host, as an element does, unless the
+ *   system's patch handles it (see the system's patch).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -209,15 +217,19 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return host_faces_;
   }
 
-  /// A face whose packaged data the patch exchanges with another patch in
-  /// device memory: the element's slot and the index of the
-  /// face's direction in `face_directions()`, the neighbor (in the
+  /// A mortar of a face whose packaged data the patch exchanges with a patch
+  /// (possibly itself) in device memory: the element's slot and the index of
+  /// the face's direction in `face_directions()`, the neighbor (in the
   /// `neighbor_patch`) and the direction of the face from the neighbor, the
   /// mortar (its mesh and size in our frame, and whether the face's data is
   /// `projected` onto it), and for each point of the mortar the point of the
   /// neighbor's data on its mortar. Each side sends its packaged data on the
-  /// mortar, i.e., projected if it has fewer points than the mortar, as
-  /// `HostFaces` sends it, and the receiver orients it.
+  /// mortar, i.e., projected if it has fewer points than the mortar or covers
+  /// only part of the face, as `HostFaces` sends it, and the receiver orients
+  /// it. The face has `number_of_mortars` mortars, one for each neighbor (h
+  /// refinement), and the neighbor's face several if `neighbor_has_mortars`.
+  /// With `same_points` neither side projects and the faces have the same
+  /// number of points.
   struct ExchangedFace {
     size_t slot = 0;
     size_t face = 0;
@@ -228,11 +240,15 @@ class DgPatchElements : public evolution::patches::PatchElements {
     std::array<Spectral::SegmentSize, 2> mortar_size{};
     bool projected = false;
     std::vector<size_t> neighbor_points{};
+    size_t number_of_mortars = 1;
+    bool neighbor_has_mortars = false;
+    bool same_points = false;
   };
 
-  /// The faces whose data the patch exchanges with other patches in device
-  /// memory. The exchange is symmetric: the neighbors' faces are their
-  /// patches' `exchanged_faces()`.
+  /// The mortars of the faces whose data the patch exchanges with patches
+  /// (possibly itself) in device memory, those of each face one after the
+  /// other in the order of the neighbors. The exchange is symmetric: the
+  /// neighbors' mortars are their patches' `exchanged_faces()`.
   const std::vector<ExchangedFace>& exchanged_faces() const {
     return exchanged_faces_;
   }

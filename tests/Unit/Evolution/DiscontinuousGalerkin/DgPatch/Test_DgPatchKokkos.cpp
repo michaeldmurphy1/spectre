@@ -59,6 +59,7 @@
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Time/Slab.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
@@ -215,11 +216,10 @@ void test_gathered_faces() {
 }
 
 // With h refinement across the block boundaries (block 0 refined once), the
-// faces between elements of different refinement exchange their data in
-// messages on both sides, as `HostFaces` does: the fine side's mortar is its
-// whole face, but the coarse side has several neighbors on its face. The
-// other faces exchange their data in device memory, in a patch or between
-// patches of the process.
+// faces between elements of different refinement exchange their data on their
+// mortars in device memory, as the other faces do: the fine side's mortar is
+// its whole face, but the coarse side has a mortar with each of its four
+// neighbors on its face, onto which it projects its data.
 void test_refined_neighbors() {
   const auto domain_creator = creator();
   const auto domain = domain_creator.create_domain();
@@ -242,20 +242,41 @@ void test_refined_neighbors() {
                   Spectral::Quadrature::GaussLobatto)};
         },
         max_elements_per_patch};
-    size_t host_faces = 0;
+    size_t fine_mortars = 0;
+    size_t coarse_mortars = 0;
     for (size_t patch = 0; patch < patch_table.number_of_patches(); ++patch) {
       const DgPatchElements elements{exec,       domain, patch_table, patch,
                                      refinement, 0.0,    {}};
       const auto& ids = elements.element_ids();
-      for (const auto& [slot, face] : elements.host_faces()) {
-        const Direction<3>& direction = elements.face_directions()[face];
-        const auto& neighbors =
-            elements.elements()[slot].neighbors().at(direction);
-        CHECK(level(*neighbors.begin()) != level(ids[slot]));
-        ++host_faces;
-      }
+      CHECK(elements.host_faces().empty());
+      const auto full = [](const auto& mortar_size) {
+        return alg::all_of(mortar_size, [](const auto segment) {
+          return segment == Spectral::SegmentSize::Full;
+        });
+      };
       for (const auto& exchanged : elements.exchanged_faces()) {
-        CHECK(level(exchanged.neighbor) == level(ids[exchanged.slot]));
+        CAPTURE(ids[exchanged.slot]);
+        CAPTURE(exchanged.neighbor);
+        const size_t own_level = level(ids[exchanged.slot]);
+        const size_t neighbor_level = level(exchanged.neighbor);
+        if (own_level > neighbor_level) {
+          ++fine_mortars;
+          CHECK(exchanged.number_of_mortars == 1);
+          CHECK(exchanged.neighbor_has_mortars);
+          CHECK(full(exchanged.mortar_size));
+          CHECK_FALSE(exchanged.projected);
+          CHECK_FALSE(exchanged.same_points);
+        } else if (own_level < neighbor_level) {
+          ++coarse_mortars;
+          CHECK(exchanged.number_of_mortars == 4);
+          CHECK_FALSE(exchanged.neighbor_has_mortars);
+          CHECK_FALSE(full(exchanged.mortar_size));
+          CHECK(exchanged.projected);
+        } else {
+          CHECK(exchanged.number_of_mortars == 1);
+          CHECK_FALSE(exchanged.neighbor_has_mortars);
+          CHECK(exchanged.neighbor_patch != patch);
+        }
       }
       for (size_t face = 0; face < elements.face_directions().size(); ++face) {
         const auto on_device = Kokkos::create_mirror_view_and_copy(
@@ -271,8 +292,10 @@ void test_refined_neighbors() {
       }
     }
     // The 8 fine elements have 3 faces each on other blocks, and the 3 blocks
-    // next to block 0 in one dimension touch it on 2 faces (periodic)
-    CHECK(host_faces == 8 * 3 + 3 * 2);
+    // next to block 0 in one dimension touch it on 2 faces (periodic), each
+    // with 4 mortars
+    CHECK(fine_mortars == 8 * 3);
+    CHECK(coarse_mortars == 3 * 2 * 4);
   }
 }
 

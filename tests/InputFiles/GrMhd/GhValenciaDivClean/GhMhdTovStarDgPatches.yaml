@@ -4,8 +4,11 @@
 # GhMhdTovStarFdPatchesWithDgPatches.yaml with all blocks DG-only: the
 # elements of the periodic domain have no external boundaries and only DG
 # neighbors, so all of them are evolved on the device in DG patches. The
-# patches have at most four elements, so they exchange the data of the faces
-# between them in device memory. A Hypercube filter acts in the volume and on
+# central block is refined once more in x and y and z, and the next block in x
+# has more grid points, so faces between blocks have h-refined mortars (in a
+# patch and between patches) and projected mortars. The patches have at most
+# four elements, and exchange the data of the faces between them through
+# messages, as between processes. A Hypercube filter acts in the volume and on
 # the faces in some blocks, so the patches filter some of their elements.
 
 Executable: EvolveGhValenciaDivCleanPatches
@@ -93,7 +96,13 @@ DomainCreator:
     InitialLevels: [1, 0, 0]
     InitialGridPoints: [5, 5, 5]
     RefinedLevels:
+      - LowerCornerIndex: [2, 0, 0]
+        UpperCornerIndex: [3, 1, 1]
+        Refinement: [2, 1, 1]
     RefinedGridPoints:
+      - LowerCornerIndex: [3, 0, 0]
+        UpperCornerIndex: [4, 1, 1]
+        Refinement: [6, 6, 6]
     BlocksToExclude:
     BoundaryConditions: [Periodic, Periodic, Periodic]
 
@@ -321,7 +330,7 @@ Patches:
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: true
-  TreatAllPatchesAsRemote: false
+  TreatAllPatchesAsRemote: true
 
 Observers:
   VolumeFileName: "GhMhdTovStarDgPatchesVolume"

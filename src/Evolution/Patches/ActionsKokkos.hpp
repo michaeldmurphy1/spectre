@@ -4,27 +4,19 @@
 #pragma once
 
 #include <cstddef>
-#include <mutex>
 #include <optional>
-#include <tuple>
 #include <utility>
-#include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
-#include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
-#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
-#include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
-#include "Parallel/Local.hpp"
-#include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
@@ -50,22 +42,16 @@
 /// `SelfStartKokkos.hpp` and `RunOnZerothElement.hpp`.
 namespace evolution::patches::Actions {
 /*!
- * \brief Send the boundary data of the patch's elements to their neighbors in
- * other patches.
+ * \brief Write the boundary data of the patch's elements for their neighbors
+ * in other patches and notify these patches.
  *
- * The data is sent with the current `TimeStepId`, as elements send it. The
- * patch gets the current and next `TimeStepId` and the functions of time,
- * since DG patches compute the volume terms of the substep before sending.
- *
- * The messages are serialized on the idle PEs of the node
- * (`Parallel::parallel_for_on_node`), since a patch sends the data of many
- * elements. Messages to receivers on the PE that serializes them are sent
- * after the others, from the patch's PE, so that no receiver runs its actions
- * inside the loop.
- *
- * The patches that read data of the patch in device memory get a notice of
- * it (`Tags::DeviceDataInbox`), or the data itself if they are remote
- * (`Tags::RemoteDataInbox`, see `evolution::patches::RemoteOutboxes`).
+ * \details The patch writes the data into its outboxes in device memory (see
+ * `evolution::patches::DeviceOutbox`), given the current and next
+ * `TimeStepId` and the functions of time, since DG patches compute the volume
+ * terms of the substep before sending. The patches that read the data in
+ * device memory get a notice of it (`Tags::DeviceDataInbox`), or the data
+ * itself if they are remote (`Tags::RemoteDataInbox`, see
+ * `evolution::patches::RemoteOutboxes`), with the current `TimeStepId`.
  */
 template <typename PatchTag>
 struct SendBoundaryData {
@@ -76,59 +62,27 @@ struct SendBoundaryData {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
-    constexpr size_t dim = Metavariables::volume_dim;
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
     const TimeStepId& next_time_step_id =
         db::get<::Tags::Next<::Tags::TimeStepId>>(box);
-    const size_t integration_order =
-        db::get<history_tag<DbTagsList>>(box).integration_order();
     const auto& functions_of_time =
         Parallel::get<::domain::Tags::FunctionsOfTime>(cache);
-    auto outgoing = with_state<PatchTag>(box, [&](const auto&... state) {
-      return db::mutate<PatchTag>(
+    with_state<PatchTag>(box, [&](const auto&... state) {
+      db::mutate<PatchTag>(
           [&](const auto patch) {
-            return patch->prepare_send(
-                Parallel::device_execution_space(), state..., time_step_id,
-                next_time_step_id, integration_order, functions_of_time);
+            patch->prepare_send(Parallel::device_execution_space(), state...,
+                                time_step_id, next_time_step_id,
+                                functions_of_time);
           },
           make_not_null(&box));
     });
-    const auto& patch_table = current_patch_table<Metavariables>(box);
-    auto& patch_proxy =
-        Parallel::get_parallel_component<ParallelComponent>(cache);
     const Kokkos::Profiling::ScopedRegion region{
         "patches::SendBoundaryData::send"};
-    const auto receiver_proxy = [&](const OutgoingBoundaryData<dim>& message) {
-      return patch_proxy[static_cast<int>(
-          patch_table.location(message.receiver).patch)];
-    };
-    const auto send = [&](OutgoingBoundaryData<dim>& message) {
-      Parallel::receive_data<Tags::BoundaryDataInbox<dim>>(
-          receiver_proxy(message), time_step_id,
-          std::tuple{message.receiver, message.sender,
-                     std::move(message.data)});
-    };
-    // The messages are serialized for their receivers on the idle PEs of the
-    // node. A receiver on the PE that sends would receive the message inline
-    // (`receive_data` is an [inline] entry method) and run its actions there,
-    // inside the loop, so those messages are sent after the loop.
-    std::mutex mutex{};
-    std::vector<size_t> to_local_receivers{};
-    Parallel::parallel_for_on_node(outgoing.size(), [&](const size_t m) {
-      OutgoingBoundaryData<dim>& message = outgoing[m];
-      if (Parallel::local(receiver_proxy(message)) != nullptr) {
-        const std::scoped_lock lock{mutex};
-        to_local_receivers.push_back(m);
-      } else {
-        send(message);
-      }
-    });
-    for (const size_t m : to_local_receivers) {
-      send(outgoing[m]);
-    }
-    // The patches that read the data of their faces with this patch's
-    // elements from device memory, and the remote patches that read it from
-    // messages
+    auto& patch_proxy =
+        Parallel::get_parallel_component<ParallelComponent>(cache);
+    // The patches of the process that read the data of their faces with this
+    // patch's elements from device memory, and the remote patches that read
+    // it from messages
     const auto patch_index = static_cast<size_t>(array_index);
     const auto& patch = db::get<PatchTag>(box);
     for (const size_t neighbor : patch.device_neighbor_patches()) {
@@ -150,17 +104,17 @@ struct SendBoundaryData {
 };
 
 /*!
- * \brief Wait for the boundary data of the current substep from the
- * neighbors outside the patch and pass it to the patch (`Patch::receive`).
+ * \brief Wait for the notices of the neighbor patches of the current substep
+ * (and the data of remote neighbor patches) and pass them to the patch
+ * (`Patch::receive`).
  *
  * \details The data of remote patches is copied to the patch's copies of
  * their outboxes in device memory (`evolution::patches::receive_remote_data`)
  * and passed to the patch as notices, as from the patches of the process.
  */
-template <size_t Dim, typename PatchTag>
+template <typename PatchTag>
 struct ReceiveBoundaryData {
-  using inbox_tags = tmpl::list<Tags::BoundaryDataInbox<Dim>,
-                                Tags::DeviceDataInbox, Tags::RemoteDataInbox>;
+  using inbox_tags = tmpl::list<Tags::DeviceDataInbox, Tags::RemoteDataInbox>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -169,26 +123,22 @@ struct ReceiveBoundaryData {
       const Parallel::GlobalCache<Metavariables>& /*cache*/,
       const int array_index, ActionList /*meta*/,
       const ParallelComponent* const /*meta*/) {
-    auto& inbox = tuples::get<Tags::BoundaryDataInbox<Dim>>(inboxes);
     auto& device_inbox = tuples::get<Tags::DeviceDataInbox>(inboxes);
     auto& remote_inbox = tuples::get<Tags::RemoteDataInbox>(inboxes);
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
-    const auto messages = inbox.find(time_step_id);
     const auto device_messages = device_inbox.find(time_step_id);
     const auto remote_messages = remote_inbox.find(time_step_id);
-    typename Tags::BoundaryDataInbox<Dim>::messages_type no_messages{};
-    Tags::DeviceDataInbox::messages_type device_received{};
-    auto& received = messages == inbox.end() ? no_messages : messages->second;
+    Tags::DeviceDataInbox::messages_type notices{};
     if (device_messages != device_inbox.end()) {
-      device_received = device_messages->second;
+      notices = device_messages->second;
     }
     // The data of remote patches counts as their notices
     if (remote_messages != remote_inbox.end()) {
       for (const RemoteData& data : remote_messages->second) {
-        device_received.emplace_back(data.writer, 0);
+        notices.emplace_back(data.writer, 0);
       }
     }
-    if (not db::get<PatchTag>(box).received_all(received, device_received)) {
+    if (not db::get<PatchTag>(box).received_all(notices)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
     if (remote_messages != remote_inbox.end()) {
@@ -199,15 +149,11 @@ struct ReceiveBoundaryData {
       remote_inbox.erase(remote_messages);
     }
     db::mutate<PatchTag>(
-        [&received, &device_received](const auto patch) {
-          // The patch may take the data out of the messages, which are erased
+        [&notices](const auto patch) {
           patch->receive(Parallel::device_execution_space(),
-                         std::move(received), std::move(device_received));
+                         std::move(notices));
         },
         make_not_null(&box));
-    if (messages != inbox.end()) {
-      inbox.erase(messages);
-    }
     if (device_messages != device_inbox.end()) {
       device_inbox.erase(device_messages);
     }

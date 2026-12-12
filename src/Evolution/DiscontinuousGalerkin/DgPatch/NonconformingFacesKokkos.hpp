@@ -25,23 +25,24 @@ namespace evolution::dg::dg_patch {
  * its neighbor's data to its points, and sends its own data interpolated to
  * the points of the neighbor's face that it covers
  * (`dg::MortarInterpolator`). The face with several neighbors averages the
- * values of its neighbors at each of its points. For the interfaces whose
- * faces are all in DG patches (see `HostFaces::exchanged_on_device()`), this
- * class exchanges this data in device memory, through the outbox
- * `"dg_nonconforming"` of each patch (see `evolution::patches::DeviceOutbox`
- * and, for remote patches, `evolution::patches::RemoteOutboxes`), with the
- * synchronization of `DeviceFaceExchange`:
+ * values of its neighbors at each of its points. This class exchanges this
+ * data between DG patches (see `NonconformingAndFdFaces`) in device memory,
+ * through the outbox `"dg_nonconforming"` of each patch (see
+ * `evolution::patches::DeviceOutbox` and, for remote patches,
+ * `evolution::patches::RemoteOutboxes`), with the synchronization of
+ * `DeviceFaceExchange`:
  * - `write()` writes the packaged data of the faces with several neighbors at
  *   their points, and that of the faces with one neighbor interpolated to the
- *   points of the neighbor's face that they cover (the outbox's `points`);
+ *   points of the neighbor's face that they cover (the outbox's `points`), or
+ *   as it is if the neighbor's face has one neighbor too;
  * - `read()` copies the data of the neighbors of the faces with one neighbor
  *   into the neighbors' data of a `DeviceInterpolatedFaces`, which
  *   interpolates it to their points, and stages the data of the neighbors of
  *   the faces with several neighbors;
  * - `apply()` averages the staged values at each point of the faces with
- *   several neighbors into their exterior data, as `HostFaces::receive()`
- *   does (up to the order of the sums, which is that of the neighbors here and
- *   that of the messages there).
+ *   several neighbors into their exterior data, as an element's
+ *   `receive_boundary_data` does (up to the order of the sums, which is that
+ *   of the neighbors here and that of the messages there).
  *
  * The data of a face is indexed by point and then component, as the
  * `InterpolatedBoundaryData` of the messages.
@@ -56,7 +57,10 @@ class DeviceNonconformingFaces {
   /// neighbor's patch, the neighbor's face (its direction and element), the
   /// index of the face in the `DeviceInterpolatedFaces`, and the matrix that
   /// interpolates each component of the face's data to the `neighbor_points`
-  /// of the neighbor's face (see `HostFaces::matrix_to_neighbor()`)
+  /// of the neighbor's face (see
+  /// `NonconformingAndFdFaces::matrix_to_neighbor()`). If the neighbor's face
+  /// has one neighbor too (`neighbor_interpolates`), the neighbor interpolates
+  /// the face's data itself, so the face sends it as it is.
   struct InterpolatingFace {
     size_t face = 0;
     size_t slot = 0;
@@ -66,6 +70,7 @@ class DeviceNonconformingFaces {
     size_t interpolated = 0;
     Matrix to_neighbor{};
     std::vector<size_t> neighbor_points{};
+    bool neighbor_interpolates = false;
   };
   /// A face with several non-conforming neighbors: its direction, its slot,
   /// its direction and element, and the patch and face of each neighbor, in
@@ -154,6 +159,8 @@ class DeviceNonconformingFaces {
   size_t last_buffer_ = 0;
   evolution::patches::DeviceOutbox outbox_{};
   std::vector<InDirection> interpolating_in_direction_{};
+  // The interpolating faces whose neighbors interpolate their data
+  std::vector<InDirection> raw_in_direction_{};
   std::vector<InDirection> averaging_in_direction_{};
   // The matrices of the interpolating faces (column-major, one after the
   // other)

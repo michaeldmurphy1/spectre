@@ -24,6 +24,7 @@
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 namespace evolution::patches {
@@ -43,7 +44,8 @@ Kokkos::View<double*> to_device(const Kokkos::DefaultExecutionSpace& exec,
 std::vector<double> to_host(const Kokkos::View<double*>& values) {
   const auto host =
       Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, values);
-  return {host.data(), host.data() + host.extent(0)};
+  const gsl::span<const double> host_values{host.data(), host.extent(0)};
+  return {host_values.begin(), host_values.end()};
 }
 
 // Values `first` to `first + size - 1`
@@ -209,6 +211,11 @@ void test_remote_outboxes() {
                     Catch::Matchers::ContainsSubstring(
                         "The patch 1 has no copy of the outbox 'first' of "
                         "the remote patch 0"));
+  data = outboxes.data();
+  CHECK_THROWS_WITH(
+      receive_remote_data(exec, reader, std::move(data[0].second)),
+      Catch::Matchers::ContainsSubstring(
+          "The patch 1 got data of the remote patch 0 without its layout"));
 
   set_remote_patches({});
   CHECK_FALSE(has_remote_patches());

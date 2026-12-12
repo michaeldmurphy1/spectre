@@ -1038,7 +1038,7 @@ struct GhValenciaDivCleanTemplateBase<
           ordered_list_of_primitive_recovery_schemes>;
   using patch_step_actions = tmpl::list<
       evolution::patches::Actions::SendBoundaryData<patch_tag>,
-      evolution::patches::Actions::ReceiveBoundaryData<volume_dim, patch_tag>,
+      evolution::patches::Actions::ReceiveBoundaryData<patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<patch_tag>,
       evolution::patches::Actions::RunEventsAndDenseTriggers<patch_tag>,
       evolution::patches::Actions::UpdateVariables<patch_tag>>;

@@ -15,10 +15,9 @@ spectre_target_headers(
   FilterKokkos.hpp
   FilterKokkos.tpp
   GeometryKokkos.hpp
-  HostFaces.hpp
-  HostFaces.tpp
   InterpolatedFacesKokkos.hpp
   MatrixProductsKokkos.hpp
+  NonconformingAndFdFaces.hpp
   NonconformingFacesKokkos.hpp
   TensorYlmFilterKokkos.hpp
   )
@@ -31,6 +30,7 @@ spectre_target_sources(
   FilterKokkos.cpp
   GeometryKokkos.cpp
   InterpolatedFacesKokkos.cpp
+  NonconformingAndFdFaces.cpp
   NonconformingFacesKokkos.cpp
   TensorYlmFilterKokkos.cpp
   )

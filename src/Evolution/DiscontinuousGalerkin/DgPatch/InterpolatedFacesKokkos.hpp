@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "DataStructures/Matrix.hpp"
-#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -19,10 +18,10 @@ namespace evolution::dg::dg_patch {
  * \details For faces whose neighbor's data arrives on the neighbor's mortar
  * and is interpolated to the face's points by a matrix (the
  * `NonconformingSelfInterpolates` mortars, see
- * `HostFaces::interpolated_on_device`). The neighbors' data is written into
- * pinned host memory (`neighbor_data()`) and copied to the device at once
- * (`copy_to_device()`), and `apply()` enqueues multiplying each component by
- * the face's matrix into the exterior data of the faces in a direction, as
+ * `NonconformingAndFdFaces::interpolates_neighbor`). The neighbors' data is
+ * written into `device_neighbor_data()` (e.g. by `DeviceNonconformingFaces`),
+ * and `apply()` enqueues multiplying each component by the face's matrix into
+ * the exterior data of the faces in a direction, as
  * `dg::MortarInterpolator::interpolate_to_host` does on the host (up to the
  * order of the sums), as matrix products in tiles in shared memory (see
  * `apply_matrix_products`).
@@ -49,20 +48,10 @@ class DeviceInterpolatedFaces {
   /// The number of faces
   size_t size() const { return slots_.extent(0); }
 
-  /// The pinned host memory of the neighbor's data of face `i` (in the order
-  /// of the constructor's faces), indexed by point of the neighbor's mortar
-  /// and then component. `copy_to_device()` copies it, so it mustn't be
-  /// written until that copy is done.
-  gsl::span<double> neighbor_data(size_t i) const;
-
-  /// Enqueue copying the neighbors' data of all faces to the device on `exec`,
-  /// once they are written, before `apply()`
-  void copy_to_device(const Kokkos::DefaultExecutionSpace& exec) const;
-
   /// @{
-  /// The neighbors' data on the device that `apply()` interpolates, and the
-  /// offset and size of that of face `i` in it, e.g. to write the data of
-  /// faces whose neighbors' data is in device memory after `copy_to_device()`
+  /// The neighbors' data that `apply()` interpolates, and the offset and size
+  /// of that of face `i` (in the order of the constructor's faces) in it,
+  /// indexed by point of the neighbor's mortar and then component
   const Kokkos::View<double*>& device_neighbor_data() const {
     return device_neighbor_data_;
   }
@@ -71,7 +60,7 @@ class DeviceInterpolatedFaces {
   /// @}
 
   /// Enqueue interpolating the neighbors' data of the faces in `direction`
-  /// (of the last `copy_to_device()`) into `exterior` (indexed by face point,
+  /// into `exterior` (indexed by face point,
   /// component and slot) on `exec`
   void apply(
       const Kokkos::DefaultExecutionSpace& exec, size_t direction,
@@ -94,7 +83,6 @@ class DeviceInterpolatedFaces {
   std::vector<size_t> host_data_sizes_{};
   // The matrices (column-major, one after the other) and the neighbors' data
   Kokkos::View<double*> matrices_{};
-  Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> neighbor_data_{};
   Kokkos::View<double*> device_neighbor_data_{};
 };
 }  // namespace evolution::dg::dg_patch

@@ -47,11 +47,12 @@ std::vector<Direction<3>> face_directions(const Mesh<3>& mesh);
 
 /*!
  * \brief The faces in one direction of the elements of a DG patch whose
- * neighbor is in the same patch and conforming, so that the exterior data is
- * the neighbor's packaged data at its face points, on the device.
+ * neighbor is in the same patch, conforming and at the same points, so that
+ * the exterior data is gathered from the neighbor's packaged data at its face
+ * points (see `DgPatchElements::gather_exterior()`).
  *
  * \details For element `e`, `neighbor_slot(e)` is the slot of the neighbor,
- * or -1 if the face isn't such a face (see `DgPatchElements::host_faces()`).
+ * or -1 if the face isn't such a face.
  * `neighbor_face(e)` is the index of the neighbor's face (in
  * `DgPatchElements::face_directions()`), and `neighbor_point(f, e)` the
  * neighbor's face point at the face point `f`, accounting for the
@@ -72,31 +73,24 @@ using HostBatchView =
     Kokkos::View<double***, Kokkos::LayoutLeft, Kokkos::SharedHostPinnedSpace>;
 
 /*!
- * \brief Copy the elements `slots` of the batch `source` into the batch
- * `destination`, whose element `k` is the element `slots(k)` of the `source`,
- * enqueued on `exec`.
+ * \brief Copy the element `k` of the `source` (host memory that the device
+ * reads directly, e.g. the data of the boundary conditions that the host
+ * applies) into the element `slots(k)` of the `destination`, enqueued on
+ * `exec`.
  *
  * \details The batches are indexed by grid point, component and element. The
- * `destination` is host memory that the device writes directly, e.g. the data
- * of the faces processed on the host.
+ * other elements of the `destination` are unchanged.
  */
-void gather_elements(
-    const Kokkos::DefaultExecutionSpace& exec, const HostBatchView& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
-    const Kokkos::View<const size_t*>& slots);
-
-/// The reverse of `gather_elements`: copy the element `k` of the `source`
-/// (host memory that the device reads directly) into the element `slots(k)`
-/// of the `destination`, enqueued on `exec`. The other elements of the
-/// `destination` are unchanged.
 void scatter_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
     const HostBatchView& source, const Kokkos::View<const size_t*>& slots);
 
 /// @{
-/// As `gather_elements` and `scatter_elements`, between batches in device
-/// memory. With `add`, the scatter adds the `source` to the `destination`.
+/// Copy the elements `slots` of the batch `source` into the batch
+/// `destination`, whose element `k` is the element `slots(k)` of the
+/// `source`, and the reverse, between batches in device memory. With `add`,
+/// the scatter adds the `source` to the `destination`.
 void gather_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
@@ -148,10 +142,10 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  *   of it (h refinement, `exchanged_faces()`);
  * - a face on an external boundary (`boundary_faces()`), whose boundary
  *   condition the system's patch applies;
- * - any other face (non-conforming neighbors, FD neighbors, neighbors with
- *   other bases on the face): the `host_faces()`, whose data the patch
- *   exchanges and processes on the host, as an element does, unless the
- *   system's patch handles it (see the system's patch).
+ * - a face with FD or non-conforming neighbors (or neighbors with other bases
+ *   on the face, which aren't supported): the `nonconforming_and_fd_faces()`,
+ *   whose neighbors' data the system's patch reconstructs or interpolates
+ *   (see `NonconformingAndFdFaces`).
  */
 class DgPatchElements : public evolution::patches::PatchElements {
  public:
@@ -211,10 +205,11 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return gathered_faces_[face];
   }
 
-  /// The faces processed on the host, as (slot, index in
-  /// `face_directions()`)
-  const std::vector<std::pair<size_t, size_t>>& host_faces() const {
-    return host_faces_;
+  /// The faces with FD or non-conforming neighbors (see the class
+  /// documentation), as (slot, index in `face_directions()`)
+  const std::vector<std::pair<size_t, size_t>>& nonconforming_and_fd_faces()
+      const {
+    return nonconforming_and_fd_faces_;
   }
 
   /// A mortar of a face whose packaged data the patch exchanges with a patch
@@ -225,11 +220,9 @@ class DgPatchElements : public evolution::patches::PatchElements {
   /// `projected` onto it), and for each point of the mortar the point of the
   /// neighbor's data on its mortar. Each side sends its packaged data on the
   /// mortar, i.e., projected if it has fewer points than the mortar or covers
-  /// only part of the face, as `HostFaces` sends it, and the receiver orients
+  /// only part of the face, as an element sends it, and the receiver orients
   /// it. The face has `number_of_mortars` mortars, one for each neighbor (h
   /// refinement), and the neighbor's face several if `neighbor_has_mortars`.
-  /// With `same_points` neither side projects and the faces have the same
-  /// number of points.
   struct ExchangedFace {
     size_t slot = 0;
     size_t face = 0;
@@ -242,7 +235,6 @@ class DgPatchElements : public evolution::patches::PatchElements {
     std::vector<size_t> neighbor_points{};
     size_t number_of_mortars = 1;
     bool neighbor_has_mortars = false;
-    bool same_points = false;
   };
 
   /// The mortars of the faces whose data the patch exchanges with patches
@@ -253,15 +245,16 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return exchanged_faces_;
   }
 
-  /// The `host_faces()` in `face_directions()[face]`: their indices in
-  /// `host_faces()`, and the slots of their elements on the device (for
-  /// `gather_elements()` and `scatter_elements()`)
-  struct HostFacesInDirection {
-    std::vector<size_t> host_faces{};
+  /// The `nonconforming_and_fd_faces()` in `face_directions()[face]`: their
+  /// indices in `nonconforming_and_fd_faces()`, and the slots of their
+  /// elements on the device
+  struct FacesInDirection {
+    std::vector<size_t> faces{};
     Kokkos::View<size_t*> slots{};
   };
-  const HostFacesInDirection& host_faces_in_direction(const size_t face) const {
-    return host_faces_in_direction_[face];
+  const FacesInDirection& nonconforming_and_fd_faces_in_direction(
+      const size_t face) const {
+    return nonconforming_and_fd_faces_in_direction_[face];
   }
 
   /// The faces on external boundaries, as the slot of the element and the
@@ -270,10 +263,9 @@ class DgPatchElements : public evolution::patches::PatchElements {
     return boundary_faces_;
   }
   /// The `boundary_faces()` in `face_directions()[face]`: their indices in
-  /// `boundary_faces()` (in `host_faces`), and the slots of their elements on
-  /// the device
-  const HostFacesInDirection& boundary_faces_in_direction(
-      const size_t face) const {
+  /// `boundary_faces()` (in `faces`), and the slots of their elements on the
+  /// device (e.g. for `scatter_elements()`)
+  const FacesInDirection& boundary_faces_in_direction(const size_t face) const {
     return boundary_faces_in_direction_[face];
   }
 
@@ -297,10 +289,10 @@ class DgPatchElements : public evolution::patches::PatchElements {
   Geometry geometry_{};
   std::vector<Direction<3>> face_directions_{};
   std::vector<GatheredFaces> gathered_faces_{};
-  std::vector<std::pair<size_t, size_t>> host_faces_{};
-  std::vector<HostFacesInDirection> host_faces_in_direction_{};
+  std::vector<std::pair<size_t, size_t>> nonconforming_and_fd_faces_{};
+  std::vector<FacesInDirection> nonconforming_and_fd_faces_in_direction_{};
   std::vector<std::pair<size_t, size_t>> boundary_faces_{};
-  std::vector<HostFacesInDirection> boundary_faces_in_direction_{};
+  std::vector<FacesInDirection> boundary_faces_in_direction_{};
   std::vector<ExchangedFace> exchanged_faces_{};
 };
 }  // namespace evolution::dg::dg_patch

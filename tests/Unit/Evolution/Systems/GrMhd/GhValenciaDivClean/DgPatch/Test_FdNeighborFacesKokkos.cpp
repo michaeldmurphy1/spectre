@@ -91,7 +91,8 @@ using BoundaryCorrection = BoundaryCorrectionOnDevice;
 template <typename Tags>
 PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                const Variables<Tags>& vars) {
-  PatchVariables<Tags, Kokkos::HostSpace> host{vars.number_of_grid_points(), 1};
+  const PatchVariables<Tags, Kokkos::HostSpace> host{
+      vars.number_of_grid_points(), 1};
   Variables<Tags> element{};
   set_data_ref_to_element(make_not_null(&element), host, 0);
   element = vars;
@@ -493,7 +494,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
     const size_t face_points =
         dg_mesh.slice_away(face_directions[face].dimension())
             .number_of_grid_points();
-    PatchVariables<packaged_data_tags> exterior{exec, face_points, 1};
+    const PatchVariables<packaged_data_tags> exterior{exec, face_points, 1};
     fd_neighbor_faces.scatter_exterior(exec, face, exterior.view());
     const auto device_result = to_host(exec, exterior);
     const gsl::span<const double> values{device_result.data(),

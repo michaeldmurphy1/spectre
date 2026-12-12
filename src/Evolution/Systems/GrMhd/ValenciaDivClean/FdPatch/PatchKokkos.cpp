@@ -73,7 +73,7 @@ template <typename Tags, typename HostVars>
 PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                const std::vector<HostVars>& host_vars,
                                const size_t number_of_points) {
-  PatchVariables<Tags, Kokkos::HostSpace> host_batch{
+  const PatchVariables<Tags, Kokkos::HostSpace> host_batch{
       Kokkos::DefaultHostExecutionSpace{}, number_of_points, host_vars.size()};
   for (size_t e = 0; e < host_vars.size(); ++e) {
     Variables<Tags> element{};
@@ -246,15 +246,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::set_face_spacetime_variables(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<patch_ns::OutgoingBoundaryData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& /*evolved_variables*/,
     const PrimitiveVariables& primitives,
     const CellSpacetimeVariables& /*cell_spacetime_variables*/,
     const FaceSpacetimeVariables& /*face_spacetime_variables*/,
     const TimeStepId& /*time_step_id*/, const TimeStepId& /*next_time_step_id*/,
-    const size_t /*integration_order*/,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "ValenciaDivClean::fd_patch::Patch::prepare_send"};
@@ -270,7 +268,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // wait, so that the neighbors outside the patch are notified without
   // waiting for them
   patch_elements().fill_ghost_zones(exec, {flat(ghost_variables_)});
-  return {};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

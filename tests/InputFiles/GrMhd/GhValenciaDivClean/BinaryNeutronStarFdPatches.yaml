@@ -1,9 +1,10 @@
 # Distributed under the MIT License.
 # See LICENSE.txt for details.
 
-# The binary neutron star of BinaryNeutronStar.yaml with the FD elements evolved
-# on the device in FD patches. The volume data of its NumericInitialData isn't
-# in the repository, so this input is only parsed.
+# The binary neutron star of BinaryNeutronStar.yaml with all elements evolved
+# on the device in patches, without the CCE worldtube (BondiSachsInterpolation),
+# which patches don't support yet. The volume data of its NumericInitialData
+# isn't in the repository, so this input is only parsed.
 Executable: EvolveGhValenciaDivCleanBnsFdPatches
 Testing:
   Check: parse
@@ -13,10 +14,6 @@ Testing:
   CopyFiles: EvolutionParameters.perl
 
 ---
-
-Parallelization:
-  ElementDistribution: NumGridPoints
-  UseSubcellGridPointsForDistribution: False
 
 ResourceInfo:
   AvoidGlobalProc0: false
@@ -32,9 +29,6 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
-  LtsStepChoosers:
-  VariableOrderAlgorithm:
-    GoalOrder: 3
 
 PhaseChangeAndTriggers:
   - Trigger:
@@ -287,8 +281,6 @@ SpatialDiscretization:
     FilterOptions:
       SpacetimeDissipation: 0.3
 
-EventsAndTriggersAtCheckpoints:
-
 EventsAndTriggersAtSlabs:
   # Set time step at t=0
   - Trigger:
@@ -313,14 +305,6 @@ EventsAndTriggersAtSlabs:
           StepChoosers:
             - Cfl:
                 SafetyFactor: *CflSafetyFactor
-
-  - Trigger:
-      Slabs:
-        EvenlySpaced:
-          Interval: 120
-          Offset: 0
-    Events:
-      - BondiSachsInterpolation
 
   - Trigger:
       Slabs:
@@ -462,57 +446,12 @@ EventsAndTriggersAtSlabs:
 
 EventsAndTriggersAtSteps:
 
-InterpolationTargets:
-  BondiSachsInterpolation:
-    LMax: 16
-    # So far the R=200M_sun seems to be best. Could be that we need a bigger
-    # outer boundary or that BBH and BNS just are sufficiently different that
-    # even a closer worldtube may do better.
-    Radius: [100, 150, 200, 250, 300, 400,  500]
-    Center: [0, 0, 0]
-    AngularOrdering: Cce
-
-Cce:
-  BondiSachsOutputFilePrefix: "BondiSachs"
-
 Observers:
   VolumeFileName: "GhMhdVolume"
   ReductionFileName: "GhMhdReductions"
 
-Interpolator:
-  Verbosity: Silent
-
 EventsAndDenseTriggers:
 
-EventsRunAtCleanup:
-  ObservationValue: -1000.0
-  Events:
-    - ObserveFields:
-        SubfileName: VolumeData
-        VariablesToObserve:
-          - SpacetimeMetric
-          - Lapse
-          - Shift
-          - DetSpatialMetric
-          - RestMassDensity
-          - Pressure
-          - SpatialVelocity
-          - LorentzFactor
-          - SpecificInternalEnergy
-          - Temperature
-          - MagneticField
-          - ElectronFraction
-          - DivergenceCleaningField
-          - PointwiseL2Norm(GaugeConstraint)
-          - PointwiseL2Norm(ThreeIndexConstraint)
-          - TciStatus
-        InterpolateToMesh: None
-        ProjectToMesh: None
-        CoordinatesFloatingPointType: Double
-        FloatingPointTypes: [Double]
-        BlocksToObserve: All
-
-# Control systems are disabled by default
 ControlSystems:
   DisableRotationWhen:
     DisableAtSeparation: *RotationOffSeparation
@@ -600,7 +539,5 @@ InitialData:
 Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
-  DedicatedProcs: false
   Partitions: Auto
-  DgPatches: false
   ObserveOnDevice: true

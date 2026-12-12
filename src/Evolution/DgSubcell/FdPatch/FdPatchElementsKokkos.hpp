@@ -25,7 +25,6 @@
 #include "Evolution/DgSubcell/FdPatch/PackagedDataFromDgKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
-#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "NumericalAlgorithms/FiniteDifference/VolumeViewKokkos.hpp"
@@ -52,11 +51,6 @@ class PatchTable;
 /// \endcond
 
 namespace evolution::dg::subcell::fd_patch {
-/// Boundary data that an element of a patch sends to a neighbor outside the
-/// patch (FD patches send none: they exchange all data in device memory)
-template <size_t Dim>
-using OutgoingBoundaryData = evolution::patches::OutgoingBoundaryData<Dim>;
-
 /*!
  * \brief The elements of a patch of FD elements: the parts of FD patches that
  * don't depend on the evolved system, i.e. the elements and their maps (see
@@ -261,24 +255,18 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const std::vector<Kokkos::View<const double*>>& ghost_variables);
 
   /// Whether `device_messages` hold the notices of all neighbor patches of a
-  /// substep. There must be no `messages`.
+  /// substep
   bool received_all(
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const;
 
   /// Fill the ghost zones from the buffers of the outboxes of the neighbor
   /// patches that the `device_messages` name, and keep the data from DG
   /// neighbors in `received_mortar_data()`, enqueued on `exec`. Must be called
-  /// after `fill_ghost_zones()` in each substep. There must be no
-  /// `messages`.
-  void receive(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
-      const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages);
+  /// after `fill_ghost_zones()` in each substep.
+  void receive(const Kokkos::DefaultExecutionSpace& exec,
+               const evolution::patches::Tags::DeviceDataInbox::messages_type&
+                   device_messages);
 
   /// The data of the outbox of the last `enqueue_boundary_data()` for the
   /// remote patches that read it, after the device finished it (see

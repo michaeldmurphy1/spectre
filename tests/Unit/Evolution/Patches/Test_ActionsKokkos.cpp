@@ -13,12 +13,9 @@
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/SegmentId.hpp"
-#include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
-#include "Evolution/Patches/OutgoingBoundaryData.hpp"
-#include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Framework/ActionTesting.hpp"
@@ -53,47 +50,30 @@ struct Var : db::SimpleTag {
 using HistoryTag =
     ::Tags::DeviceHistoryEvolvedVariables<::Tags::Variables<tmpl::list<Var>>>;
 
-const ElementId<3> patch_element{0, {{{1, 0}, {0, 0}, {0, 0}}}};
-// A neighbor in patch 1 that sends to the element of patch 0
-const ElementId<3> other_neighbor{1};
-const ElementId<3> neighbor_in_patch_1{0, {{{1, 1}, {0, 0}, {0, 0}}}};
-
 // A patch that records what the actions ask of it
 struct MockPatch {
   using state_tags = tmpl::list<State>;
   static size_t checks_of_last_step;
 
-  std::vector<evolution::patches::OutgoingBoundaryData<3>> prepare_send(
-      const Kokkos::DefaultExecutionSpace& /*exec*/, const int& /*state*/,
-      const TimeStepId& time_step_id, const TimeStepId& next_time_step_id,
-      const size_t integration_order,
-      const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
+  void prepare_send(const Kokkos::DefaultExecutionSpace& /*exec*/,
+                    const int& /*state*/, const TimeStepId& time_step_id,
+                    const TimeStepId& next_time_step_id,
+                    const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
     sent_time_step_id = time_step_id;
     sent_next_time_step_id = next_time_step_id;
-    sent_integration_order = integration_order;
-    evolution::dg::BoundaryData<3> data{};
-    data.integration_order = integration_order;
-    return {{.receiver = neighbor_in_patch_1,
-             .sender = {Direction<3>::lower_xi(), patch_element},
-             .data = data}};
   }
 
-  // Two messages and a notice of data in device memory from patch 1
+  // A notice of data in device memory from patch 1
   static bool received_all(
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) {
-    return messages.size() == 2 and device_messages.size() == 1;
+    return device_messages.size() == 1;
   }
 
-  void receive(
-      const Kokkos::DefaultExecutionSpace& /*exec*/,
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
-      const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages) {
-    received += messages.size();
+  void receive(const Kokkos::DefaultExecutionSpace& /*exec*/,
+               const evolution::patches::Tags::DeviceDataInbox::messages_type&
+                   device_messages) {
+    ++received;
     received_device_messages = device_messages;
   }
 
@@ -156,7 +136,6 @@ struct MockPatch {
 
   std::optional<TimeStepId> sent_time_step_id{};
   std::optional<TimeStepId> sent_next_time_step_id{};
-  size_t sent_integration_order = 0;
   size_t received = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type
       received_device_messages{};
@@ -172,23 +151,6 @@ struct PatchTag : db::SimpleTag {
   using type = MockPatch;
 };
 
-// The part of the patch table that the actions use
-struct MockPatchTable {
-  static evolution::patches::PatchTable<3>::Location location(
-      const ElementId<3>& element_id) {
-    if (element_id != neighbor_in_patch_1) {
-      ERROR("Unexpected element " << element_id);
-    }
-    return {.patch = 1, .slot = 0};
-  }
-  // NOLINTNEXTLINE(google-runtime-references)
-  void pup(PUP::er& /*p*/) {}
-};
-struct MockPatchTableTag : db::SimpleTag {
-  using type = MockPatchTable;
-};
-
-using PatchInbox = evolution::patches::Tags::BoundaryDataInbox<3>;
 using DeviceInbox = evolution::patches::Tags::DeviceDataInbox;
 using RemoteInbox = evolution::patches::Tags::RemoteDataInbox;
 
@@ -205,7 +167,6 @@ struct MockPatchElementArray {
   using metavariables = Metavariables;
   using chare_type = ActionTesting::MockArrayChare;
   using array_index = int;
-  using const_global_cache_tags = tmpl::list<MockPatchTableTag>;
   using mutable_global_cache_tags =
       tmpl::list<domain::Tags::FunctionsOfTimeInitialize>;
   using phase_dependent_action_list = tmpl::list<
@@ -217,7 +178,7 @@ struct MockPatchElementArray {
           Parallel::Phase::Testing,
           tmpl::list<
               evolution::patches::Actions::SendBoundaryData<PatchTag>,
-              evolution::patches::Actions::ReceiveBoundaryData<3, PatchTag>,
+              evolution::patches::Actions::ReceiveBoundaryData<PatchTag>,
               evolution::patches::Actions::ComputeTimeDerivative<PatchTag>,
               evolution::patches::Actions::UpdateVariables<PatchTag>,
               evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
@@ -233,7 +194,6 @@ struct MockPatchElementArray {
 
 struct Metavariables {
   static constexpr size_t volume_dim = 3;
-  using patch_table_tag = MockPatchTableTag;
   using patch_component = MockPatchElementArray<Metavariables>;
   using component_list = tmpl::list<MockPatchElementArray<Metavariables>>;
 };
@@ -263,13 +223,13 @@ const MockPatch& patch(const Runner& runner) {
 }
 
 // The actions of a substep pass the state, the history and the time step
-// ids to the patch, and route the boundary data to the other patches
+// ids to the patch, and notify the other patches
 void test_step_actions() {
   const Slab slab{1.0, 2.0};
   const TimeStepId time_step_id{true, 3, slab.start()};
   const TimeStepId next_time_step_id{true, 3,
                                      slab.start() + slab.duration() / 2};
-  Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+  Runner runner{{}, {domain::FunctionsOfTimeMap{}}};
   set_up(make_not_null(&runner), time_step_id, next_time_step_id,
          slab.duration() / 2);
   ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Testing);
@@ -278,15 +238,6 @@ void test_step_actions() {
   ActionTesting::next_action<patch_component>(make_not_null(&runner), 0);
   CHECK(patch(runner).sent_time_step_id == time_step_id);
   CHECK(patch(runner).sent_next_time_step_id == next_time_step_id);
-  CHECK(patch(runner).sent_integration_order == 2);
-  const auto& patch_1_inbox =
-      ActionTesting::get_inbox_tag<patch_component, PatchInbox>(runner, 1);
-  REQUIRE(patch_1_inbox.count(time_step_id) == 1);
-  REQUIRE(patch_1_inbox.at(time_step_id).size() == 1);
-  CHECK(std::get<0>(patch_1_inbox.at(time_step_id)[0]) == neighbor_in_patch_1);
-  CHECK(std::get<1>(patch_1_inbox.at(time_step_id)[0]) ==
-        DirectionalId<3>{Direction<3>::lower_xi(), patch_element});
-  CHECK(std::get<2>(patch_1_inbox.at(time_step_id)[0]).integration_order == 2);
   // The notice of the data in device memory, with the patch and its buffer
   const auto& patch_1_device_inbox =
       ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(runner, 1);
@@ -294,35 +245,23 @@ void test_step_actions() {
   CHECK(patch_1_device_inbox.at(time_step_id) ==
         DeviceInbox::messages_type{{0, 1}});
 
-  // ReceiveBoundaryData retries until all data of the substep has arrived,
-  // and keeps the data of later substeps
-  const DirectionalId<3> from_other{Direction<3>::upper_xi(), other_neighbor};
-  auto& patch_0_inbox =
-      ActionTesting::get_inbox_tag<patch_component, PatchInbox>(
-          make_not_null(&runner), 0);
-  patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
-                                           evolution::dg::BoundaryData<3>{});
-  patch_0_inbox[next_time_step_id].emplace_back(
-      patch_element, from_other, evolution::dg::BoundaryData<3>{});
-  CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
-      make_not_null(&runner), 0));
-  CHECK(patch(runner).received == 0);
-  patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
-                                           evolution::dg::BoundaryData<3>{});
-  CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
-      make_not_null(&runner), 0));
+  // ReceiveBoundaryData retries until the notice of the substep has arrived,
+  // and keeps the notices of later substeps
   auto& patch_0_device_inbox =
       ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(
           make_not_null(&runner), 0);
+  patch_0_device_inbox[next_time_step_id].emplace_back(1, 1);
+  CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
+      make_not_null(&runner), 0));
+  CHECK(patch(runner).received == 0);
   patch_0_device_inbox[time_step_id].emplace_back(1, 0);
   CHECK(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));
-  CHECK(patch(runner).received == 2);
+  CHECK(patch(runner).received == 1);
   CHECK(patch(runner).received_device_messages ==
         DeviceInbox::messages_type{{1, 0}});
-  CHECK_FALSE(patch_0_inbox.contains(time_step_id));
-  CHECK(patch_0_inbox.contains(next_time_step_id));
   CHECK_FALSE(patch_0_device_inbox.contains(time_step_id));
+  CHECK(patch_0_device_inbox.contains(next_time_step_id));
 
   // ComputeTimeDerivative and UpdateVariables
   ActionTesting::next_action<patch_component>(make_not_null(&runner), 0);
@@ -351,7 +290,7 @@ void test_remote_patches() {
   const TimeStepId time_step_id{true, 3, slab.start()};
   const TimeStepId next_time_step_id{true, 3,
                                      slab.start() + slab.duration() / 2};
-  Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+  Runner runner{{}, {domain::FunctionsOfTimeMap{}}};
   set_up(make_not_null(&runner), time_step_id, next_time_step_id,
          slab.duration() / 2);
   ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Testing);
@@ -371,17 +310,9 @@ void test_remote_patches() {
         std::vector<double>{5.0});
 
   // ReceiveBoundaryData: the data of patch 1 counts as its notice
-  const DirectionalId<3> from_other{Direction<3>::upper_xi(), other_neighbor};
-  auto& patch_0_inbox =
-      ActionTesting::get_inbox_tag<patch_component, PatchInbox>(
-          make_not_null(&runner), 0);
-  for (size_t i = 0; i < 2; ++i) {
-    patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
-                                             evolution::dg::BoundaryData<3>{});
-  }
   CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));
-  const DirectionalId<3> face{Direction<3>::upper_xi(), neighbor_in_patch_1};
+  const DirectionalId<3> face{Direction<3>::upper_xi(), ElementId<3>{1}};
   evolution::patches::RemoteLayout layout{};
   layout.outboxes.push_back(
       {.name = "test_outbox", .faces = {{face, 1, 2, {4, 7}}}});
@@ -392,7 +323,7 @@ void test_remote_patches() {
           .writer = 1, .layout = layout, .data = {1.0, 2.0, 3.0}});
   CHECK(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));
-  CHECK(patch(runner).received == 2);
+  CHECK(patch(runner).received == 1);
   CHECK(patch(runner).received_device_messages ==
         DeviceInbox::messages_type{{1, 0}});
   CHECK_FALSE(
@@ -421,7 +352,7 @@ void test_self_start() {
   const TimeStepId self_start_id{true, -2, slab.start()};
   {
     INFO("Start");
-    Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+    Runner runner{{}, {domain::FunctionsOfTimeMap{}}};
     set_up(make_not_null(&runner), self_start_id,
            TimeStepId{true, -2, slab.start() + step / 3}, step);
     ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Evolve);
@@ -442,7 +373,7 @@ void test_self_start() {
   }
   {
     INFO("End of an order");
-    Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+    Runner runner{{}, {domain::FunctionsOfTimeMap{}}};
     set_up(make_not_null(&runner), self_start_id,
            TimeStepId{true, -1, slab.start()}, step);
     ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Evolve);
@@ -458,7 +389,7 @@ void test_self_start() {
   }
   {
     INFO("End");
-    Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+    Runner runner{{}, {domain::FunctionsOfTimeMap{}}};
     set_up(make_not_null(&runner), self_start_id,
            TimeStepId{true, 0, slab.start()}, step);
     ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Evolve);

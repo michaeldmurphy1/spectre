@@ -227,18 +227,16 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
 
   /// Compute the ghost variables, write the data for the neighbors outside
   /// the patch into its outbox (see `FdPatchElements`) and fill the ghost
-  /// zones between the elements of the patch. FD patches send no boundary data
-  /// messages, so the result is empty. (The substep, the integration order and
-  /// the functions of time aren't needed here.)
-  std::vector<evolution::dg::subcell::fd_patch::OutgoingBoundaryData<3>>
-  prepare_send(const Kokkos::DefaultExecutionSpace& exec,
-               const EvolvedVariables& evolved_variables,
-               const PrimitiveVariables& primitives,
-               const CellSpacetimeVariables& cell_spacetime_variables,
-               const FaceSpacetimeVariables& face_spacetime_variables,
-               const TimeStepId& time_step_id,
-               const TimeStepId& next_time_step_id, size_t integration_order,
-               const domain::FunctionsOfTimeMap& functions_of_time);
+  /// zones between the elements of the patch. (The substep and the functions
+  /// of time aren't needed here.)
+  void prepare_send(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives,
+                    const CellSpacetimeVariables& cell_spacetime_variables,
+                    const FaceSpacetimeVariables& face_spacetime_variables,
+                    const TimeStepId& time_step_id,
+                    const TimeStepId& next_time_step_id,
+                    const domain::FunctionsOfTimeMap& functions_of_time);
 
   /// @{
   /// Save the evolved and primitive variables, and restore them, e.g., at

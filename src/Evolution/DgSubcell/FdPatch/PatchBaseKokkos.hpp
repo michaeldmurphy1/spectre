@@ -152,24 +152,19 @@ class PatchBase {
                                                         functions_of_time);
   }
 
-  /// Whether `messages` and `device_messages` hold all the boundary data that
-  /// the patch receives in a substep (see `FdPatchElements::received_all()`)
+  /// Whether the `device_messages` hold the notices of all neighbor patches
+  /// of a substep (see `FdPatchElements::received_all()`)
   bool received_all(
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const {
-    return patch_elements_.received_all(messages, device_messages);
+    return patch_elements_.received_all(device_messages);
   }
 
-  /// Receive the boundary data of a substep (see `FdPatchElements::receive()`)
-  void receive(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-          messages,
-      const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages) {
-    patch_elements_.receive(exec, messages, device_messages);
+  /// Receive the notices of a substep (see `FdPatchElements::receive()`)
+  void receive(const Kokkos::DefaultExecutionSpace& exec,
+               const evolution::patches::Tags::DeviceDataInbox::messages_type&
+                   device_messages) {
+    patch_elements_.receive(exec, device_messages);
   }
 
   /// @{

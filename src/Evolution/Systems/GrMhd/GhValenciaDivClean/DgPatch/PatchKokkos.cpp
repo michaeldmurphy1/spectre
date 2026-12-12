@@ -732,12 +732,11 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<evolution::patches::OutgoingBoundaryData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
     const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
-    const TimeStepId& next_time_step_id, const size_t /*integration_order*/,
+    const TimeStepId& next_time_step_id,
     const domain::FunctionsOfTimeMap& functions_of_time) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::prepare_send"};
@@ -851,8 +850,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     // costs nothing, but the exchange doesn't depend on how it waits.
     exec.fence("GhValenciaDivClean::dg_patch::face_exchange");
   }
-  // All data is exchanged in device memory
-  return {};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -871,25 +868,19 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::exchange_batches() const {
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 bool Patch<OrderedListOfPrimitiveRecoverySchemes>::received_all(
-    const BoundaryMessages& messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) const {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::received_all"};
-  (void)messages;
   return device_messages.size() >= device_neighbor_patches_.size();
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::receive(
-    const Kokkos::DefaultExecutionSpace& /*exec*/, BoundaryMessages messages,
+    const Kokkos::DefaultExecutionSpace& /*exec*/,
     evolution::patches::Tags::DeviceDataInbox::messages_type device_messages) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::receive"};
-  if (not messages.empty()) {
-    ERROR("DG patches exchange all data in device memory, but got "
-          << messages.size() << " boundary data messages");
-  }
   // One notice from each neighbor patch, read in `compute_time_derivative()`
   std::ranges::sort(device_messages);
   std::vector<size_t> senders{};

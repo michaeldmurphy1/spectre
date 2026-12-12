@@ -403,9 +403,11 @@ share what they can:
 
 - **Generic** (`src/Evolution/Patches`, `evolution::patches`): the parallel
   component, the `PatchTable`, the elements of a patch and their maps
-  (`evolution::patches::PatchElements`), the actions (sending and receiving
-  boundary data, taking steps, the self start, events and observations, slab
-  size changes), the inbox of the boundary data, and the batched state tags.
+  (`evolution::patches::PatchElements`), the actions (notifying neighbor
+  patches of the boundary data, taking steps, the self start, events and
+  observations, slab size changes), the outboxes of the boundary data in
+  device memory and their copies between processes, and the batched state
+  tags.
   These don't depend on the
   method or the system.
 - **Method** (FD: `src/Evolution/DgSubcell/FdPatch`,
@@ -456,18 +458,16 @@ read as the outboxes of the patches of their process
 (`evolution::patches::device_outbox`). The option
 `Patches.TreatAllPatchesAsRemote` sends these messages between all patches,
 which tests the exchange between processes in one process. DG patches exchange
-their faces
-with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
+their faces with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
 with FD patches (the ghost cells of the FD elements, and the ghost variables
 and packaged data of the DG elements, see
 `grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`), as well as across
 non-conforming interfaces, e.g. between cubes and filled cylinders (the data
 interpolated to the points of the neighbors' faces, see
-`evolution::dg::dg_patch::DeviceNonconformingFaces`). Only the faces that
-the device doesn't handle yet (e.g. between FD patches, or with h-refined or
-projected mortars, see `evolution::dg::dg_patch::HostFaces`) are sent as
-Charm++ messages for each face, in the format of an element of the method on
-the host (e.g. an FD element).
+`evolution::dg::dg_patch::DeviceNonconformingFaces`), and with h-refined and
+projected mortars (each side's data on each mortar). FD patches exchange the
+ghost data of their faces with each other through their outboxes too. There
+are no Charm++ messages for each face.
 
 To the rest of the executable, the elements of a patch look like the elements
 of a `DgElementArray`: observations and reductions identify each element by
@@ -623,14 +623,15 @@ different design.
   elements.
 - Each Charm++ processing element has its own execution space instance (see
   `Parallel::device_execution_space`). Patches enqueue their kernels on it and
-  fence it only before host code reads device data, e.g. before sending
-  boundary data.
+  fence it only before host code reads device data, and before notifying the
+  neighbor patches of the boundary data.
 - A substep never waits for the device to find out whether it failed, e.g. in
   the primitive recovery. Pointwise functions that can fail record their
   failures in a `DeferredPointwiseStatus` on the device, with a snapshot of
   their arguments at one failed grid point. The patch reports them in
-  `check_last_step()` once the host waits for the device anyway: when it sends
-  the boundary data of the next substep, before observations, and at slab
+  `check_last_step()` once the host waits for the device anyway: before it
+  notifies the neighbor patches of the boundary data of the next substep,
+  before observations, and at slab
   boundaries (`CheckLastStepAtSlabBoundaries`), so that nothing reads the state
   of a failed substep. Status that the algorithm branches on can't be deferred
   like this.

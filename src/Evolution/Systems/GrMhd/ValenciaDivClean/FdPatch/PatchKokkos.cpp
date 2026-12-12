@@ -246,15 +246,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::set_face_spacetime_variables(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<patch_ns::OutgoingBoundaryData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& /*evolved_variables*/,
     const PrimitiveVariables& primitives,
     const CellSpacetimeVariables& /*cell_spacetime_variables*/,
     const FaceSpacetimeVariables& /*face_spacetime_variables*/,
     const TimeStepId& /*time_step_id*/, const TimeStepId& /*next_time_step_id*/,
-    const size_t /*integration_order*/,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "ValenciaDivClean::fd_patch::Patch::prepare_send"};
@@ -270,7 +268,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // wait, so that the neighbors outside the patch are notified without
   // waiting for them
   patch_elements().fill_ghost_zones(exec, {flat(ghost_variables_)});
-  return {};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

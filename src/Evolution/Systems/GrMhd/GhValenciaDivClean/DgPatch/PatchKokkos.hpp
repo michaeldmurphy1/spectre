@@ -28,7 +28,6 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
-#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Evolution/Patches/TagsKokkos.hpp"
@@ -147,8 +146,6 @@ class Patch {
   using EvolvedVariables = typename evolved_variables_tag::type;
   using PrimitiveVariables = typename primitive_variables_tag::type;
   /// @}
-  using BoundaryMessages =
-      typename evolution::patches::Tags::BoundaryDataInbox<3>::messages_type;
   /// Host copies of the variables of an element on the DG grid, as for FD
   /// patches (see `fd_patch::element_variables_tags`)
   using ElementVariables =
@@ -235,21 +232,19 @@ class Patch {
   /*!
    * \brief Compute the volume terms of the substep `time_step_id` and the
    * packaged data on the faces, and write the data of the faces into the
-   * patch's outboxes for the neighbor patches. All data is exchanged in
-   * device memory, so the boundary data messages that this returns are
-   * empty. (`next_time_step_id` gives whether the substep completes a step.)
+   * patch's outboxes for the neighbor patches. (`next_time_step_id` gives
+   * whether the substep completes a step.)
    *
-   * \details The `integration_order` is that of the time stepper history, and
-   * the `functions_of_time` are those of the maps and the damping functions.
-   * Waits for the device once, after which it reports failures of the last
-   * substep (see `check_last_step()`).
+   * \details The `functions_of_time` are those of the maps and the damping
+   * functions. Waits for the device once, after which it reports failures of
+   * the last substep (see `check_last_step()`).
    */
-  std::vector<evolution::patches::OutgoingBoundaryData<3>> prepare_send(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const EvolvedVariables& evolved_variables,
-      const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
-      const TimeStepId& next_time_step_id, size_t integration_order,
-      const domain::FunctionsOfTimeMap& functions_of_time);
+  void prepare_send(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives,
+                    const TimeStepId& time_step_id,
+                    const TimeStepId& next_time_step_id,
+                    const domain::FunctionsOfTimeMap& functions_of_time);
 
   /// The TCI status that the elements send to their neighbors: 0, as DG
   /// elements that can't use FD
@@ -258,14 +253,12 @@ class Patch {
   /// @{
   /// Whether the `device_messages` hold the notices of all patches that
   /// exchange data with the patch in device memory, and store them (see
-  /// `evolution::dg::dg_patch::DeviceFaceExchange`). There must be no
-  /// boundary data `messages`.
+  /// `evolution::dg::dg_patch::DeviceFaceExchange`)
   bool received_all(
-      const BoundaryMessages& messages,
       const evolution::patches::Tags::DeviceDataInbox::messages_type&
           device_messages) const;
   void receive(
-      const Kokkos::DefaultExecutionSpace& exec, BoundaryMessages messages,
+      const Kokkos::DefaultExecutionSpace& exec,
       evolution::patches::Tags::DeviceDataInbox::messages_type device_messages);
   /// @}
 

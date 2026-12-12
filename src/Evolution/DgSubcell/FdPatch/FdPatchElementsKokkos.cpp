@@ -316,8 +316,6 @@ void FdPatchElements::enqueue_boundary_data(
 }
 
 bool FdPatchElements::received_all(
-    const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-    /*messages*/,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) const {
   return device_messages.size() >= device_neighbor_patches_.size();
@@ -405,15 +403,8 @@ void FdPatchElements::build_device_reads(
 
 void FdPatchElements::receive(
     const Kokkos::DefaultExecutionSpace& exec,
-    const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-        messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) {
-  if (not messages.empty()) {
-    ERROR("FD patch " << patch() << " got " << messages.size()
-                      << " boundary data messages, but FD patches exchange "
-                         "all data in device memory");
-  }
   if (not has_external_faces()) {
     return;
   }

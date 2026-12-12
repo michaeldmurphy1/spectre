@@ -20,7 +20,6 @@
 #include "Domain/Tags.hpp"
 #include "Evolution/DgSubcell/ReconstructionMethod.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
@@ -52,12 +51,6 @@ class EquationOfState;
 /// \endcond
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
-/// The faces of a DG patch processed on the host (see
-/// `evolution::dg::dg_patch::HostFaces`)
-using HostFaces =
-    evolution::dg::dg_patch::HostFaces<BoundaryCorrectionOnDevice,
-                                       subcell::evolved_tags_on_device>;
-
 /*!
  * \brief The faces of the elements of a DG patch whose neighbors are FD
  * elements (of FD patches), whose data is exchanged with them in device

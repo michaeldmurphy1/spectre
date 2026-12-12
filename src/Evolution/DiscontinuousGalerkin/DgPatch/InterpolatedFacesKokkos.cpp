@@ -13,7 +13,6 @@
 #include "DataStructures/Matrix.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/MatrixProductsKokkos.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
-#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 namespace evolution::dg::dg_patch {
@@ -126,27 +125,11 @@ DeviceInterpolatedFaces::DeviceInterpolatedFaces(
     }
   }
   Kokkos::deep_copy(exec, matrices_, host_matrices);
-  neighbor_data_ = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>{
-      Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                         "DG patch interpolated faces' neighbor data"),
-      data_size};
   device_neighbor_data_ = Kokkos::View<double*>{
       Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
                          "DG patch interpolated faces' neighbor data"),
       data_size};
   exec.fence("DG patch interpolated faces");
-}
-
-gsl::span<double> DeviceInterpolatedFaces::neighbor_data(const size_t i) const {
-  return {neighbor_data_.data() + host_data_offsets_[i],  // NOLINT
-          host_data_sizes_[i]};
-}
-
-void DeviceInterpolatedFaces::copy_to_device(
-    const Kokkos::DefaultExecutionSpace& exec) const {
-  if (size() > 0) {
-    Kokkos::deep_copy(exec, device_neighbor_data_, neighbor_data_);
-  }
 }
 
 void DeviceInterpolatedFaces::apply(

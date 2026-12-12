@@ -40,9 +40,8 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/HostFaces.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingAndFdFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingFacesKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -74,22 +73,7 @@ namespace {
 using evolution::dg::dg_patch::DgPatchElements;
 using evolution::patches::PatchTable;
 
-// A boundary correction that is the difference of the data on both sides
-struct DifferenceCorrection {
-  using dg_package_field_tags = tmpl::list<::Tags::TempI<0, 3>>;
-  static void dg_boundary_terms(
-      const gsl::not_null<tnsr::I<DataVector, 3>*> correction,
-      const tnsr::I<DataVector, 3>& interior,
-      const tnsr::I<DataVector, 3>& exterior,
-      const dg::Formulation /*formulation*/) {
-    for (size_t i = 0; i < 3; ++i) {
-      correction->get(i) = interior.get(i) - exterior.get(i);
-    }
-  }
-};
-using CorrectedTags = tmpl::list<::Tags::TempI<1, 3>>;
-using HostFaces =
-    evolution::dg::dg_patch::HostFaces<DifferenceCorrection, CorrectedTags>;
+using evolution::dg::dg_patch::NonconformingAndFdFaces;
 
 // The `RotatedBricks` domain with 8 blocks of different orientations and one
 // element per block, periodic
@@ -165,7 +149,7 @@ void test_device_faces() {
   const size_t number_of_elements = elements.number_of_elements();
   REQUIRE(number_of_elements == 8);
   CHECK(elements.face_directions().size() == 6);
-  CHECK(elements.host_faces().empty());
+  CHECK(elements.nonconforming_and_fd_faces().empty());
 
   // The data on each face of each element
   std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>> packaged{};
@@ -248,7 +232,7 @@ void test_refined_neighbors() {
       const DgPatchElements elements{exec,       domain, patch_table, patch,
                                      refinement, 0.0,    {}};
       const auto& ids = elements.element_ids();
-      CHECK(elements.host_faces().empty());
+      CHECK(elements.nonconforming_and_fd_faces().empty());
       const auto full = [](const auto& mortar_size) {
         return alg::all_of(mortar_size, [](const auto segment) {
           return segment == Spectral::SegmentSize::Full;
@@ -299,115 +283,8 @@ void test_refined_neighbors() {
   }
 }
 
-// With one element per patch and all faces processed on the host (which DG
-// patches exchange in device memory, see `test_exchanged_faces`), the
-// neighbors' data that arrives is the data at the same points
-void test_host_faces() {
-  const auto domain_creator = creator();
-  const auto domain = domain_creator.create_domain();
-  const auto patch_table = table(domain, domain_creator, 1);
-  const size_t number_of_patches = patch_table.number_of_patches();
-  REQUIRE(number_of_patches == 8);
-  const Kokkos::DefaultExecutionSpace exec{};
-  std::vector<DgPatchElements> elements{};
-  std::vector<HostFaces> host_faces{};
-  std::vector<std::vector<HostFaces::PackagedData>> packaged{};
-  for (size_t patch = 0; patch < number_of_patches; ++patch) {
-    elements.emplace_back(exec, domain, patch_table, patch,
-                          domain_creator.initial_refinement_levels(), 0.0,
-                          ::domain::FunctionsOfTimeMap{});
-    const auto& patch_elements = elements.back();
-    const Mesh<3>& mesh = patch_elements.dg_mesh();
-    REQUIRE(patch_elements.face_directions().size() == 6);
-    std::vector<std::pair<size_t, Direction<3>>> faces{};
-    std::vector<HostFaces::PackagedData> patch_packaged{};
-    const auto element_values = values(patch_elements.element_maps()[0], mesh);
-    for (const Direction<3>& direction : patch_elements.face_directions()) {
-      faces.emplace_back(0, direction);
-      auto& data = patch_packaged.emplace_back(
-          mesh.slice_away(direction.dimension()).number_of_grid_points());
-      get<::Tags::TempI<0, 3>>(data) =
-          face_values(element_values, mesh, direction);
-    }
-    host_faces.emplace_back(
-        domain, patch_table, patch_elements.elements(), mesh, faces,
-        domain_creator.initial_refinement_levels(),
-        domain_creator.initial_extents(), Spectral::Quadrature::GaussLobatto);
-    packaged.push_back(std::move(patch_packaged));
-  }
-
-  // The messages of all patches, routed to the patches of their receivers
-  std::vector<HostFaces::Messages> received(number_of_patches);
-  const TimeStepId next_time_step_id{true, 0, Time{Slab{0.0, 1.0}, {1, 2}}};
-  for (size_t patch = 0; patch < number_of_patches; ++patch) {
-    for (auto& message :
-         host_faces[patch].messages(packaged[patch], next_time_step_id, 2)) {
-      CHECK(message.data.validity_range == next_time_step_id);
-      CHECK(message.data.integration_order == 2);
-      CHECK(message.data.tci_status == 0);
-      CHECK_FALSE(message.data.ghost_cell_data.has_value());
-      CHECK(message.data.volume_mesh_ghost_cell_data ==
-            elements[patch].dg_mesh());
-      const size_t receiver_patch =
-          patch_table.location(message.receiver).patch;
-      received[receiver_patch].emplace_back(message.receiver, message.sender,
-                                            std::move(message.data));
-    }
-  }
-  for (size_t patch = 0; patch < number_of_patches; ++patch) {
-    CAPTURE(patch);
-    CHECK(received[patch].size() == 6);
-    CHECK(host_faces[patch].received_all(received[patch]));
-    auto missing = received[patch];
-    missing.pop_back();
-    CHECK_FALSE(host_faces[patch].received_all(missing));
-    // The right number of messages, but one neighbor's twice
-    auto twice = missing;
-    twice.push_back(missing.front());
-    CHECK(host_faces[patch].received_all(twice));
-    CHECK_THROWS_WITH(host_faces[patch].receive(std::move(twice)),
-                      Catch::Matchers::ContainsSubstring("twice"));
-    host_faces[patch].receive(std::move(received[patch]));
-    std::vector<HostFaces::Corrections> corrections{};
-    host_faces[patch].boundary_corrections(make_not_null(&corrections),
-                                           packaged[patch],
-                                           DifferenceCorrection{}, true);
-    REQUIRE(corrections.size() == 6);
-    for (const auto& face_corrections : corrections) {
-      for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
-        CHECK(max(abs(component)) < 1.0e-14);
-      }
-    }
-    // The conforming faces get the neighbors' data at their points, which is
-    // the data at the same points, and the corrections of the others only
-    for (size_t f = 0; f < 6; ++f) {
-      CHECK(host_faces[patch].corrections_from_exterior(f));
-    }
-    std::vector<HostFaces::PackagedData> exterior{};
-    host_faces[patch].exterior_data(make_not_null(&exterior));
-    REQUIRE(exterior.size() == 6);
-    for (size_t f = 0; f < 6; ++f) {
-      const auto& exterior_values = get<::Tags::TempI<0, 3>>(exterior[f]);
-      const auto& interior_values =
-          get<::Tags::TempI<0, 3>>(packaged[patch][f]);
-      CHECK_ITERABLE_APPROX(exterior_values, interior_values);
-      corrections[f].initialize(corrections[f].number_of_grid_points(), 7.0);
-    }
-    host_faces[patch].boundary_corrections(make_not_null(&corrections),
-                                           packaged[patch],
-                                           DifferenceCorrection{}, false);
-    for (const auto& face_corrections : corrections) {
-      for (const auto& component : get<::Tags::TempI<1, 3>>(face_corrections)) {
-        CHECK(min(component) == 7.0);
-      }
-    }
-  }
-}
-
-// With one element in an FD patch and one DG element per patch, the
-// faces with the FD neighbor send it their ghost data with their packaged
-// data, and keep the ghost data it sends for the caller. With all patches in
-// the process, they exchange no messages with it.
+// With one element in an FD patch and one DG element per patch, the faces
+// with the FD neighbor are the only faces with FD or non-conforming neighbors
 void test_fd_neighbor_faces() {
   // A periodic brick of 2x2x2 elements in one block, so the FD neighbors are
   // aligned
@@ -434,7 +311,6 @@ void test_fd_neighbor_faces() {
   const size_t number_of_patches = patch_table.number_of_patches();
   REQUIRE(number_of_patches == 8);
   const Kokkos::DefaultExecutionSpace exec{};
-  const TimeStepId next_time_step_id{true, 0, Time{Slab{0.0, 1.0}, {1, 2}}};
   size_t number_of_fd_faces = 0;
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
     if (patch_table.method(patch) !=
@@ -449,119 +325,33 @@ void test_fd_neighbor_faces() {
                                    domain_creator.initial_refinement_levels(),
                                    0.0,
                                    ::domain::FunctionsOfTimeMap{}};
-    const Mesh<3>& mesh = elements.dg_mesh();
     std::vector<std::pair<size_t, Direction<3>>> faces{};
-    std::vector<HostFaces::PackagedData> packaged{};
-    for (const auto& [slot, face] : elements.host_faces()) {
+    for (const auto& [slot, face] : elements.nonconforming_and_fd_faces()) {
       const Direction<3>& direction = elements.face_directions()[face];
+      const auto& neighbors =
+          elements.elements()[slot].neighbors().at(direction);
+      CHECK(*neighbors.begin() == fd_element);
       faces.emplace_back(slot, direction);
-      packaged.emplace_back(
-          mesh.slice_away(direction.dimension()).number_of_grid_points(), 1.0);
     }
-    const DataVector element_ghost_data{1.0, 2.0, 3.0};
-    const std::vector<gsl::span<const double>> ghost_data{
-        {element_ghost_data.data(), element_ghost_data.size()}};
-    for (const bool on_device : {false, true}) {
-      CAPTURE(on_device);
-      HostFaces host_faces{domain,
-                           patch_table,
-                           elements.elements(),
-                           mesh,
-                           faces,
-                           domain_creator.initial_refinement_levels(),
-                           domain_creator.initial_extents(),
-                           Spectral::Quadrature::GaussLobatto,
-                           on_device};
-      std::vector<size_t> fd_faces{};
-      for (size_t f = 0; f < faces.size(); ++f) {
-        const auto& neighbors =
-            elements.elements()[faces[f].first].neighbors().at(faces[f].second);
-        const bool fd_neighbor = *neighbors.begin() == fd_element;
-        CHECK(host_faces.neighbor_is_fd(f) == fd_neighbor);
-        CHECK(host_faces.exchanged_on_device(f) == (fd_neighbor and on_device));
-        if (fd_neighbor) {
-          fd_faces.push_back(f);
-          CHECK(host_faces.corrections_from_exterior(f));
-        }
-      }
-      number_of_fd_faces += fd_faces.size();
-      // The messages to the FD neighbor hold the ghost data and the packaged
-      // data, unless the data is exchanged in device memory
-      const auto messages =
-          host_faces.messages(packaged, next_time_step_id, 2, ghost_data);
-      size_t messages_to_fd = 0;
-      for (const auto& message : messages) {
-        if (message.receiver == fd_element) {
-          ++messages_to_fd;
-          CHECK(message.data.ghost_cell_data == element_ghost_data);
-          CHECK(message.data.volume_mesh_ghost_cell_data == mesh);
-          CHECK(message.data.boundary_correction_data.has_value());
-        } else {
-          CHECK_FALSE(message.data.ghost_cell_data.has_value());
-        }
-      }
-      CHECK(messages_to_fd == (on_device ? 0 : fd_faces.size()));
-      CHECK(messages.size() ==
-            faces.size() - (on_device ? fd_faces.size() : 0));
-      if (fd_faces.empty()) {
-        continue;
-      }
-      if (not on_device) {
-        CHECK_THROWS_WITH(
-            host_faces.messages(packaged, next_time_step_id, 2),
-            Catch::Matchers::ContainsSubstring("No ghost data for the FD"));
-      }
-
-      // The neighbors' messages: the FD neighbor's ghost cells (unless they
-      // are exchanged in device memory) and the others' packaged data
-      HostFaces::Messages received{};
-      for (size_t f = 0; f < faces.size(); ++f) {
-        const auto& [slot, direction] = faces[f];
-        const ElementId<3>& receiver = elements.elements()[slot].id();
-        const ElementId<3>& neighbor =
-            *elements.elements()[slot].neighbors().at(direction).begin();
-        evolution::dg::BoundaryData<3> data{};
-        data.volume_mesh = mesh;
-        data.volume_mesh_ghost_cell_data = mesh;
-        data.validity_range = next_time_step_id;
-        data.integration_order = 2;
-        if (host_faces.neighbor_is_fd(f)) {
-          if (on_device) {
-            continue;
-          }
-          data.ghost_cell_data = DataVector{static_cast<double>(f), 5.0};
-        } else {
-          data.boundary_correction_mesh =
-              mesh.slice_away(direction.dimension());
-          data.boundary_correction_data =
-              DataVector{3 * packaged[f].number_of_grid_points(), 1.0};
-        }
-        received.emplace_back(receiver, DirectionalId<3>{direction, neighbor},
-                              std::move(data));
-      }
-      CHECK(host_faces.received_all(received));
-      host_faces.receive(std::move(received));
-      for (const size_t f : fd_faces) {
-        if (not on_device) {
-          CHECK(host_faces.neighbor_data(f) ==
-                DataVector{static_cast<double>(f), 5.0});
-        }
-      }
-      // The caller reconstructs the FD neighbors' data on the faces
-      std::vector<HostFaces::PackagedData> exterior(faces.size());
-      host_faces.exterior_data(make_not_null(&exterior));
-      for (const size_t f : fd_faces) {
-        CHECK(exterior[f].number_of_grid_points() == 0);
-      }
-      std::vector<HostFaces::Corrections> corrections{};
-      CHECK_THROWS_WITH(
-          host_faces.boundary_corrections(make_not_null(&corrections), packaged,
-                                          DifferenceCorrection{}, true),
-          Catch::Matchers::ContainsSubstring(
-              "is interpolated or reconstructed by the caller"));
+    const NonconformingAndFdFaces nonconforming_and_fd_faces{
+        domain,
+        patch_table,
+        elements.elements(),
+        elements.dg_mesh(),
+        faces,
+        domain_creator.initial_refinement_levels(),
+        domain_creator.initial_extents(),
+        Spectral::Quadrature::GaussLobatto};
+    REQUIRE(nonconforming_and_fd_faces.size() == faces.size());
+    for (size_t f = 0; f < faces.size(); ++f) {
+      CHECK(nonconforming_and_fd_faces.neighbor_is_fd(f));
+      CHECK_FALSE(nonconforming_and_fd_faces.interpolates_neighbor(f));
+      CHECK_FALSE(nonconforming_and_fd_faces.averages_neighbors(f));
     }
+    number_of_fd_faces += faces.size();
   }
-  CHECK(number_of_fd_faces > 0);
+  // The FD element's 6 faces (two in each dimension, periodic)
+  CHECK(number_of_fd_faces == 6);
 }
 
 // The packaged data of the faces of the elements of a patch, scaled by
@@ -608,7 +398,7 @@ void test_exchanged_faces() {
     elements.emplace_back(exec, domain, patch_table, patch,
                           domain_creator.initial_refinement_levels(), 0.0,
                           ::domain::FunctionsOfTimeMap{});
-    CHECK(elements.back().host_faces().empty());
+    CHECK(elements.back().nonconforming_and_fd_faces().empty());
     REQUIRE(elements.back().exchanged_faces().size() == 6);
     // The faces' data is in the batches of the faces' directions
     std::vector<std::pair<size_t, size_t>> batches{};
@@ -686,7 +476,7 @@ void test_exchanged_faces() {
 // With one element per patch and 4 and 5 points per dimension in the lower
 // and upper blocks in z, the faces between them are exchanged with the data of
 // the side with fewer points projected onto the mortar, and each face gathers
-// the neighbor's data that `HostFaces` would send: on the neighbor's mortar,
+// the neighbor's data that an element would send: on the neighbor's mortar,
 // oriented
 void test_exchanged_projected_faces() {
   const auto domain_creator = creator();
@@ -709,7 +499,7 @@ void test_exchanged_projected_faces() {
     elements.emplace_back(exec, domain, patch_table, patch,
                           domain_creator.initial_refinement_levels(), 0.0,
                           ::domain::FunctionsOfTimeMap{});
-    CHECK(elements.back().host_faces().empty());
+    CHECK(elements.back().nonconforming_and_fd_faces().empty());
     REQUIRE(elements.back().exchanged_faces().size() == 6);
   }
   using Data = Variables<tmpl::list<::Tags::TempI<0, 3>>>;
@@ -890,13 +680,12 @@ void test_host_geometry() {
   }
 }
 
-// The data of chosen elements copied to and from host memory, and the faces
-// processed on the host grouped by direction
+// The data of chosen elements copied between batches (and from host memory),
+// and the faces with FD neighbors grouped by direction
 void test_gather_and_scatter() {
   const auto domain_creator = creator();
   const auto domain = domain_creator.create_domain();
-  // One DG element, whose neighbors are FD elements, so all its faces are
-  // processed on the host
+  // One DG element, whose neighbors are FD elements
   const PatchTable<3> patch_table{
       domain.blocks(), domain_creator.initial_refinement_levels(),
       [&](const Element<3>& element) -> PatchTable<3>::Kind {
@@ -915,56 +704,98 @@ void test_gather_and_scatter() {
   const DgPatchElements elements{
       exec, domain, patch_table, 0, domain_creator.initial_refinement_levels(),
       0.0,  {}};
-  REQUIRE(elements.host_faces().size() == 6);
+  REQUIRE(elements.nonconforming_and_fd_faces().size() == 6);
   for (size_t face = 0; face < elements.face_directions().size(); ++face) {
-    const auto& in_direction = elements.host_faces_in_direction(face);
-    REQUIRE(in_direction.host_faces.size() == 1);
-    CHECK(elements.host_faces()[in_direction.host_faces[0]] ==
+    const auto& in_direction =
+        elements.nonconforming_and_fd_faces_in_direction(face);
+    REQUIRE(in_direction.faces.size() == 1);
+    CHECK(elements.nonconforming_and_fd_faces()[in_direction.faces[0]] ==
           std::pair<size_t, size_t>{0, face});
     CHECK(Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
                                               in_direction.slots)(0) == 0);
   }
 
-  // Gather elements 3 and 1 of 4, and scatter them back to 0 and 2
+  // Gather elements 3 and 1 of 4, and scatter them back to 0 and 2, from
+  // device memory and from host memory
   const size_t points = 5;
   const size_t components = 3;
   const Kokkos::View<double***, Kokkos::LayoutLeft> source{"source", points,
                                                            components, 4};
-  const auto host_source = Kokkos::create_mirror_view(source);
+  // A copy, as a mirror view would alias the source on host backends
+  const auto host_source = Kokkos::create_mirror(Kokkos::HostSpace{}, source);
+  const auto value = [](const size_t i, const size_t c, const size_t e) {
+    return static_cast<double>(100 * e + 10 * c + i);
+  };
   for (size_t i = 0; i < points; ++i) {
     for (size_t c = 0; c < components; ++c) {
       for (size_t e = 0; e < 4; ++e) {
-        host_source(i, c, e) = static_cast<double>(100 * e + 10 * c + i);
+        host_source(i, c, e) = value(i, c, e);
       }
     }
   }
-  Kokkos::deep_copy(source, host_source);
-  const Kokkos::View<size_t*> slots{"slots", 2};
-  const auto host_slots = Kokkos::create_mirror_view(slots);
-  host_slots(0) = 3;
-  host_slots(1) = 1;
-  Kokkos::deep_copy(slots, host_slots);
-  const evolution::dg::dg_patch::HostBatchView gathered{"gathered", points,
-                                                        components, 2};
-  evolution::dg::dg_patch::gather_elements(exec, gathered, source, slots);
-  exec.fence();
-  for (size_t i = 0; i < points; ++i) {
-    for (size_t c = 0; c < components; ++c) {
-      CHECK(gathered(i, c, 0) == host_source(i, c, 3));
-      CHECK(gathered(i, c, 1) == host_source(i, c, 1));
+  const auto to_slots = [&exec](const std::vector<size_t>& values) {
+    const Kokkos::View<size_t*> result{"slots", values.size()};
+    const auto host_result = Kokkos::create_mirror_view(result);
+    for (size_t k = 0; k < values.size(); ++k) {
+      host_result(k) = values[k];
+    }
+    Kokkos::deep_copy(exec, result, host_result);
+    exec.fence();
+    return result;
+  };
+  const Kokkos::View<double***, Kokkos::LayoutLeft> gathered{"gathered", points,
+                                                             components, 2};
+  const evolution::dg::dg_patch::HostBatchView host_gathered{
+      "host gathered", points, components, 2};
+  for (const bool from_host : {false, true}) {
+    CAPTURE(from_host);
+    Kokkos::deep_copy(source, host_source);
+    evolution::dg::dg_patch::gather_device_elements(exec, gathered, source,
+                                                    to_slots({3, 1}));
+    const auto host_result =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gathered);
+    for (size_t i = 0; i < points; ++i) {
+      for (size_t c = 0; c < components; ++c) {
+        CHECK(host_result(i, c, 0) == value(i, c, 3));
+        CHECK(host_result(i, c, 1) == value(i, c, 1));
+        host_gathered(i, c, 0) = host_result(i, c, 0);
+        host_gathered(i, c, 1) = host_result(i, c, 1);
+      }
+    }
+    if (from_host) {
+      evolution::dg::dg_patch::scatter_elements(exec, source, host_gathered,
+                                                to_slots({0, 2}));
+    } else {
+      evolution::dg::dg_patch::scatter_device_elements(exec, source, gathered,
+                                                       to_slots({0, 2}));
+    }
+    const auto scattered =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, source);
+    for (size_t i = 0; i < points; ++i) {
+      for (size_t c = 0; c < components; ++c) {
+        CHECK(scattered(i, c, 0) == value(i, c, 3));
+        CHECK(scattered(i, c, 1) == value(i, c, 1));
+        CHECK(scattered(i, c, 2) == value(i, c, 1));
+        CHECK(scattered(i, c, 3) == value(i, c, 3));
+      }
     }
   }
-  host_slots(0) = 0;
-  host_slots(1) = 2;
-  Kokkos::deep_copy(slots, host_slots);
-  evolution::dg::dg_patch::scatter_elements(exec, source, gathered, slots);
-  Kokkos::deep_copy(host_source, source);
+
+  // Adding to elements 0 and 2 after zeroing element 2
+  Kokkos::deep_copy(source, host_source);
+  evolution::dg::dg_patch::gather_device_elements(exec, gathered, source,
+                                                  to_slots({3, 1}));
+  evolution::dg::dg_patch::zero_device_elements(exec, source, to_slots({2}));
+  evolution::dg::dg_patch::scatter_device_elements(exec, source, gathered,
+                                                   to_slots({0, 2}), true);
+  const auto added =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, source);
   for (size_t i = 0; i < points; ++i) {
     for (size_t c = 0; c < components; ++c) {
-      CHECK(host_source(i, c, 0) == static_cast<double>(300 + 10 * c + i));
-      CHECK(host_source(i, c, 1) == static_cast<double>(100 + 10 * c + i));
-      CHECK(host_source(i, c, 2) == static_cast<double>(100 + 10 * c + i));
-      CHECK(host_source(i, c, 3) == static_cast<double>(300 + 10 * c + i));
+      CHECK(added(i, c, 0) == value(i, c, 0) + value(i, c, 3));
+      CHECK(added(i, c, 1) == value(i, c, 1));
+      CHECK(added(i, c, 2) == value(i, c, 1));
+      CHECK(added(i, c, 3) == value(i, c, 3));
     }
   }
 }
@@ -1189,14 +1020,21 @@ void test_interpolated_faces(const size_t number_of_components,
   const evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated{
       exec, faces, number_of_directions, number_of_components};
   CHECK(interpolated.size() == 3);
+  // The neighbors' data of each face, written into the device's buffer
+  std::vector<DataVector> neighbor_data{};
+  const auto host_neighbor_data = Kokkos::create_mirror_view(
+      Kokkos::HostSpace{}, interpolated.device_neighbor_data());
   for (size_t f = 0; f < faces.size(); ++f) {
-    const auto data = interpolated.neighbor_data(f);
-    REQUIRE(data.size() == faces[f].matrix.columns() * number_of_components);
+    REQUIRE(interpolated.data_size(f) ==
+            faces[f].matrix.columns() * number_of_components);
+    DataVector& data = neighbor_data.emplace_back(interpolated.data_size(f));
     for (size_t k = 0; k < data.size(); ++k) {
       data[k] = std::sin(static_cast<double>(k + 7 * f));
+      host_neighbor_data(interpolated.data_offset(f) + k) = data[k];
     }
   }
-  interpolated.copy_to_device(exec);
+  Kokkos::deep_copy(exec, interpolated.device_neighbor_data(),
+                    host_neighbor_data);
   for (size_t direction = 0; direction < number_of_directions; ++direction) {
     CAPTURE(direction);
     const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
@@ -1217,7 +1055,7 @@ void test_interpolated_faces(const size_t number_of_components,
             continue;
           }
           const size_t f = static_cast<size_t>(face - faces.begin());
-          const auto data = interpolated.neighbor_data(f);
+          const DataVector& data = neighbor_data[f];
           const size_t columns = face->matrix.columns();
           double expected = 0.0;
           for (size_t j = 0; j < columns; ++j) {
@@ -1266,14 +1104,15 @@ void test_nonconforming_faces() {
   const Kokkos::DefaultExecutionSpace exec{};
   std::vector<DgPatchElements> elements{};
   // For each patch: the non-conforming faces (slot and face direction index),
-  // their data through messages and in device memory, and the packaged data
-  // on all faces (on the host and the device)
+  // their setup, and the packaged data on them (on the host, by face, indexed
+  // by point and then component) and on all faces (on the device)
   std::vector<std::vector<std::pair<size_t, size_t>>> faces(number_of_patches);
-  std::vector<HostFaces> host_faces{};
-  std::vector<HostFaces> device_faces{};
-  std::vector<std::vector<HostFaces::PackagedData>> packaged(number_of_patches);
+  std::vector<NonconformingAndFdFaces> device_faces{};
+  std::vector<std::vector<DataVector>> packaged(number_of_patches);
   std::vector<std::vector<Kokkos::View<double***, Kokkos::LayoutLeft>>> batches(
       number_of_patches);
+  // The patch and index of each face, by direction and element
+  std::unordered_map<DirectionalId<3>, std::pair<size_t, size_t>> face_of{};
   size_t number_of_averaging_faces = 0;
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
     const auto& patch_elements = elements.emplace_back(
@@ -1305,75 +1144,103 @@ void test_nonconforming_faces() {
       Kokkos::deep_copy(batch, host_batch);
     }
     std::vector<std::pair<size_t, Direction<3>>> face_list{};
-    for (const auto& [slot, face] : patch_elements.host_faces()) {
+    for (const auto& [slot, face] :
+         patch_elements.nonconforming_and_fd_faces()) {
       const Direction<3>& direction = face_directions[face];
-      const auto& neighbors =
-          patch_elements.elements()[slot].neighbors().at(direction);
+      const Element<3>& element = patch_elements.elements()[slot];
+      const auto& neighbors = element.neighbors().at(direction);
       if (neighbors.are_conforming()) {
         continue;
       }
+      face_of.emplace(DirectionalId<3>{direction, element.id()},
+                      std::pair{patch, faces[patch].size()});
       faces[patch].emplace_back(slot, face);
       face_list.emplace_back(slot, direction);
-      auto& data = packaged[patch].emplace_back(
-          mesh.slice_away(direction.dimension()).number_of_grid_points());
-      get<::Tags::TempI<0, 3>>(data) =
-          face_values(element_values[slot], mesh, direction);
+      const auto on_face = face_values(element_values[slot], mesh, direction);
+      const size_t number_of_face_points = get<0>(on_face).size();
+      DataVector& data =
+          packaged[patch].emplace_back(3 * number_of_face_points);
+      for (size_t c = 0; c < 3; ++c) {
+        for (size_t i = 0; i < number_of_face_points; ++i) {
+          data[i + c * number_of_face_points] = on_face.get(c)[i];
+        }
+      }
       number_of_averaging_faces += neighbors.size() > 1 ? 1 : 0;
     }
     CHECK_FALSE(faces[patch].empty());
-    // Without exchanging on the device, the faces exchange messages and the
-    // host interpolates
-    host_faces.emplace_back(domain, patch_table, patch_elements.elements(),
-                            mesh, face_list, initial_refinement_levels,
-                            initial_extents, Spectral::Quadrature::GaussLobatto,
-                            false);
     device_faces.emplace_back(domain, patch_table, patch_elements.elements(),
                               mesh, face_list, initial_refinement_levels,
                               initial_extents,
-                              Spectral::Quadrature::GaussLobatto, true);
+                              Spectral::Quadrature::GaussLobatto);
   }
   CHECK(number_of_averaging_faces == 1);
 
-  // Through messages, routed to the patches of their receivers
-  std::vector<HostFaces::Messages> received(number_of_patches);
-  const TimeStepId next_time_step_id{true, 0, Time{Slab{0.0, 1.0}, {1, 2}}};
-  for (size_t patch = 0; patch < number_of_patches; ++patch) {
-    CHECK(device_faces[patch]
-              .messages(packaged[patch], next_time_step_id, 2)
-              .empty());
-    CHECK(device_faces[patch].received_all({}));
-    for (auto& message :
-         host_faces[patch].messages(packaged[patch], next_time_step_id, 2)) {
-      received[patch_table.location(message.receiver).patch].emplace_back(
-          message.receiver, message.sender, std::move(message.data));
+  // The exterior data of each face, by patch and face, as an element gets it:
+  // the data of a single neighbor interpolated to the face's points, or the
+  // average of the data of several neighbors interpolated to some of them
+  const auto times_matrix = [](const Matrix& matrix, const DataVector& data,
+                               const size_t row, const size_t component) {
+    double result = 0.0;
+    for (size_t j = 0; j < matrix.columns(); ++j) {
+      result += matrix(row, j) * data[j + component * matrix.columns()];
     }
-  }
-  // The exterior data of each face, by patch and face
+    return result;
+  };
   std::vector<std::vector<DataVector>> expected(number_of_patches);
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
     CAPTURE(patch);
-    HostFaces& patch_faces = host_faces[patch];
-    REQUIRE(patch_faces.received_all(received[patch]));
-    // The faces exchanged in device memory expect no messages
-    if (patch == 0) {
-      auto messages = received[patch];
-      CHECK_THROWS_WITH(device_faces[patch].receive(std::move(messages)),
-                        Catch::Matchers::ContainsSubstring(
-                            "instead of one from each of 0 neighbors"));
-    }
-    patch_faces.receive(std::move(received[patch]));
-    std::vector<HostFaces::PackagedData> exterior{};
-    patch_faces.exterior_data(make_not_null(&exterior));
+    const auto& patch_faces = device_faces[patch];
     for (size_t f = 0; f < patch_faces.size(); ++f) {
-      CHECK(device_faces[patch].exchanged_on_device(f));
-      CHECK(device_faces[patch].averages_neighbors(f) !=
-            device_faces[patch].interpolated_on_device(f));
-      CHECK_FALSE(patch_faces.exchanged_on_device(f));
-      CHECK_FALSE(patch_faces.interpolated_on_device(f));
+      const auto [slot, face] = faces[patch][f];
+      const Element<3>& element = elements[patch].elements()[slot];
+      const Direction<3>& direction = elements[patch].face_directions()[face];
+      const auto& neighbors = element.neighbors().at(direction);
+      CHECK_FALSE(patch_faces.neighbor_is_fd(f));
+      CHECK(patch_faces.averages_neighbors(f) !=
+            patch_faces.interpolates_neighbor(f));
+      const auto neighbor_face = [&](const ElementId<3>& neighbor) {
+        return face_of.at(DirectionalId<3>{
+            neighbors.orientation(neighbor)(direction.opposite()), neighbor});
+      };
+      const size_t number_of_points = packaged[patch][f].size() / 3;
       DataVector& face_expected =
-          expected[patch].emplace_back(exterior[f].size());
-      std::copy_n(exterior[f].data(), exterior[f].size(),
-                  face_expected.begin());
+          expected[patch].emplace_back(3 * number_of_points, 0.0);
+      if (patch_faces.interpolates_neighbor(f)) {
+        CHECK_FALSE(patch_faces.neighbor_interpolates(f));
+        const auto [neighbor_patch, neighbor_index] =
+            neighbor_face(*neighbors.begin());
+        const Matrix& matrix = patch_faces.interpolation_matrix(f);
+        REQUIRE(matrix.rows() == number_of_points);
+        for (size_t c = 0; c < 3; ++c) {
+          for (size_t i = 0; i < number_of_points; ++i) {
+            face_expected[i + c * number_of_points] = times_matrix(
+                matrix, packaged[neighbor_patch][neighbor_index], i, c);
+          }
+        }
+        continue;
+      }
+      std::vector<size_t> contributors(number_of_points, 0);
+      for (const auto& neighbor : neighbors) {
+        const auto [neighbor_patch, neighbor_index] = neighbor_face(neighbor);
+        const auto& neighbor_faces = device_faces[neighbor_patch];
+        const Matrix& matrix =
+            neighbor_faces.matrix_to_neighbor(neighbor_index);
+        const auto& points = neighbor_faces.neighbor_points(neighbor_index);
+        for (size_t i = 0; i < points.size(); ++i) {
+          ++contributors[points[i]];
+          for (size_t c = 0; c < 3; ++c) {
+            face_expected[points[i] + c * number_of_points] += times_matrix(
+                matrix, packaged[neighbor_patch][neighbor_index], i, c);
+          }
+        }
+      }
+      for (size_t i = 0; i < number_of_points; ++i) {
+        REQUIRE(contributors[i] > 0);
+        for (size_t c = 0; c < 3; ++c) {
+          face_expected[i + c * number_of_points] /=
+              static_cast<double>(contributors[i]);
+        }
+      }
     }
   }
 
@@ -1382,7 +1249,7 @@ void test_nonconforming_faces() {
       number_of_patches);
   std::vector<NonconformingFaces> nonconforming(number_of_patches);
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
-    const HostFaces& patch_faces = device_faces[patch];
+    const NonconformingAndFdFaces& patch_faces = device_faces[patch];
     const auto& patch_elements = elements[patch];
     std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face>
         interpolated_faces{};
@@ -1468,7 +1335,6 @@ void test_nonconforming_faces() {
          nonconforming[patch].neighbor_patches()) {
       notices.emplace_back(neighbor_patch, 1);
     }
-    interpolated[patch].copy_to_device(exec);
     nonconforming[patch].read(exec, notices);
     const auto& patch_elements = elements[patch];
     for (size_t face = 0; face < batches[patch].size(); ++face) {
@@ -1503,7 +1369,6 @@ void test_nonconforming_faces() {
 SPECTRE_TEST_CASE("Unit.Evolution.DgPatch.Faces", "[Unit][Evolution][Kokkos]") {
   test_device_faces();
   test_refined_neighbors();
-  test_host_faces();
   test_fd_neighbor_faces();
   test_exchanged_faces();
   test_exchanged_projected_faces();

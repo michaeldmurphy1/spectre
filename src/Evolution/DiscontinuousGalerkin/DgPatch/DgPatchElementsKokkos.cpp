@@ -134,15 +134,14 @@ DgPatchElements::DgPatchElements(
       }
       const auto& neighbors = element.neighbors().at(direction);
       // The face's mesh as the mortars see it (e.g., Fourier on the faces of
-      // filled cylinders), as `HostFaces` and `Initialization::Mortars` set
-      // it up
+      // filled cylinders), as `Initialization::Mortars` sets it up
       const Mesh<2> interface_mesh = mesh.on_interface(direction.dimension());
       // The mortar with a conforming neighbor, if the face's data can be
       // exchanged with it in device memory: a DG neighbor whose face has the
       // same bases (patches of other kinds can have other bases on the face,
       // e.g. cylinder centers and their wedges), so that there is a mortar.
       // Each side sends its packaged data on the mortar, projected if needed,
-      // as `HostFaces` does.
+      // as `ApplyBoundaryCorrections` does.
       const auto mortar_with =
           [&](const ElementId<3>& neighbor_id) -> std::optional<ExchangedFace> {
         const auto& neighbor_location = patch_table.location(neighbor_id);
@@ -223,7 +222,7 @@ DgPatchElements::DgPatchElements(
         return result;
       };
       if (not neighbors.are_conforming()) {
-        host_faces_.emplace_back(slot, face);
+        nonconforming_and_fd_faces_.emplace_back(slot, face);
         continue;
       }
       std::vector<ExchangedFace> mortars{};
@@ -235,7 +234,7 @@ DgPatchElements::DgPatchElements(
         mortars.push_back(std::move(*mortar));
       }
       if (mortars.size() != neighbors.size()) {
-        host_faces_.emplace_back(slot, face);
+        nonconforming_and_fd_faces_.emplace_back(slot, face);
         continue;
       }
       // A single neighbor in the patch at the same points: the exterior data
@@ -294,59 +293,37 @@ DgPatchElements::DgPatchElements(
     device_faces_.push_back(std::move(device_faces));
   }
 
-  // The host faces and boundary faces by direction
+  // The faces with FD or non-conforming neighbors and the boundary faces by
+  // direction
   const auto by_direction =
       [this, &exec](
-          const gsl::not_null<std::vector<HostFacesInDirection>*> in_directions,
+          const gsl::not_null<std::vector<FacesInDirection>*> in_directions,
           const std::vector<std::pair<size_t, size_t>>& faces) {
         in_directions->resize(face_directions_.size());
         for (size_t f = 0; f < faces.size(); ++f) {
-          (*in_directions)[faces[f].second].host_faces.push_back(f);
+          (*in_directions)[faces[f].second].faces.push_back(f);
         }
         for (auto& in_direction : *in_directions) {
-          if (in_direction.host_faces.empty()) {
+          if (in_direction.faces.empty()) {
             continue;
           }
           in_direction.slots = Kokkos::View<size_t*>{
               Kokkos::view_alloc(exec, "DgPatchElements face slots"),
-              in_direction.host_faces.size()};
+              in_direction.faces.size()};
           const auto host_slots =
               Kokkos::create_mirror_view(in_direction.slots);
-          for (size_t k = 0; k < in_direction.host_faces.size(); ++k) {
-            host_slots(k) = faces[in_direction.host_faces[k]].first;
+          for (size_t k = 0; k < in_direction.faces.size(); ++k) {
+            host_slots(k) = faces[in_direction.faces[k]].first;
           }
           Kokkos::deep_copy(exec, in_direction.slots, host_slots);
           // The host mirror is freed at the end of the iteration
           exec.fence("evolution::dg::dg_patch::DgPatchElements");
         }
       };
-  by_direction(make_not_null(&host_faces_in_direction_), host_faces_);
+  by_direction(make_not_null(&nonconforming_and_fd_faces_in_direction_),
+               nonconforming_and_fd_faces_);
   by_direction(make_not_null(&boundary_faces_in_direction_), boundary_faces_);
   update_geometry(exec, time, functions_of_time);
-}
-
-void gather_elements(
-    const Kokkos::DefaultExecutionSpace& exec, const HostBatchView& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
-    const Kokkos::View<const size_t*>& slots) {
-  ASSERT(destination.extent(0) == source.extent(0) and
-             destination.extent(1) == source.extent(1) and
-             destination.extent(2) == slots.extent(0),
-         "The destination ("
-             << destination.extent(0) << " points, " << destination.extent(1)
-             << " components, " << destination.extent(2)
-             << " elements) doesn't fit the " << slots.extent(0)
-             << " slots of the source (" << source.extent(0) << " points, "
-             << source.extent(1) << " components)");
-  Kokkos::parallel_for(
-      "evolution::dg::dg_patch::gather_elements",
-      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
-          exec, {0, 0, 0},
-          {destination.extent(0), destination.extent(1),
-           destination.extent(2)}),
-      KOKKOS_LAMBDA(const size_t i, const size_t c, const size_t k) {
-        destination(i, c, k) = source(i, c, slots(k));
-      });
 }
 
 void scatter_elements(

@@ -153,7 +153,7 @@ BoundaryFaces::BoundaryFaces(
   dt_corrections_.resize(number_of_faces);
   for (size_t face = 0; face < number_of_faces; ++face) {
     const auto& in_direction = elements.boundary_faces_in_direction(face);
-    if (in_direction.host_faces.empty()) {
+    if (in_direction.faces.empty()) {
       continue;
     }
     slots_[face] = in_direction.slots;
@@ -164,7 +164,7 @@ BoundaryFaces::BoundaryFaces(
     for (size_t slot = 0; slot < host_mask.extent(0); ++slot) {
       host_mask(slot) = false;
     }
-    for (const size_t b : in_direction.host_faces) {
+    for (const size_t b : in_direction.faces) {
       if (conditions_[b] == nullptr) {
         ERROR("No boundary condition for the boundary face " << b);
       }
@@ -179,7 +179,7 @@ BoundaryFaces::BoundaryFaces(
         elements.dg_mesh()
             .slice_away(face_directions_[face].dimension())
             .number_of_grid_points();
-    const size_t faces_in_direction = in_direction.host_faces.size();
+    const size_t faces_in_direction = in_direction.faces.size();
     inputs_[face] = PatchVariables<input_tags, PinnedSpace>{
         exec, number_of_face_points, faces_in_direction};
     exterior_[face] = PatchVariables<packaged_data_tags, PinnedSpace>{

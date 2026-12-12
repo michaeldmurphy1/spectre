@@ -16,8 +16,9 @@
 
 // Parameters chosen in CMakeLists.txt
 #if defined(USE_FD_PATCHES) and USE_FD_PATCHES
-using metavariables = EvolutionMetavarsWithFdPatches<
-    USE_CONTROL_SYSTEMS, USE_PARAMETRIZED_DELEPTONIZATION, BondiSachs>;
+using metavariables =
+    EvolutionMetavarsWithFdPatches<USE_CONTROL_SYSTEMS,
+                                   USE_PARAMETRIZED_DELEPTONIZATION>;
 #else
 using metavariables =
     EvolutionMetavars<USE_CONTROL_SYSTEMS, USE_PARAMETRIZED_DELEPTONIZATION,

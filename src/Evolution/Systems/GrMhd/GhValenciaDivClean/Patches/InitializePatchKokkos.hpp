@@ -428,7 +428,7 @@ inline evolution::patches::PatchTable<3> starting_table(
   if (print) {
     size_t on_dg = 0;
     for (const auto& id : dg_elements) {
-      on_dg += result.method(result.location(id)->patch) ==
+      on_dg += result.method(result.location(id).patch) ==
                        evolution::patches::Method::DiscontinuousGalerkin
                    ? 1
                    : 0;
@@ -445,10 +445,8 @@ inline evolution::patches::PatchTable<3> starting_table(
 inline bool may_use_subcell(
     const evolution::patches::PatchTable<3>& initial_table,
     const ElementId<3>& id) {
-  const auto location = initial_table.location(id);
-  return location.has_value() and
-         initial_table.method(location->patch) ==
-             evolution::patches::Method::FiniteDifference;
+  return initial_table.method(initial_table.location(id).patch) ==
+         evolution::patches::Method::FiniteDifference;
 }
 
 // Prints the kind, size, cost, partition and place of the patch, with the
@@ -687,8 +685,8 @@ std::vector<Variables<initial_data_tags>> numeric_initial_data_of_elements(
   }
 
   // With the GH variables from the file, Pi and Phi aren't set from the
-  // constraints: the zeroth element of the `DgElementArray` turns this off
-  // for all elements, so the patch does if it holds the zeroth element
+  // constraints: as the zeroth element of a `DgElementArray` turns this off
+  // for all elements, the patch does if it holds the zeroth element
   const bool gh_variables_imported =
       std::holds_alternative<gh::NumericInitialData::GhVars>(
           initial_data.gh_numeric_id().selected_variables());
@@ -968,24 +966,30 @@ struct InitializePatch {
                  domain::Tags::InitialExtents<3>,
                  evolution::dg::Tags::Quadrature, ::Tags::Time,
                  ::Tags::EventsAndDenseTriggers>;
-  using const_global_cache_tags =
-      tmpl::list<domain::Tags::Domain<3>, fd::Tags::Reconstructor<System>,
-                 fd::Tags::FilterOptions, evolution::Tags::BoundaryCorrection,
-                 hydro::Tags::GrmhdEquationOfState,
-                 ::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>,
-                 ::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>,
-                 ::Tags::VariableFixer<ValenciaDivClean::FixConservatives>,
-                 ValenciaDivClean::Tags::PrimitiveFromConservativeOptions,
-                 ValenciaDivClean::Tags::ConstraintDampingParameter,
-                 gh::Tags::DampingFunctionGamma0<3, Frame::Grid>,
-                 gh::Tags::DampingFunctionGamma1<3, Frame::Grid>,
-                 gh::Tags::DampingFunctionGamma2<3, Frame::Grid>,
-                 gh::gauges::Tags::GaugeCondition,
-                 evolution::initial_data::Tags::InitialData,
-                 evolution::dg::subcell::Tags::SubcellOptions<3>,
-                 ::dg::Tags::Formulation,
-                 Filters::Tags::SpectralFilters<
-                     3, typename System::variables_tag::tags_list>>;
+  using const_global_cache_tags = tmpl::list<
+      domain::Tags::Domain<3>, domain::Tags::ExternalBoundaryConditions<3>,
+      fd::Tags::Reconstructor<System>, fd::Tags::FilterOptions,
+      evolution::Tags::BoundaryCorrection, hydro::Tags::GrmhdEquationOfState,
+      ::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>,
+      ::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>,
+      ::Tags::VariableFixer<ValenciaDivClean::FixConservatives>,
+      ValenciaDivClean::Tags::PrimitiveFromConservativeOptions,
+      ValenciaDivClean::Tags::ConstraintDampingParameter,
+      gh::Tags::DampingFunctionGamma0<3, Frame::Grid>,
+      gh::Tags::DampingFunctionGamma1<3, Frame::Grid>,
+      gh::Tags::DampingFunctionGamma2<3, Frame::Grid>,
+      gh::gauges::Tags::GaugeCondition,
+      evolution::initial_data::Tags::InitialData,
+      evolution::dg::subcell::Tags::SubcellOptions<3>,
+      evolution::dg::Tags::NumberOfSubcellPointsCoefficients,
+      ::dg::Tags::Formulation,
+      Filters::Tags::SpectralFilters<
+          3, typename System::variables_tag::tags_list>>;
+  // Whether Pi and Phi are set from the constraints, which the patch with the
+  // zeroth element turns off for numeric initial data with the GH variables
+  // (see `set_pi_and_phi_from_constraints`)
+  using mutable_global_cache_tags =
+      tmpl::list<gh::Tags::SetPiAndPhiFromConstraints>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -1187,7 +1191,7 @@ struct RebuildFromElementStates {
     for (auto& message : received) {
       for (auto& element : message.elements) {
         const auto old_method =
-            old_table.method(old_table.location(element.id)->patch);
+            old_table.method(old_table.location(element.id).patch);
         if (old_method == new_table.method(patch) and
             not element.state_on_other_grid) {
           continue;
@@ -1284,7 +1288,7 @@ struct ToggleFdElementsOutsideRadius {
       }
       for (const auto& id : initial_table.element_ids(patch)) {
         any_held = any_held or
-                   current_table.method(current_table.location(id)->patch) ==
+                   current_table.method(current_table.location(id).patch) ==
                        evolution::patches::Method::DiscontinuousGalerkin;
         const auto& block = domain.blocks()[id.block_id()];
         tnsr::I<double, 3, Frame::BlockLogical> logical_center{};
@@ -1315,7 +1319,7 @@ struct ToggleFdElementsOutsideRadius {
     if (array_index == 0) {
       size_t on_dg = 0;
       for (const auto& id : outside) {
-        on_dg += result.method(result.location(id)->patch) ==
+        on_dg += result.method(result.location(id).patch) ==
                          evolution::patches::Method::DiscontinuousGalerkin
                      ? 1
                      : 0;

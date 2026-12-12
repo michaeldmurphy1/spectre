@@ -3,7 +3,6 @@
 
 #include "Framework/TestingFramework.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -11,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
@@ -20,12 +20,10 @@
 #include "Domain/Creators/OptionTags.hpp"
 #include "Domain/Creators/Rectilinear.hpp"
 #include "Domain/Creators/RegisterDerivedWithCharm.hpp"
-#include "Domain/Creators/Tags/InitialExtents.hpp"
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/ElementId.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgElementArray.hpp"
-#include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
+#include "Domain/Structure/InitialElementIds.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/Tags.hpp"
@@ -54,12 +52,11 @@ namespace PUP {
 class er;
 }  // namespace PUP
 
-// The elements in patches are in the `PatchElementArray`, one member per patch
-// on the processor that the patch table gives it, and the other elements are in
-// the `DgElementArray`. Each element and patch reports to a singleton, which
-// checks in the `Testing` phase that it heard from all of them. With all
-// columns in patches the `DgElementArray` is empty, and with none the
-// `PatchElementArray` is.
+// All elements are in the `PatchElementArray`, one member per patch on the
+// processor that the patch table gives it, and the executable has no
+// `DgElementArray`. Each patch reports its elements and processor to a
+// singleton, which checks in the `Testing` phase that every element of the
+// domain is in exactly one patch.
 namespace PatchElementArrayTest {
 using Kind = evolution::patches::PatchTable<2>::Kind;
 
@@ -71,11 +68,11 @@ namespace OptionTags {
 // actions of the `PatchElementArray` use
 using Group = evolution::patches::OptionTags::PatchesGroup;
 
-struct ColumnsInPatches {
+struct FdColumns {
   using type = size_t;
   static constexpr Options::String help{
       "The number of columns of elements (in x, starting at the lower bound) "
-      "that are in patches"};
+      "in FD patches. The others are in DG patches."};
   using group = Group;
 };
 
@@ -85,51 +82,36 @@ struct MaxElementsPerPatch {
       "The largest number of elements in a patch"};
   using group = Group;
 };
-
-struct DedicatedProcs {
-  using type = bool;
-  static constexpr Options::String help{
-      "Whether the elements outside patches avoid the processors of the "
-      "patches"};
-  using group = Group;
-};
 }  // namespace OptionTags
 
 namespace Tags {
 struct PatchTable : db::SimpleTag {
   using type = evolution::patches::PatchTable<2>;
   using option_tags =
-      tmpl::list<domain::OptionTags::DomainCreator<2>,
-                 OptionTags::ColumnsInPatches, OptionTags::MaxElementsPerPatch,
-                 OptionTags::DedicatedProcs>;
+      tmpl::list<domain::OptionTags::DomainCreator<2>, OptionTags::FdColumns,
+                 OptionTags::MaxElementsPerPatch>;
   static constexpr bool pass_metavariables = false;
   static type create_from_options(
       const std::unique_ptr<::DomainCreator<2>>& domain_creator,
-      const size_t columns_in_patches, const size_t max_elements_per_patch,
-      const bool dedicated_procs) {
+      const size_t fd_columns, const size_t max_elements_per_patch) {
     const auto domain = domain_creator->create_domain();
-    return {
-        domain.blocks(), domain_creator->initial_refinement_levels(),
-        [columns_in_patches](const Element<2>& element) -> std::optional<Kind> {
-          if (element.id().segment_id(0).index() >= columns_in_patches) {
-            return std::nullopt;
-          }
-          return Kind{evolution::patches::Method::FiniteDifference,
-                      Mesh<2>{4, Spectral::Basis::Legendre,
-                              Spectral::Quadrature::GaussLobatto}};
-        },
-        max_elements_per_patch, dedicated_procs};
+    return {domain.blocks(), domain_creator->initial_refinement_levels(),
+            [fd_columns](const Element<2>& element) {
+              return Kind{
+                  element.id().segment_id(0).index() < fd_columns
+                      ? evolution::patches::Method::FiniteDifference
+                      : evolution::patches::Method::DiscontinuousGalerkin,
+                  Mesh<2>{4, Spectral::Basis::Legendre,
+                          Spectral::Quadrature::GaussLobatto}};
+            },
+            max_elements_per_patch};
   }
 };
 
-// The processors of the elements in the `DgElementArray` that reported
-struct DgElementProcs : db::SimpleTag {
-  using type = std::unordered_map<ElementId<2>, size_t>;
-};
-
-// The processors of the patches that reported
-struct PatchProcs : db::SimpleTag {
-  using type = std::unordered_map<int, size_t>;
+// The elements and processors of the patches that reported
+struct PatchReports : db::SimpleTag {
+  using type =
+      std::unordered_map<int, std::pair<std::vector<ElementId<2>>, size_t>>;
 };
 }  // namespace Tags
 
@@ -137,26 +119,10 @@ template <class Metavariables>
 struct Registry;
 
 namespace Actions {
-struct InitializeDgElement {
-  using simple_tags_from_options =
-      tmpl::list<domain::Tags::InitialRefinementLevels<2>,
-                 domain::Tags::InitialExtents<2>,
-                 evolution::dg::Tags::Quadrature>;
-  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
-            typename ArrayIndex, typename ActionList,
-            typename ParallelComponent>
-  static Parallel::iterable_action_return_t apply(
-      db::DataBox<DbTagsList>& /*box*/,
-      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
-      const Parallel::GlobalCache<Metavariables>& /*cache*/,
-      const ArrayIndex& /*array_index*/, const ActionList /*meta*/,
-      const ParallelComponent* const /*meta*/) {
-    return {Parallel::AlgorithmExecution::Pause, std::nullopt};
-  }
-};
-
 struct InitializeRegistry {
-  using simple_tags = tmpl::list<Tags::DgElementProcs, Tags::PatchProcs>;
+  using simple_tags_from_options =
+      tmpl::list<domain::Tags::InitialRefinementLevels<2>>;
+  using simple_tags = tmpl::list<Tags::PatchReports>;
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ArrayIndex, typename ActionList,
             typename ParallelComponent>
@@ -171,45 +137,25 @@ struct InitializeRegistry {
 };
 
 // Simple action on the `Registry`
-template <typename ProcsTag>
 struct Record {
   template <typename ParallelComponent, typename DbTagsList,
-            typename Metavariables, typename ArrayIndex, typename Index>
+            typename Metavariables, typename ArrayIndex>
   static void apply(db::DataBox<DbTagsList>& box,
                     const Parallel::GlobalCache<Metavariables>& /*cache*/,
-                    const ArrayIndex& /*array_index*/, const Index& index,
-                    const size_t proc) {
-    db::mutate<ProcsTag>(
-        [&index, &proc](const gsl::not_null<typename ProcsTag::type*> procs) {
-          SPECTRE_PARALLEL_REQUIRE(procs->emplace(index, proc).second);
+                    const ArrayIndex& /*array_index*/, const int patch,
+                    std::vector<ElementId<2>> element_ids, const size_t proc) {
+    db::mutate<Tags::PatchReports>(
+        [&](const gsl::not_null<typename Tags::PatchReports::type*> reports) {
+          SPECTRE_PARALLEL_REQUIRE(
+              reports->emplace(patch, std::pair{std::move(element_ids), proc})
+                  .second);
         },
         make_not_null(&box));
   }
 };
 
-// An element of the `DgElementArray` isn't in a patch
-struct ReportDgElement {
-  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
-            typename ActionList, typename ParallelComponent>
-  static Parallel::iterable_action_return_t apply(
-      db::DataBox<DbTagsList>& /*box*/,
-      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
-      Parallel::GlobalCache<Metavariables>& cache,
-      const ElementId<2>& element_id, const ActionList /*meta*/,
-      const ParallelComponent* const /*meta*/) {
-    SPECTRE_PARALLEL_REQUIRE(not Parallel::get<Tags::PatchTable>(cache)
-                                     .location(element_id)
-                                     .has_value());
-    Parallel::simple_action<Record<Tags::DgElementProcs>>(
-        Parallel::get_parallel_component<Registry<Metavariables>>(cache),
-        element_id, Parallel::my_proc<size_t>(cache));
-    return {Parallel::AlgorithmExecution::Pause, std::nullopt};
-  }
-};
-
-// A patch is on the processor that the patch table gives it. The input files
-// ignore no processors (`AvoidGlobalProc0: false` and no exclusive
-// singletons), so `Main` passes no `procs_to_ignore` to `allocate_array`.
+// A patch is on the processor that the patch table gives it, avoiding the
+// processors that `Main` passes as `procs_to_ignore` to `allocate_array`
 struct ReportPatch {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -221,21 +167,20 @@ struct ReportPatch {
     const auto& patch_table = Parallel::get<Tags::PatchTable>(cache);
     SPECTRE_PARALLEL_REQUIRE(static_cast<size_t>(patch) <
                              patch_table.number_of_patches());
-    SPECTRE_PARALLEL_REQUIRE(
-        patch_table.procs(cache, {}).at(static_cast<size_t>(patch)) ==
-        Parallel::my_proc<size_t>(cache));
-    Parallel::simple_action<Record<Tags::PatchProcs>>(
+    const auto& procs_to_ignore = cache.get_resource_info().procs_to_ignore();
+    const size_t my_proc = Parallel::my_proc<size_t>(cache);
+    SPECTRE_PARALLEL_REQUIRE(patch_table.procs(cache, procs_to_ignore)
+                                 .at(static_cast<size_t>(patch)) == my_proc);
+    SPECTRE_PARALLEL_REQUIRE(not procs_to_ignore.contains(my_proc));
+    Parallel::simple_action<Record>(
         Parallel::get_parallel_component<Registry<Metavariables>>(cache), patch,
-        Parallel::my_proc<size_t>(cache));
+        patch_table.element_ids(static_cast<size_t>(patch)), my_proc);
     return {Parallel::AlgorithmExecution::Pause, std::nullopt};
   }
 };
 
-// All elements outside patches and all patches reported, with dedicated
-// processors no element shares a processor with a patch, and the elements are
-// spread evenly over the processors they may use. (All elements have the same
-// cost, so the elements in patches would skew this if they counted towards the
-// distribution.)
+// All patches reported, and every element of the domain is in exactly one of
+// them, at its location in the table
 struct CheckReports {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ArrayIndex, typename ActionList,
@@ -247,43 +192,31 @@ struct CheckReports {
       const ArrayIndex& /*array_index*/, const ActionList /*meta*/,
       const ParallelComponent* const /*meta*/) {
     const auto& patch_table = Parallel::get<Tags::PatchTable>(cache);
-    const auto& dg_element_procs = db::get<Tags::DgElementProcs>(box);
-    const auto& patch_procs = db::get<Tags::PatchProcs>(box);
-    SPECTRE_PARALLEL_REQUIRE(dg_element_procs.size() ==
-                             patch_table.number_of_elements_outside_patches());
-    SPECTRE_PARALLEL_REQUIRE(patch_procs.size() ==
-                             patch_table.number_of_patches());
-    std::unordered_set<size_t> procs_with_patches{};
-    for (const auto& [patch, proc] : patch_procs) {
-      procs_with_patches.insert(proc);
-    }
-    if (patch_table.dedicated_procs()) {
-      for (const auto& [element_id, proc] : dg_element_procs) {
-        SPECTRE_PARALLEL_REQUIRE(not procs_with_patches.contains(proc));
+    const auto& reports = db::get<Tags::PatchReports>(box);
+    SPECTRE_PARALLEL_REQUIRE(reports.size() == patch_table.number_of_patches());
+    std::unordered_set<ElementId<2>> element_ids{};
+    std::unordered_set<size_t> procs{};
+    for (const auto& [patch, report] : reports) {
+      const auto& [patch_element_ids, proc] = report;
+      for (size_t slot = 0; slot < patch_element_ids.size(); ++slot) {
+        SPECTRE_PARALLEL_REQUIRE(
+            element_ids.insert(patch_element_ids[slot]).second);
+        SPECTRE_PARALLEL_REQUIRE(
+            patch_table.location(patch_element_ids[slot]) ==
+            (evolution::patches::PatchTable<2>::Location{
+                static_cast<size_t>(patch), slot}));
       }
+      procs.insert(proc);
     }
-    const auto number_of_procs = Parallel::number_of_procs<size_t>(cache);
-    std::vector<size_t> elements_per_proc(number_of_procs, 0);
-    for (const auto& [element_id, proc] : dg_element_procs) {
-      ++elements_per_proc.at(proc);
+    const auto all_element_ids = initial_element_ids(
+        db::get<domain::Tags::InitialRefinementLevels<2>>(box));
+    SPECTRE_PARALLEL_REQUIRE(element_ids.size() == all_element_ids.size());
+    for (const auto& element_id : all_element_ids) {
+      SPECTRE_PARALLEL_REQUIRE(element_ids.contains(element_id));
     }
-    std::optional<size_t> fewest_elements{};
-    std::optional<size_t> most_elements{};
-    for (size_t proc = 0; proc < number_of_procs; ++proc) {
-      if (patch_table.dedicated_procs() and procs_with_patches.contains(proc)) {
-        continue;
-      }
-      fewest_elements =
-          std::min(fewest_elements.value_or(elements_per_proc[proc]),
-                   elements_per_proc[proc]);
-      most_elements = std::max(most_elements.value_or(elements_per_proc[proc]),
-                               elements_per_proc[proc]);
-    }
-    SPECTRE_PARALLEL_REQUIRE(most_elements.has_value());
-    SPECTRE_PARALLEL_REQUIRE(*most_elements <= *fewest_elements + 1);
-    Parallel::printf(
-        "%zu elements in the DgElementArray on %zu processors, %zu patches\n",
-        dg_element_procs.size(), number_of_procs, patch_procs.size());
+    Parallel::printf("%zu elements in %zu patches on %zu of %zu processors\n",
+                     element_ids.size(), reports.size(), procs.size(),
+                     Parallel::number_of_procs<size_t>(cache));
     return {Parallel::AlgorithmExecution::Pause, std::nullopt};
   }
 };
@@ -315,19 +248,10 @@ struct Registry {
 struct Metavariables {
   static constexpr size_t volume_dim = 2;
   using system = PatchElementArrayTest::System;
-  static constexpr bool use_patches = true;
   using patch_table_tag = PatchElementArrayTest::Tags::PatchTable;
 
+  // No `DgElementArray`: all elements are in patches
   using component_list = tmpl::list<
-      DgElementArray<
-          Metavariables,
-          tmpl::list<
-              Parallel::PhaseActions<Parallel::Phase::Initialization,
-                                     tmpl::list<PatchElementArrayTest::Actions::
-                                                    InitializeDgElement>>,
-              Parallel::PhaseActions<Parallel::Phase::Evolve,
-                                     tmpl::list<PatchElementArrayTest::Actions::
-                                                    ReportDgElement>>>>,
       evolution::patches::PatchElementArray<
           Metavariables,
           tmpl::list<Parallel::PhaseActions<

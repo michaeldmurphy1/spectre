@@ -9,6 +9,7 @@
 #include <optional>
 #include <random>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -100,7 +101,7 @@ void test_exchange_between_patches() {
   // One patch per block
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<1>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false, 2);
+      {}, false, false, 2);
   REQUIRE(patches.number_of_patches() == 3);
   const Mesh<1>& dg_mesh = patches.dg_mesh(0);
   const Slab slab{0.0, 1.0};
@@ -159,14 +160,7 @@ void test_exchange_between_patches() {
         std::vector<RdmpTciData>{make_rdmp(0), make_rdmp(1)}, next_time_step_id,
         3, 2);
     REQUIRE(outgoing.size() == 2);
-    // Neighbors in other patches don't take part in the initial TCI
-    CHECK(fd_patch::number_of_dg_faces(ghost_zones[patch]) == 0);
-    CHECK(fd_patch::initial_rdmp_data_for_dg_neighbors(
-              ghost_zones[patch], patches.element_ids(patch),
-              std::vector<RdmpTciData>{make_rdmp(0), make_rdmp(1)})
-              .empty());
     for (const auto& message : outgoing) {
-      CHECK_FALSE(message.receiver_is_dg);
       CHECK(message.data.volume_mesh == dg_mesh);
       CHECK(message.data.volume_mesh_ghost_cell_data ==
             evolution::dg::subcell::fd::mesh(
@@ -178,7 +172,7 @@ void test_exchange_between_patches() {
       // The sliced data, then the RDMP maxima and minima
       REQUIRE(message.data.ghost_cell_data->size() ==
               number_of_variables * ghost_width + 4);
-      const size_t slot = patches.location(message.sender.id())->slot;
+      const size_t slot = patches.location(message.sender.id()).slot;
       const DataVector& ghost_cell_data = message.data.ghost_cell_data.value();
       DataVector rdmp(4);
       std::copy_n(&ghost_cell_data[number_of_variables * ghost_width], 4,
@@ -187,7 +181,7 @@ void test_exchange_between_patches() {
                                static_cast<double>(slot) + 1.0,
                                -static_cast<double>(slot),
                                -static_cast<double>(slot) - 1.0});
-      const size_t receiver_patch = patches.location(message.receiver)->patch;
+      const size_t receiver_patch = patches.location(message.receiver).patch;
       CHECK(receiver_patch != patch);
       Inbox::insert_into_inbox(
           make_not_null(&gsl::at(inboxes, receiver_patch)), time_step_id,
@@ -295,25 +289,32 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
                           {{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0, 2.0, 3.0}}});
   const std::vector<std::array<size_t, 2>> refinement(9, {{2, 2}});
   const std::vector<std::array<size_t, 2>> extents(9, {{5, 5}});
+  // The elements of the DG-only blocks and their neighbors are in a DG patch
+  // (patch 0), the 4 interior elements of the central block in an FD patch
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<2>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {0, 1, 2, 3, 5, 6, 7, 8}, true);
-  const auto elements = patch_elements(patches, 0, domain, refinement);
-  const auto& element_ids = patches.element_ids(0);
-  const Mesh<2>& dg_mesh = patches.dg_mesh(0);
+      {0, 1, 2, 3, 5, 6, 7, 8}, true, true, std::nullopt,
+      std::vector<std::unordered_set<Direction<2>>>(
+          9, {Direction<2>::lower_xi(), Direction<2>::upper_xi(),
+              Direction<2>::lower_eta(), Direction<2>::upper_eta()}));
+  constexpr size_t fd_patch_index = 1;
+  const auto elements =
+      patch_elements(patches, fd_patch_index, domain, refinement);
+  const auto& element_ids = patches.element_ids(fd_patch_index);
+  const Mesh<2>& dg_mesh = patches.dg_mesh(fd_patch_index);
   const fd_patch::GhostZones<2> ghost_zones{
       exec,
       elements,
       std::vector<Interpolants<2>>(elements.size()),
       patches,
-      0,
+      fd_patch_index,
       2,
       number_of_variables};
   const fd_patch::PackagedDataFromDg<2> packaged_data_from_dg{
       exec,
       elements,
       patches,
-      0,
+      fd_patch_index,
       number_of_packaged_components,
       number_of_packaged_components,
       0};
@@ -436,29 +437,10 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
   REQUIRE(outgoing.size() == ghost_zones.external_faces().size());
   for (size_t i = 0; i < outgoing.size(); ++i) {
     const auto& external_face = ghost_zones.external_faces()[i];
-    CHECK(outgoing[i].receiver_is_dg);
     CHECK(outgoing[i].receiver == external_face.neighbor);
     CHECK(outgoing[i].sender ==
           DirectionalId<2>{external_face.direction.opposite(),
                            element_ids[external_face.slot]});
-  }
-
-  // The initial RDMP data goes to the DG neighbors only
-  CHECK(fd_patch::number_of_dg_faces(ghost_zones) ==
-        ghost_zones.external_faces().size());
-  std::vector<RdmpTciData> rdmp_tci_data{};
-  rdmp_tci_data.reserve(element_ids.size());
-  for (size_t slot = 0; slot < element_ids.size(); ++slot) {
-    rdmp_tci_data.push_back(make_rdmp(slot));
-  }
-  const auto initial_rdmp_data = fd_patch::initial_rdmp_data_for_dg_neighbors(
-      ghost_zones, element_ids, rdmp_tci_data);
-  REQUIRE(initial_rdmp_data.size() == ghost_zones.external_faces().size());
-  for (size_t i = 0; i < initial_rdmp_data.size(); ++i) {
-    const auto& external_face = ghost_zones.external_faces()[i];
-    CHECK(initial_rdmp_data[i].receiver == external_face.neighbor);
-    CHECK(initial_rdmp_data[i].sender == outgoing[i].sender);
-    CHECK(initial_rdmp_data[i].rdmp_tci_data == make_rdmp(external_face.slot));
   }
 }
 }  // namespace

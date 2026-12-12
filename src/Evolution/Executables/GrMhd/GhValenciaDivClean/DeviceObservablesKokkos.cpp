@@ -83,8 +83,9 @@ extern template void gh::constraint_energy(
     double four_index_constraint_multiplier);
 
 namespace {
-using metavariables = EvolutionMetavarsWithFdPatches<
-    USE_CONTROL_SYSTEMS, USE_PARAMETRIZED_DELEPTONIZATION, BondiSachs>;
+using metavariables =
+    EvolutionMetavarsWithFdPatches<USE_CONTROL_SYSTEMS,
+                                   USE_PARAMETRIZED_DELEPTONIZATION>;
 using sources =
     typename metavariables::base::fd_patch_tag::type::device_observable_sources;
 }  // namespace

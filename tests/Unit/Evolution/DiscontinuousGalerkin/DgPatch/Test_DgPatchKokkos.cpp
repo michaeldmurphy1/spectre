@@ -108,7 +108,7 @@ PatchTable<3> table(const Domain<3>& domain,
                     const std::optional<size_t>& max_elements_per_patch) {
   return PatchTable<3>{
       domain.blocks(), domain_creator.initial_refinement_levels(),
-      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+      [&](const Element<3>& element) -> PatchTable<3>::Kind {
         return PatchTable<3>::Kind{
             .method = evolution::patches::Method::DiscontinuousGalerkin,
             .dg_mesh = domain::create_initial_mesh(
@@ -233,7 +233,7 @@ void test_refined_neighbors() {
        {std::optional<size_t>{}, std::optional<size_t>{1}}) {
     const PatchTable<3> patch_table{
         domain.blocks(), refinement,
-        [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+        [&](const Element<3>& element) -> PatchTable<3>::Kind {
           return PatchTable<3>::Kind{
               .method = evolution::patches::Method::DiscontinuousGalerkin,
               .dg_mesh = domain::create_initial_mesh(
@@ -321,7 +321,6 @@ void test_host_faces() {
   for (size_t patch = 0; patch < number_of_patches; ++patch) {
     for (auto& message :
          host_faces[patch].messages(packaged[patch], next_time_step_id, 2)) {
-      CHECK_FALSE(message.receiver_is_dg);
       CHECK(message.data.validity_range == next_time_step_id);
       CHECK(message.data.integration_order == 2);
       CHECK(message.data.tci_status == 0);
@@ -329,7 +328,7 @@ void test_host_faces() {
       CHECK(message.data.volume_mesh_ghost_cell_data ==
             elements[patch].dg_mesh());
       const size_t receiver_patch =
-          patch_table.location(message.receiver)->patch;
+          patch_table.location(message.receiver).patch;
       received[receiver_patch].emplace_back(message.receiver, message.sender,
                                             std::move(message.data));
     }
@@ -401,7 +400,7 @@ void test_fd_neighbor_faces() {
       0, {{SegmentId{1, 0}, SegmentId{1, 0}, SegmentId{1, 0}}}};
   const PatchTable<3> patch_table{
       domain.blocks(), domain_creator.initial_refinement_levels(),
-      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+      [&](const Element<3>& element) -> PatchTable<3>::Kind {
         return PatchTable<3>::Kind{
             .method = element.id() == fd_element
                           ? evolution::patches::Method::FiniteDifference
@@ -476,7 +475,6 @@ void test_fd_neighbor_faces() {
       for (const auto& message : messages) {
         if (message.receiver == fd_element) {
           ++messages_to_fd;
-          CHECK_FALSE(message.receiver_is_dg);
           CHECK(message.data.ghost_cell_data == element_ghost_data);
           CHECK(message.data.volume_mesh_ghost_cell_data == mesh);
           CHECK(message.data.boundary_correction_data.has_value());
@@ -626,7 +624,7 @@ void test_exchanged_faces() {
     // The neighbors are the patches whose elements are the faces' neighbors
     std::vector<size_t> expected_neighbors{};
     for (const auto& face : elements[patch].exchanged_faces()) {
-      const size_t neighbor_patch = patch_table.location(face.neighbor)->patch;
+      const size_t neighbor_patch = patch_table.location(face.neighbor).patch;
       CHECK(face.neighbor_patch == neighbor_patch);
       if (not alg::found(expected_neighbors, neighbor_patch)) {
         expected_neighbors.push_back(neighbor_patch);
@@ -697,7 +695,7 @@ void test_exchanged_projected_faces() {
   const auto domain = domain_creator.create_domain();
   const PatchTable<3> patch_table{
       domain.blocks(), domain_creator.initial_refinement_levels(),
-      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+      [&](const Element<3>& element) -> PatchTable<3>::Kind {
         return PatchTable<3>::Kind{
             .method = evolution::patches::Method::DiscontinuousGalerkin,
             .dg_mesh = Mesh<3>{element.id().block_id() < 4 ? 4_st : 5_st,
@@ -844,7 +842,7 @@ void test_host_geometry() {
   const auto functions_of_time = domain_creator.functions_of_time();
   const PatchTable<3> patch_table{
       domain.blocks(), domain_creator.initial_refinement_levels(),
-      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+      [&](const Element<3>& element) -> PatchTable<3>::Kind {
         return PatchTable<3>::Kind{
             .method = evolution::patches::Method::DiscontinuousGalerkin,
             .dg_mesh = domain::create_initial_mesh(
@@ -1242,7 +1240,7 @@ void test_nonconforming_faces() {
       domain_creator.initial_refinement_levels();
   const PatchTable<3> patch_table{
       domain.blocks(), initial_refinement_levels,
-      [&](const Element<3>& element) -> std::optional<PatchTable<3>::Kind> {
+      [&](const Element<3>& element) -> PatchTable<3>::Kind {
         return PatchTable<3>::Kind{
             .method = evolution::patches::Method::DiscontinuousGalerkin,
             .dg_mesh = domain::create_initial_mesh(
@@ -1353,7 +1351,7 @@ void test_nonconforming_faces() {
     CHECK(device_faces[patch].received_all({}));
     for (auto& message :
          host_faces[patch].messages(packaged[patch], next_time_step_id, 2)) {
-      received[patch_table.location(message.receiver)->patch].emplace_back(
+      received[patch_table.location(message.receiver).patch].emplace_back(
           message.receiver, message.sender, std::move(message.data));
     }
   }
@@ -1418,7 +1416,7 @@ void test_nonconforming_faces() {
       const Direction<3>& direction = patch_elements.face_directions()[face];
       const auto& neighbors = element.neighbors().at(direction);
       const auto neighbor_face = [&](const ElementId<3>& neighbor) {
-        return std::pair{patch_table.location(neighbor)->patch,
+        return std::pair{patch_table.location(neighbor).patch,
                          DirectionalId<3>{neighbors.orientation(neighbor)(
                                               direction.opposite()),
                                           neighbor}};

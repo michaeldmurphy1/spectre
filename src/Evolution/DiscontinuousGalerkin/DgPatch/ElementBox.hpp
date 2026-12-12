@@ -48,7 +48,7 @@ namespace ElementBox_detail {
 // gives them for an element on the DG grid. Unlike that compute tag, this
 // doesn't need the coordinates of the subcell grid, which the DataBox doesn't
 // hold. The events derive the other geometry for observations from these
-// coordinates and the maps, as for an element of the `DgElementArray`.
+// coordinates and the maps, as for an element of a `DgElementArray`.
 template <size_t Dim, typename Fr>
 struct ObserverCoordinatesCompute
     : evolution::dg::subcell::Tags::ObserverCoordinatesCompute<Dim, Fr> {
@@ -120,7 +120,7 @@ using compute_tags = tmpl::remove_duplicates<tmpl::flatten<tmpl::list<
     ::domain::Tags::MinimumGridSpacingCompute<Dim, Frame::Inertial>,
     // The (unused) subcell mesh, which some observation compute tags take
     evolution::dg::subcell::Tags::MeshCompute<Dim>, observer_geometry_tags<Dim>,
-    // As for an element of the `DgElementArray`
+    // As for an element of a `DgElementArray`
     evolution::dg::Tags::EqualRateRegionsRef<
         Dim, typename Metavariables::equal_rate_regions>,
     SystemComputeTags,
@@ -137,7 +137,7 @@ using element_box_type = db::compute_databox_type<tmpl::append<
 
 /*!
  * \brief A DataBox on the host for an element of a DG patch, with what the
- * DataBox of a DG element of the `DgElementArray` that can't use FD holds for
+ * DataBox of a DG element of a `DgElementArray` that can't use FD holds for
  * events and step choosers.
  *
  * \details As `evolution::dg::subcell::fd_patch::make_element_box` for the

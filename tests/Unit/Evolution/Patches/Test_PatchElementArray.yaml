@@ -2,13 +2,10 @@
 # See LICENSE.txt for details.
 
 Description: |
-  The elements in the lower half of the block in x are in 3 patches, the
-  others in the DgElementArray.
+  All elements are in patches of at most 3 elements: those in the lower half
+  of the block in x in FD patches, the others in DG patches.
 
 ---
-
-Parallelization:
-  ElementDistribution: NumGridPoints
 
 ResourceInfo:
   AvoidGlobalProc0: false
@@ -24,12 +21,7 @@ DomainCreator:
     InitialGridPoints: [4, 4]
     TimeDependence: None
 
-SpatialDiscretization:
-  DiscontinuousGalerkin:
-    Quadrature: GaussLobatto
-
 Patches:
   ObserveOnDevice: false
-  ColumnsInPatches: 2
+  FdColumns: 2
   MaxElementsPerPatch: 3
-  DedicatedProcs: false

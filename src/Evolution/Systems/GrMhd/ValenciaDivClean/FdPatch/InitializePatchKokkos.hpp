@@ -24,6 +24,7 @@
 #include "Evolution/DgSubcell/FdPatch/CheckOptions.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -140,7 +141,8 @@ struct InitializePatch {
                  ValenciaDivClean::Tags::PrimitiveFromConservativeOptions,
                  ValenciaDivClean::Tags::ConstraintDampingParameter,
                  evolution::initial_data::Tags::InitialData,
-                 evolution::dg::subcell::Tags::SubcellOptions<3>>;
+                 evolution::dg::subcell::Tags::SubcellOptions<3>,
+                 evolution::dg::Tags::NumberOfSubcellPointsCoefficients>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>

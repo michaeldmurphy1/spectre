@@ -27,13 +27,12 @@ struct const_global_cache_tags_of<Action> {
 
 /*!
  * \brief Run the element action `Action` if the patch holds the zeroth
- * element, as the zeroth element of the `DgElementArray` would.
+ * element, as the zeroth element of a `DgElementArray` would.
  *
  * \details Some actions run only on the element for which
  * `is_zeroth_element()` is true, e.g. to change a function of time once
- * (`control_system::Actions::SwitchGridRotationToSettle`). The elements of the
- * patches aren't in the `DgElementArray`, so if the zeroth element is in a
- * patch, no element of the array runs them. This runs `Action` with the
+ * (`control_system::Actions::SwitchGridRotationToSettle`). In executables with
+ * patches the zeroth element is in a patch, so this runs `Action` with the
  * DataBox of the patch that holds the zeroth element and its `ElementId` as
  * the array index. `Action` may only read items that the DataBox of the patch
  * has too, e.g. the time, the step and the global cache.

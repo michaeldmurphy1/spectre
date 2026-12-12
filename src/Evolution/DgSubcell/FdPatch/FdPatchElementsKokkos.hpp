@@ -263,14 +263,6 @@ class FdPatchElements : public evolution::patches::PatchElements {
       const TimeStepId& next_time_step_id, int tci_status,
       size_t integration_order) const;
 
-  /// The RDMP data that the elements send to their DG neighbors during
-  /// initialization (see `initial_rdmp_data_for_dg_neighbors`)
-  std::vector<OutgoingInitialRdmpData<3>> initial_rdmp_data(
-      const std::vector<RdmpTciData>& rdmp_tci_data) const;
-
-  /// The number of faces of the elements with a DG neighbor
-  size_t number_of_dg_faces() const;
-
   /// Whether `messages` and `device_messages` hold all the data the patch
   /// receives in a substep
   bool received_all(

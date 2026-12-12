@@ -139,8 +139,8 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  *   where it has more points than the face (`exchanged_faces()`);
  * - a face on an external boundary (`boundary_faces()`), whose boundary
  *   condition the system's patch applies;
- * - any other face (neighbors outside patches or on other processes, several
- *   or non-conforming neighbors, mortars that need projections): the
+ * - any other face (neighbors in patches on other processes, several or
+ *   non-conforming neighbors, mortars that need projections): the
  *   `host_faces()`, whose data the patch exchanges and processes on the host,
  *   as an element does (see the system's patch).
  */

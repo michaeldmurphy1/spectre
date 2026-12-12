@@ -22,7 +22,6 @@
 #include "Domain/InertialGeometryKokkos.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
-#include "Evolution/DgSubcell/ActiveGrid.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
 #include "Evolution/DgSubcell/RdmpTciData.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
@@ -39,7 +38,6 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/KastaunEtAl.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/NewmanHamlin.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/PalenzuelaEtAl.hpp"
-#include "Evolution/Systems/GrMhd/ValenciaDivClean/Subcell/SetInitialRdmpData.hpp"
 #include "Evolution/VariableFixing/LimitLorentzFactorOnDeviceKokkos.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFluxKokkos.hpp"
 #include "NumericalAlgorithms/LinearOperators/DefiniteIntegral.hpp"
@@ -189,23 +187,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
 
-  // The neighbors outside patches for the initial TCI, as
-  // `SetAndCommunicateInitialRdmpData` sends to them
-  for (size_t slot = 0; slot < number_of_elements; ++slot) {
-    const Element<3>& element = patch_elements_.elements()[slot];
-    for (const auto& [direction, neighbors] : element.neighbors()) {
-      for (const auto& neighbor : neighbors) {
-        if (not patch_table.location(neighbor).has_value()) {
-          initial_tci_neighbors_.emplace_back(
-              slot, neighbor,
-              DirectionalId<3>{
-                  neighbors.orientation(neighbor)(direction.opposite()),
-                  element.id()});
-        }
-      }
-    }
-  }
-
   // The faces
   std::vector<std::pair<size_t, Direction<3>>> host_faces{};
   for (const auto& [slot, face] : patch_elements_.host_faces()) {
@@ -240,7 +221,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
              .slot = slot,
              .face = face,
              .on_device = host_faces_.exchanged_on_device(f),
-             .neighbor_patch = patch_table.location(neighbor)->patch,
+             .neighbor_patch = patch_table.location(neighbor).patch,
              .neighbor_face = DirectionalId<3>{
                  neighbors.orientation(neighbor)(direction.opposite()),
                  neighbor}});
@@ -294,7 +275,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       const auto& neighbors = element.neighbors().at(direction);
       // The neighbor's face, by its direction and element
       const auto neighbor_face = [&](const ElementId<3>& neighbor) {
-        return std::pair{patch_table.location(neighbor)->patch,
+        return std::pair{patch_table.location(neighbor).patch,
                          DirectionalId<3>{neighbors.orientation(neighbor)(
                                               direction.opposite()),
                                           neighbor}};
@@ -767,47 +748,6 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
       .mesh = mesh,
       .weights = observation_weights_,
       .buffers = &device_observables_scratch_};
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<evolution::dg::subcell::fd_patch::OutgoingInitialRdmpData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_rdmp_data(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const EvolvedVariables& evolved_variables,
-    const PrimitiveVariables& /*primitives*/) const {
-  // On the host, since the RDMP data of DG elements includes the variables
-  // projected to the subcell grid. (Once per evolution, so the host memory
-  // isn't kept.)
-  PatchVariables<typename EvolvedVariables::tags_list, Kokkos::HostSpace>
-      host_evolved{Kokkos::DefaultHostExecutionSpace{},
-                   evolved_variables.number_of_grid_points(),
-                   evolved_variables.number_of_elements()};
-  deep_copy(exec, make_not_null(&host_evolved), evolved_variables);
-  exec.fence("grmhd::GhValenciaDivClean::dg_patch::Patch::initial_rdmp_data");
-  const Mesh<3>& dg_mesh = patch_elements_.dg_mesh();
-  const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(
-      dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
-  std::vector<evolution::dg::subcell::RdmpTciData> rdmp_tci_data(
-      patch_elements_.number_of_elements());
-  for (size_t slot = 0; slot < rdmp_tci_data.size(); ++slot) {
-    typename System::variables_tag::type element_variables{};
-    set_data_ref_to_element(make_not_null(&element_variables), host_evolved,
-                            slot);
-    ValenciaDivClean::subcell::SetInitialRdmpData::apply(
-        make_not_null(&rdmp_tci_data[slot]),
-        get<ValenciaDivClean::Tags::TildeD>(element_variables),
-        get<ValenciaDivClean::Tags::TildeYe>(element_variables),
-        get<ValenciaDivClean::Tags::TildeTau>(element_variables),
-        get<ValenciaDivClean::Tags::TildeB<>>(element_variables),
-        evolution::dg::subcell::ActiveGrid::Dg, dg_mesh, subcell_mesh);
-  }
-  std::vector<evolution::dg::subcell::fd_patch::OutgoingInitialRdmpData<3>>
-      result{};
-  result.reserve(initial_tci_neighbors_.size());
-  for (const auto& [slot, receiver, sender] : initial_tci_neighbors_) {
-    result.push_back({receiver, sender, rdmp_tci_data[slot]});
-  }
-  return result;
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

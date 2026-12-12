@@ -259,27 +259,6 @@ class Patch {
   /// elements that can't use FD
   static constexpr int tci_status_sent = 0;
 
-  /*!
-   * \brief The RDMP data that the elements send to their neighbors outside
-   * patches during initialization, as `SetAndCommunicateInitialRdmpData` with
-   * `ValenciaDivClean::subcell::SetInitialRdmpData` does for a DG element.
-   *
-   * \details Elements of other patches don't take part in the initial TCI, as
-   * for FD patches. Unlike for FD patches, the RDMP data is computed on the
-   * host (from a copy of the evolved variables on `exec`, which is fenced),
-   * since that of DG elements includes the variables projected to the subcell
-   * grid.
-   */
-  std::vector<evolution::dg::subcell::fd_patch::OutgoingInitialRdmpData<3>>
-  initial_rdmp_data(const Kokkos::DefaultExecutionSpace& exec,
-                    const EvolvedVariables& evolved_variables,
-                    const PrimitiveVariables& primitives) const;
-
-  /// The number of neighbors outside patches of the elements, from which the
-  /// patch receives initial TCI data for each temporal id (see
-  /// `initial_rdmp_data()`)
-  size_t number_of_dg_faces() const { return initial_tci_neighbors_.size(); }
-
   /// @{
   /// Whether `messages` hold all the boundary data of the substep, and the
   /// `device_messages` the notices of all patches that exchange data with the
@@ -480,10 +459,6 @@ class Patch {
   size_t device_data_buffer_ = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
   std::vector<size_t> device_neighbor_patches_{};
-  // The neighbors outside patches, as (slot, neighbor, the key of the data in
-  // the neighbor's inbox)
-  std::vector<std::tuple<size_t, ElementId<3>, DirectionalId<3>>>
-      initial_tci_neighbors_{};
   ValenciaDivClean::fd_patch::FixingAndRecovery<
       OrderedListOfPrimitiveRecoverySchemes>
       fixing_{};

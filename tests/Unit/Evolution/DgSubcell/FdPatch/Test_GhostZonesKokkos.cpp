@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <optional>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -330,7 +331,7 @@ void test_periodic_block() {
     const std::vector extents{make_array<Dim>(4_st)};
     const auto patches = evolution::dg::subcell::fd_patch::patch_table<Dim>(
         domain.blocks(), refinement, extents,
-        Spectral::Quadrature::GaussLobatto, {}, false);
+        Spectral::Quadrature::GaussLobatto, {}, false, false);
     REQUIRE(patches.number_of_patches() == 1);
     const auto elements = patch_elements(patches, 0, domain, refinement);
     for (const size_t ghost_width : {1_st, 2_st}) {
@@ -361,7 +362,7 @@ void test_external_faces(const gsl::not_null<std::mt19937*> generator) {
   // One patch per block
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<1>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false, 2);
+      {}, false, false, 2);
   REQUIRE(patches.number_of_patches() == 3);
   const auto elements = patch_elements(patches, 1, domain, refinement);
   // Interpolate the data sent to the lower neighbor to random points, and
@@ -413,7 +414,7 @@ void test_parts(const gsl::not_null<std::mt19937*> generator) {
   const std::vector<std::array<size_t, 1>> extents(3, {{4}});
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<1>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false, 2);
+      {}, false, false, 2);
   const auto elements = patch_elements(patches, 1, domain, refinement);
   std::vector<Interpolants<1>> interpolants(2);
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -557,24 +558,31 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
                           {{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0, 2.0, 3.0}}});
   const std::vector<std::array<size_t, 2>> refinement(9, {{2, 2}});
   const std::vector<std::array<size_t, 2>> extents(9, {{5, 5}});
+  // The elements of the DG-only blocks and their neighbors are in a DG patch
+  // (patch 0), the 4 interior elements of the central block in an FD patch
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<2>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {0, 1, 2, 3, 5, 6, 7, 8}, true);
-  REQUIRE(patches.number_of_patches() == 1);
-  const auto elements = patch_elements(patches, 0, domain, refinement);
+      {0, 1, 2, 3, 5, 6, 7, 8}, true, true, std::nullopt,
+      std::vector<std::unordered_set<Direction<2>>>(
+          9, {Direction<2>::lower_xi(), Direction<2>::upper_xi(),
+              Direction<2>::lower_eta(), Direction<2>::upper_eta()}));
+  constexpr size_t fd_patch_index = 1;
+  REQUIRE(patches.number_of_patches() == 2);
+  const auto elements =
+      patch_elements(patches, fd_patch_index, domain, refinement);
   for (const size_t ghost_width : {2_st, 3_st}) {
     CAPTURE(ghost_width);
     const std::vector<Interpolants<2>> interpolants(elements.size());
     const GhostZones<2> ghost_zones{
-        exec, elements, interpolants, patches, 0, ghost_width, 2};
+        exec, elements, interpolants, patches, fd_patch_index, ghost_width, 2};
     // Each element has two DG neighbors
     REQUIRE(ghost_zones.external_faces().size() == 8);
     for (const auto& face : ghost_zones.external_faces()) {
       CHECK(face.neighbor_is_dg);
       CHECK(face.data_size == 2_st * 25_st);
     }
-    check_fill_from_external(ghost_zones, elements, patches.dg_mesh(0),
-                             generator);
+    check_fill_from_external(ghost_zones, elements,
+                             patches.dg_mesh(fd_patch_index), generator);
     check_slice_for_external(ghost_zones, interpolants, generator);
   }
 }
@@ -594,7 +602,7 @@ void test_cells_coincide_across_blocks() {
          {std::optional<size_t>{2}, std::optional<size_t>{}}) {
       const auto patches = evolution::dg::subcell::fd_patch::patch_table<1>(
           domain.blocks(), refinement, extents,
-          Spectral::Quadrature::GaussLobatto, {}, false,
+          Spectral::Quadrature::GaussLobatto, {}, false, false,
           max_elements_per_patch);
       for (size_t patch = 0; patch < patches.number_of_patches(); ++patch) {
         evolution::dg::subcell::fd_patch::check_cells_coincide_across_blocks(
@@ -701,7 +709,7 @@ void test_patch_across_blocks() {
   const std::vector<std::array<size_t, 1>> extents(3, {{4}});
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<1>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false);
+      {}, false, false);
   REQUIRE(patches.number_of_patches() == 1);
   const auto elements = patch_elements(patches, 0, domain, refinement);
   REQUIRE(elements.size() == 6);
@@ -735,7 +743,7 @@ void test_rotated_blocks() {
   const auto extents = creator.initial_extents();
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<3>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false);
+      {}, false, false);
   REQUIRE(patches.number_of_patches() == 1);
   const auto elements = patch_elements(patches, 0, domain, refinement);
   REQUIRE(elements.size() == 8);
@@ -781,7 +789,7 @@ void test_reoriented_send() {
   // One patch per element, so all faces are external
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<3>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {}, false, 1);
+      {}, false, false, 1);
   REQUIRE(patches.number_of_patches() == 8);
   const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(
       patches.dg_mesh(0),

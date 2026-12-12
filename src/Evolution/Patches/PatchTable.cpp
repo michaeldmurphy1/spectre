@@ -251,11 +251,9 @@ PatchTable<Dim>::PatchTable(
     const std::vector<std::array<size_t, Dim>>& initial_refinement_levels,
     const PatchKind& patch_kind,
     const std::optional<size_t>& max_elements_per_patch,
-    const bool dedicated_procs,
     const std::optional<size_t>& max_elements_per_dg_patch,
     const size_t number_of_partitions, const PatchTable* const layout)
-    : dedicated_procs_(dedicated_procs),
-      max_elements_per_patch_(max_elements_per_patch),
+    : max_elements_per_patch_(max_elements_per_patch),
       max_elements_per_dg_patch_(max_elements_per_dg_patch) {
   if ((max_elements_per_patch.has_value() and *max_elements_per_patch == 0) or
       (max_elements_per_dg_patch.has_value() and
@@ -265,8 +263,8 @@ PatchTable<Dim>::PatchTable(
   if (number_of_partitions == 0) {
     ERROR("The number of partitions must be positive.");
   }
-  // The distinct kinds, in order of their first element, and the elements in
-  // patches with their kinds, centers, costs and neighbors
+  // The distinct kinds, in order of their first element, and the elements
+  // with their kinds, centers, costs and neighbors
   struct PatchElement {
     ElementId<Dim> id;
     size_t kind;
@@ -281,21 +279,17 @@ PatchTable<Dim>::PatchTable(
              block.id(), initial_refinement_levels[block.id()])) {
       const Element<Dim> element = domain::create_initial_element(
           element_id, blocks, initial_refinement_levels);
-      const std::optional<Kind> element_kind = patch_kind(element);
-      if (not element_kind.has_value()) {
-        ++number_of_elements_outside_patches_;
-        continue;
-      }
-      ASSERT(element_kind->method != Method::Uninitialized and
-                 element_kind->dg_mesh != Mesh<Dim>{},
+      Kind element_kind = patch_kind(element);
+      ASSERT(element_kind.method != Method::Uninitialized and
+                 element_kind.dg_mesh != Mesh<Dim>{},
              "The patch kind of element "
                  << element_id << " has an uninitialized method ("
-                 << element_kind->method << ") or DG mesh ("
-                 << element_kind->dg_mesh << ").");
+                 << element_kind.method << ") or DG mesh ("
+                 << element_kind.dg_mesh << ").");
       const auto kind = static_cast<size_t>(
-          std::distance(kinds.begin(), alg::find(kinds, *element_kind)));
+          std::distance(kinds.begin(), alg::find(kinds, element_kind)));
       if (kind == kinds.size()) {
-        kinds.push_back(*element_kind);
+        kinds.push_back(std::move(element_kind));
       }
       std::vector<ElementId<Dim>> neighbors{};
       for (const auto& [direction, neighbors_in_direction] :
@@ -326,12 +320,8 @@ PatchTable<Dim>::PatchTable(
   if (layout != nullptr) {
     partition_of_elements.reserve(number_of_patch_elements);
     for (const auto& element : patch_elements) {
-      const auto location = layout->location(element.id);
-      if (not location.has_value()) {
-        ERROR("The element " << element.id
-                             << " isn't in a patch of the layout.");
-      }
-      partition_of_elements.push_back(layout->partition(location->patch));
+      partition_of_elements.push_back(
+          layout->partition(layout->location(element.id).patch));
     }
   } else {
     partition_of_elements = bisect(centers, costs, number_of_partitions);
@@ -345,12 +335,9 @@ PatchTable<Dim>::PatchTable(
   }
   for (size_t element = 0; element < number_of_patch_elements; ++element) {
     for (const auto& neighbor : patch_elements[element].neighbors) {
-      const auto neighbor_partition = partition_of_ids.find(neighbor);
-      if (neighbor_partition != partition_of_ids.end()) {
-        ++neighbor_pairs_[0];
-        if (neighbor_partition->second != partition_of_elements[element]) {
-          ++neighbor_pairs_[1];
-        }
+      ++neighbor_pairs_[0];
+      if (partition_of_ids.at(neighbor) != partition_of_elements[element]) {
+        ++neighbor_pairs_[1];
       }
     }
   }
@@ -483,10 +470,10 @@ size_t PatchTable<Dim>::partition(const size_t patch) const {
 
 template <size_t Dim>
 auto PatchTable<Dim>::location(const ElementId<Dim>& element_id) const
-    -> std::optional<Location> {
+    -> const Location& {
   const auto it = locations_.find(element_id);
   if (it == locations_.end()) {
-    return std::nullopt;
+    ERROR("The element " << element_id << " isn't in the patch table.");
   }
   return it->second;
 }
@@ -497,8 +484,6 @@ void PatchTable<Dim>::pup(PUP::er& p) {
   p | kinds_;
   p | partitions_;
   p | locations_;
-  p | number_of_elements_outside_patches_;
-  p | dedicated_procs_;
   p | max_elements_per_patch_;
   p | max_elements_per_dg_patch_;
   p | partition_costs_;

@@ -511,21 +511,17 @@ struct SendElementStates {
     std::map<size_t, std::vector<ElementStates<dim>>> messages{};
     std::map<size_t, size_t> last_message_bytes{};
     for (auto& state : states) {
-      const auto location = new_table.location(state.id);
-      if (not location.has_value()) {
-        ERROR("The element " << state.id
-                             << " isn't in a patch after the rebuild");
-      }
+      const size_t destination = new_table.location(state.id).patch;
       if (const auto on_other_grid = states_on_other_grid.find(state.id);
           on_other_grid != states_on_other_grid.end()) {
         state.state = std::move(on_other_grid->second);
         state.state_on_other_grid = true;
       }
       const size_t bytes = number_of_bytes(state);
-      auto& to_destination = messages[location->patch];
-      auto& message_bytes = last_message_bytes[location->patch];
+      auto& to_destination = messages[destination];
+      auto& message_bytes = last_message_bytes[destination];
       if (to_destination.empty() or
-          (location->patch != patch and message_bytes + bytes > max_bytes and
+          (destination != patch and message_bytes + bytes > max_bytes and
            not to_destination.back().elements.empty())) {
         auto& message = to_destination.emplace_back();
         message.source_patch = patch;
@@ -593,7 +589,7 @@ struct ReceiveElementStates {
     // The other patches that send states to this one
     std::set<size_t> sources{};
     for (const auto& id : new_table.element_ids(patch)) {
-      const size_t source = table.location(id)->patch;
+      const size_t source = table.location(id).patch;
       if (source != patch) {
         sources.insert(source);
       }

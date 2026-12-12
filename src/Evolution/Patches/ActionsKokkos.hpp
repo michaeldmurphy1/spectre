@@ -14,7 +14,6 @@
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
-#include "Evolution/DiscontinuousGalerkin/InboxTags.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
@@ -31,7 +30,6 @@
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
-#include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/TMPL.hpp"
@@ -51,12 +49,10 @@
 /// `SelfStartKokkos.hpp` and `RunOnZerothElement.hpp`.
 namespace evolution::patches::Actions {
 /*!
- * \brief Send the boundary data of the patch's elements to their neighbors
- * outside the patch: elements of the `DgElementArray`, or elements of other
- * patches.
+ * \brief Send the boundary data of the patch's elements to their neighbors in
+ * other patches.
  *
- * The data is sent with the current `TimeStepId`, as elements send it, so the
- * neighbors in the `DgElementArray` receive it as from an element there. The
+ * The data is sent with the current `TimeStepId`, as elements send it. The
  * patch gets the current and next `TimeStepId` and the functions of time,
  * since DG patches compute the volume terms of the substep before sending.
  *
@@ -66,7 +62,7 @@ namespace evolution::patches::Actions {
  * after the others, from the patch's PE, so that no receiver runs its actions
  * inside the loop.
  */
-template <typename PatchTag, typename DgElementArray>
+template <typename PatchTag>
 struct SendBoundaryData {
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -95,28 +91,17 @@ struct SendBoundaryData {
     const auto& patch_table = current_patch_table<Metavariables>(box);
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
-    auto& dg_proxy = Parallel::get_parallel_component<DgElementArray>(cache);
     const Kokkos::Profiling::ScopedRegion region{
         "patches::SendBoundaryData::send"};
-    const auto patch_index = [&](const OutgoingBoundaryData<dim>& message) {
-      const auto location = patch_table.location(message.receiver);
-      ASSERT(location.has_value(),
-             "The neighbor " << message.receiver << " isn't in a patch");
-      return location->patch;
+    const auto receiver_proxy = [&](const OutgoingBoundaryData<dim>& message) {
+      return patch_proxy[static_cast<int>(
+          patch_table.location(message.receiver).patch)];
     };
     const auto send = [&](OutgoingBoundaryData<dim>& message) {
-      if (message.receiver_is_dg) {
-        Parallel::receive_data<
-            evolution::dg::Tags::BoundaryCorrectionAndGhostCellsInbox<dim,
-                                                                      false>>(
-            dg_proxy[message.receiver], time_step_id,
-            std::pair{message.sender, std::move(message.data)});
-      } else {
-        Parallel::receive_data<Tags::BoundaryDataInbox<dim>>(
-            patch_proxy[static_cast<int>(patch_index(message))], time_step_id,
-            std::tuple{message.receiver, message.sender,
-                       std::move(message.data)});
-      }
+      Parallel::receive_data<Tags::BoundaryDataInbox<dim>>(
+          receiver_proxy(message), time_step_id,
+          std::tuple{message.receiver, message.sender,
+                     std::move(message.data)});
     };
     // The messages are serialized for their receivers on the idle PEs of the
     // node. A receiver on the PE that sends would receive the message inline
@@ -126,13 +111,7 @@ struct SendBoundaryData {
     std::vector<size_t> to_local_receivers{};
     Parallel::parallel_for_on_node(outgoing.size(), [&](const size_t m) {
       OutgoingBoundaryData<dim>& message = outgoing[m];
-      const bool receiver_is_local =
-          message.receiver_is_dg
-              ? Parallel::local(dg_proxy[message.receiver]) != nullptr
-              : Parallel::local(
-                    patch_proxy[static_cast<int>(patch_index(message))]) !=
-                    nullptr;
-      if (receiver_is_local) {
+      if (Parallel::local(receiver_proxy(message)) != nullptr) {
         const std::scoped_lock lock{mutex};
         to_local_receivers.push_back(m);
       } else {

@@ -86,10 +86,7 @@ class VolumeIntegralsEvent;
  * templates over the data type), which then `contribute` them.
  *
  * The result is reduced to the control component of the first control system
- * (any of them works, see `RunCallbacks`). If the `Metavariables` set
- * `combined_reduction` (e.g. to `evolution::patches::CombinedReduction`), the
- * data is reduced with it, so that elements in several parallel components
- * contribute.
+ * (any of them works, see `RunCallbacks`).
  */
 template <typename Submeasurement, typename ControlSystems,
           typename... IntegrandTags, typename... ArgumentTags>
@@ -208,14 +205,9 @@ class VolumeIntegralsEvent<Submeasurement, ControlSystems,
     using Action =
         typename Submeasurement::template post_reduction_action<ControlSystems>;
     using Target = ControlComponent<Metavariables, tmpl::front<ControlSystems>>;
-    if constexpr (requires { typename Metavariables::combined_reduction; }) {
-      Metavariables::combined_reduction::template contribute<
-          Action, tmpl::list<Target>>(cache, std::move(data), sender_proxy);
-    } else {
-      Parallel::contribute_to_reduction<Action>(
-          std::move(data), sender_proxy,
-          Parallel::get_parallel_component<Target>(cache));
-    }
+    Parallel::contribute_to_reduction<Action>(
+        std::move(data), sender_proxy,
+        Parallel::get_parallel_component<Target>(cache));
   }
 
   using is_ready_argument_tags = tmpl::list<>;

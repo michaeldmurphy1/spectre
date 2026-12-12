@@ -247,16 +247,14 @@
 #include "Utilities/TMPL.hpp"
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
-#include "Evolution/DgSubcell/FdPatch/ActionsKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
-#include "Evolution/Patches/CombinedReduction.hpp"
+#include "Evolution/Patches/ElementCacheItems.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/RunOnZerothElement.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
-#include "Evolution/Patches/SlabSize.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/InitializePatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ReassignElementsKokkos.hpp"
 #endif  // SPECTRE_KOKKOS and USE_FD_PATCHES
@@ -1008,9 +1006,8 @@ struct GhValenciaDivCleanTemplateBase<
                          Parallel::Actions::TerminatePhase>>>>>;
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
-  // The FD elements on the device in FD patches, and optionally DG elements in
-  // DG patches, for metavariables that set `use_patches` (see
-  // `evolution::patches::PatchElementArray`,
+  // All elements on the device in FD and DG patches, for the metavariables of
+  // executables with patches (see `evolution::patches::PatchElementArray`,
   // `grmhd::GhValenciaDivClean::fd_patch::Patch` and
   // `grmhd::GhValenciaDivClean::dg_patch::Patch`)
   using fd_patch_tag = grmhd::GhValenciaDivClean::patches::Tags::Patch<
@@ -1019,8 +1016,7 @@ struct GhValenciaDivCleanTemplateBase<
       grmhd::GhValenciaDivClean::patches::Actions::Repatching<
           ordered_list_of_primitive_recovery_schemes>;
   using fd_patch_step_actions = tmpl::list<
-      evolution::patches::Actions::SendBoundaryData<fd_patch_tag,
-                                                    dg_element_array_component>,
+      evolution::patches::Actions::SendBoundaryData<fd_patch_tag>,
       evolution::patches::Actions::ReceiveBoundaryData<volume_dim,
                                                        fd_patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<fd_patch_tag>,
@@ -1035,21 +1031,15 @@ struct GhValenciaDivCleanTemplateBase<
                   Initialization::Actions::InitializeItems<
                       Initialization::TimeStepping<derived_metavars,
                                                    TimeStepper, false, true>>,
+                  Initialization::Actions::InitializeItems<
+                      evolution::patches::InitializeElementCacheItems<
+                          derived_metavars, use_control_systems>>,
                   grmhd::GhValenciaDivClean::patches::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
-                  // The functions of time, as in the DataBox of the DG
-                  // elements (see `evolution::dg::Initialization::Domain`),
-                  // e.g. for triggers
-                  Initialization::Actions::AddComputeTags<
-                      tmpl::list<Parallel::Tags::FromGlobalCache<
-                          tmpl::conditional_t<
-                              use_control_systems,
-                              ::control_system::Tags::FunctionsOfTimeInitialize,
-                              ::domain::Tags::FunctionsOfTimeInitialize>,
-                          derived_metavars>>>,
-                  // As the DG elements, so that the patches have the
-                  // measurements of the control systems among their dense
-                  // triggers and contribute to them (see
+                  // As the elements of the `dg_element_array_component`, so
+                  // that the patches have the measurements of the control
+                  // systems among their dense triggers and contribute to them
+                  // (see
                   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
                   tmpl::conditional_t<
                       use_control_systems,
@@ -1057,15 +1047,6 @@ struct GhValenciaDivCleanTemplateBase<
                           control_systems>,
                       tmpl::list<>>,
                   Parallel::Actions::TerminatePhase>>>,
-          // The DG elements exchange the initial TCI data in this phase
-          Parallel::PhaseActions<
-              Parallel::Phase::InitializeInitialDataDependentQuantities,
-              tmpl::list<
-                  evolution::dg::subcell::fd_patch::Actions::SendInitialTciData<
-                      fd_patch_tag, dg_element_array_component>,
-                  evolution::dg::subcell::fd_patch::Actions::
-                      ReceiveInitialTciData<volume_dim, fd_patch_tag>,
-                  Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::InitializeTimeStepperHistory,
               evolution::patches::Actions::self_start_procedure<
@@ -1121,10 +1102,12 @@ struct GhValenciaDivCleanTemplateBase<
           Parallel::PhaseActions<
               Parallel::Phase::Evolve,
               tmpl::flatten<tmpl::list<
-                  // As the DG elements, before anything evaluates the
-                  // functions of time of the substep (e.g. the maps)
+                  // As the elements of the `dg_element_array_component`,
+                  // before anything evaluates the functions of time of the
+                  // substep (e.g. the maps)
                   ::domain::Actions::CheckFunctionsOfTimeAreReady<volume_dim>,
-                  // As the DG elements at the start of each step
+                  // As the elements of the `dg_element_array_component` at
+                  // the start of each step
                   grmhd::GhValenciaDivClean::patches::Actions::FixVariables<
                       ordered_list_of_primitive_recovery_schemes>,
                   evolution::patches::Actions::RunEventsAndTriggers<
@@ -1135,11 +1118,12 @@ struct GhValenciaDivCleanTemplateBase<
                   Actions::MutateApply<AdvanceTime<>>,
                   evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
                       fd_patch_tag>,
-                  // As for the DG elements, so that all elements halt for
-                  // phase changes (e.g. checkpoints) at the same slab
+                  // As for the elements of the `dg_element_array_component`,
+                  // so that all patches halt for phase changes (e.g.
+                  // checkpoints) at the same slab
                   PhaseControl::Actions::ExecutePhaseChange>>>,
-          // The zeroth element switches the rotation of the grid, also if it
-          // is in a patch
+          // The patch with the zeroth element switches the rotation of the
+          // grid
           tmpl::conditional_t<
               UseControlSystems,
               Parallel::PhaseActions<

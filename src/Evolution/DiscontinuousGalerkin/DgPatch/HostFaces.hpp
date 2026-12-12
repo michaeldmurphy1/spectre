@@ -42,12 +42,13 @@ namespace evolution::dg::dg_patch {
 /*!
  * \brief The faces of the elements of a DG patch whose boundary data the
  * patch exchanges and whose boundary corrections it computes on the host, as
- * an element of the `DgElementArray` does.
+ * an element on the host does.
  *
  * \details These are the faces that the device doesn't handle (see
- * `DgPatchElements::host_faces()`): faces with neighbors outside the patch,
- * with several or non-conforming neighbors, or with mortars that need
- * projections. The mortars of each face are set up as an element sets them up
+ * `DgPatchElements::host_faces()`): faces with neighbors in other patches, e.g.
+ * in other processes, with several or non-conforming neighbors, or with
+ * mortars that need projections. The mortars of each face are set up as an
+ * element sets them up
  * (`evolution::dg::Initialization::detail::mortar_infos` and the mortar meshes
  * of `Initialization::Mortars`), from the initial meshes of the neighbors.
  * In each substep:
@@ -298,8 +299,6 @@ class HostFaces {
     // Whether the face data is projected onto the mortar (and the corrections
     // back), see `Spectral::needs_projection`
     bool needs_projection = false;
-    // Whether the neighbor is an element of the `DgElementArray`
-    bool neighbor_is_dg = true;
     // Whether the neighbor is an FD element (of an FD patch), which gets our
     // ghost data and sends its own instead of its packaged data
     bool neighbor_is_fd = false;
@@ -324,11 +323,9 @@ class HostFaces {
     // One mortar for each neighbor, or one for all neighbors with
     // `multiple_nonconforming`
     std::vector<Mortar> mortars{};
-    // With `multiple_nonconforming`: the neighbors, their orientations, and
-    // whether they are DG elements
+    // With `multiple_nonconforming`: the neighbors and their orientations
     std::vector<ElementId<3>> neighbors{};
     std::vector<OrientationMap<3>> neighbor_orientations{};
-    std::vector<bool> neighbors_are_dg{};
     // With `multiple_nonconforming`: whether `receive()` got each neighbor's
     // data
     std::vector<bool> neighbors_received{};

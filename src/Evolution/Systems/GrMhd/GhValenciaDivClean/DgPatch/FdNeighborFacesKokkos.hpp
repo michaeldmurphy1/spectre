@@ -106,9 +106,7 @@ using HostFaces =
  *
  * The elements of DG patches never switch to FD, and their FD neighbors never
  * switch to DG (with `AlwaysUseSubcells`) and don't use the RDMP data of
- * their neighbors, so the RDMP data sent is zero. (An element in the
- * `DgElementArray` that can't use FD sends the RDMP data of the initial TCI,
- * combined with that of its neighbors.)
+ * their neighbors, so the RDMP data sent is zero.
  */
 class FdNeighborFaces {
  public:

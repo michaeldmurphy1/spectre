@@ -37,28 +37,28 @@ enum class Quadrature : uint8_t;
 /// Running FD elements in patches on the device (see `evolution::patches`)
 namespace evolution::dg::subcell::fd_patch {
 /*!
- * \brief The `evolution::patches::PatchTable` of the FD elements: the
- * elements that use the subcell (FD) grid for the whole evolution, i.e. for
- * which `evolution::dg::subcell::starts_on_subcell_grid()` is true (this
- * assumes `AlwaysUseSubcells`). With `dg_patches`, also of the DG elements
- * that can be evolved in DG patches (see `evolution::dg::dg_patch`).
+ * \brief The `evolution::patches::PatchTable` of all elements of a system
+ * with FD (and, with `dg_patches`, DG) patches.
  *
- * \details The DG meshes of the elements are Legendre meshes with
- * `i1_quadrature`, as `domain::create_initial_mesh()` creates them. The
- * elements of the `only_dg_block_ids` are never FD elements.
- *
- * The DG elements in DG patches (`evolution::patches::Method` is
- * `DiscontinuousGalerkin`) are the elements that never use subcell (see
+ * \details The elements that use the subcell (FD) grid for the whole
+ * evolution, i.e. for which `evolution::dg::subcell::starts_on_subcell_grid()`
+ * is true (this assumes `AlwaysUseSubcells`), are in FD patches. The elements
+ * that never use subcell (see
  * `evolution::dg::subcell::subcell_allowed_in_element()`: those in or
  * bordering one of the `only_dg_block_ids`, or whose meshes don't support it)
- * whose external boundaries (if any) are among the
- * `dg_patch_external_boundaries` of their blocks (by direction in the block),
- * i.e. have boundary conditions that DG patches support, and whose neighbors
- * either never use subcell either or are FD elements (in FD patches) that DG
- * patches support: the only neighbor in their direction, in the same block
- * and with the same mesh. So they never border elements that may switch
- * between DG and FD. (The other elements that never use subcell stay in the
- * `DgElementArray`.)
+ * are in DG patches (`evolution::patches::Method` is `DiscontinuousGalerkin`,
+ * see `evolution::dg::dg_patch`). The DG meshes of the elements are Legendre
+ * meshes with `i1_quadrature`, as `domain::create_initial_mesh()` creates
+ * them.
+ *
+ * Every element must be in a patch, so this ERRORs for an element that
+ * - may switch between DG and FD (neither of the above);
+ * - never uses subcell without `dg_patches`;
+ * - is in a DG patch and has an external boundary that isn't among the
+ *   `dg_patch_external_boundaries` of its block (by direction in the block),
+ *   i.e. whose boundary condition DG patches don't support;
+ * - is in a DG patch and has an FD neighbor that isn't the only neighbor in its
+ *   direction, in the same block and with the same mesh.
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -67,9 +67,8 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<std::array<size_t, Dim>>& initial_extents,
     Spectral::Quadrature i1_quadrature,
     const std::vector<size_t>& only_dg_block_ids,
-    bool subcell_enabled_at_external_boundary,
+    bool subcell_enabled_at_external_boundary, bool dg_patches,
     const std::optional<size_t>& max_elements_per_patch = std::nullopt,
-    bool dedicated_procs = false, bool dg_patches = false,
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries = {},
     const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
@@ -82,16 +81,14 @@ evolution::patches::PatchTable<Dim> patch_table(
  *
  * \details The DG patches support elements that may use subcell only as they
  * support those that never use it (see `patch_table()`): without external
- * boundaries, without neighbors outside patches, and with FD neighbors only
+ * boundaries, and with FD neighbors only
  * if each is the only neighbor in its direction, in the same block and with
  * the same mesh. They also need a DG patch of their mesh in their partition
  * of `initial_table` to move to. The elements of
  * `dg_elements` that don't satisfy this (also after others are left FD for the
  * same reason) stay FD. The table has the patches of `initial_table` (see the
  * `layout` of `evolution::patches::PatchTable`), some of which may be empty,
- * so that the patches keep their kinds and their number. The elements outside
- * patches stay there, and since they find their neighbors in patches in the
- * initial table, those must stay in their patches.
+ * so that the patches keep their kinds and their number.
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> reassign(
@@ -106,10 +103,11 @@ namespace Tags {
 ///
 /// The number of partitions is one per node (`sys::number_of_nodes()`)
 /// unless the `Partitions` option gives it. Uses
-/// `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`, and
-/// the boundary conditions that DG patches support
-/// (`Metavariables::dg_patch_boundary_conditions`, a list of their types, if
-/// it exists; otherwise DG patches have no external boundaries).
+/// `Metavariables::SubcellOptions::subcell_enabled_at_external_boundary`.
+/// Executables with DG patches set
+/// `Metavariables::dg_patch_boundary_conditions` to the list of the types of
+/// boundary conditions that DG patches support (possibly empty); without it,
+/// the executable has only FD patches.
 template <size_t Dim>
 struct PatchTable : db::SimpleTag {
   using type = evolution::patches::PatchTable<Dim>;
@@ -118,10 +116,8 @@ struct PatchTable : db::SimpleTag {
       tmpl::list<::domain::OptionTags::DomainCreator<Dim>,
                  evolution::dg::OptionTags::OnlyDgBlocksAndGroups,
                  evolution::dg::OptionTags::Quadrature,
-                 evolution::patches::OptionTags::DgPatches,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
                  evolution::patches::OptionTags::MaxElementsPerDgPatch,
-                 evolution::patches::OptionTags::DedicatedProcs,
                  evolution::patches::OptionTags::Partitions>;
 
   static constexpr bool pass_metavariables = true;
@@ -130,18 +126,17 @@ struct PatchTable : db::SimpleTag {
       const std::unique_ptr<::DomainCreator<Dim>>& domain_creator,
       const std::optional<std::vector<std::string>>&
           only_dg_block_and_group_names,
-      const Spectral::Quadrature i1_quadrature, const bool dg_patches,
+      const Spectral::Quadrature i1_quadrature,
       const std::optional<size_t>& max_elements_per_patch,
       const std::optional<size_t>& max_elements_per_dg_patch,
-      const bool dedicated_procs,
       const std::optional<size_t>& number_of_partitions) {
+    constexpr bool dg_patches =
+        requires { typename Metavariables::dg_patch_boundary_conditions; };
     const auto domain = domain_creator->create_domain();
     // The external boundaries with boundary conditions that DG patches support
     std::vector<std::unordered_set<Direction<Dim>>>
         dg_patch_external_boundaries(domain.blocks().size());
-    if constexpr (requires {
-                    typename Metavariables::dg_patch_boundary_conditions;
-                  }) {
+    if constexpr (dg_patches) {
       const auto boundary_conditions =
           domain_creator->external_boundary_conditions();
       for (size_t block = 0; block < boundary_conditions.size(); ++block) {
@@ -166,8 +161,8 @@ struct PatchTable : db::SimpleTag {
             only_dg_block_and_group_names, domain_creator->block_names(),
             domain_creator->block_groups(), domain.blocks()),
         Metavariables::SubcellOptions::subcell_enabled_at_external_boundary,
-        max_elements_per_patch, dedicated_procs, dg_patches,
-        dg_patch_external_boundaries, max_elements_per_dg_patch,
+        dg_patches, max_elements_per_patch, dg_patch_external_boundaries,
+        max_elements_per_dg_patch,
         number_of_partitions.value_or(
             static_cast<size_t>(sys::number_of_nodes())));
   }

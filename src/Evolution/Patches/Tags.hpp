@@ -26,8 +26,9 @@ struct PatchesGroup {
 struct MaxElementsPerPatch {
   using type = Options::Auto<size_t>;
   static constexpr Options::String help{
-      "The largest number of elements in a patch. The elements in patches "
-      "with the same DG mesh, ordered by block and along the Z-curve of each "
+      "The largest number of elements in a patch. The elements with the same "
+      "method (FD or DG) and DG mesh, ordered by block and along the Z-curve "
+      "of each "
       "block, are split into the fewest patches of about equal size. 'Auto' "
       "puts all of them in one patch."};
   using group = PatchesGroup;
@@ -39,21 +40,8 @@ struct MaxElementsPerPatch {
 struct MaxElementsPerDgPatch {
   using type = Options::Auto<size_t>;
   static constexpr Options::String help{
-      "The largest number of elements in a DG patch (see DgPatches), split "
+      "The largest number of elements in a DG patch, split "
       "as for MaxElementsPerPatch. 'Auto' uses MaxElementsPerPatch."};
-  using group = PatchesGroup;
-};
-
-/// \ingroup OptionTagsGroup
-/// Whether the DG elements that can be evolved in DG patches are (see
-/// `evolution::dg::subcell::fd_patch::patch_table`)
-struct DgPatches {
-  using type = bool;
-  static constexpr Options::String help{
-      "Whether the DG elements that never use subcell (in or bordering "
-      "DG-only blocks), have no external boundaries, and whose neighbors "
-      "never use subcell either are evolved in DG patches on the device. "
-      "Otherwise they stay on the host."};
   using group = PatchesGroup;
 };
 
@@ -78,7 +66,7 @@ struct Partitions {
   using type = Options::Auto<size_t>;
   static constexpr Options::String help{
       "The number of spatially compact parts of about equal cost that the "
-      "elements in patches are divided into before they form patches. "
+      "elements are divided into before they form patches. "
       "Partition p runs on node (process, i.e. GPU) p modulo the number of "
       "nodes. 'Auto' uses one partition per node. More partitions than "
       "nodes, e.g. on one node, split patches as for that many nodes. Fewer "
@@ -87,17 +75,6 @@ struct Partitions {
   using group = PatchesGroup;
 };
 
-/// \ingroup OptionTagsGroup
-/// Whether the elements outside patches avoid the processors of the patches
-/// (see `evolution::patches::PatchTable::dedicated_procs`)
-struct DedicatedProcs {
-  using type = bool;
-  static constexpr Options::String help{
-      "Whether the elements outside patches avoid the processors (PEs) of the "
-      "patches, so that a patch never waits for other elements on its "
-      "processor."};
-  using group = PatchesGroup;
-};
 }  // namespace evolution::patches::OptionTags
 
 namespace evolution::patches::Tags {

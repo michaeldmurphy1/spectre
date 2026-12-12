@@ -379,21 +379,21 @@ provide `cuda::std::sort`. SpECTRE does not currently use it.
 \warning Patches are experimental and support only a subset of what the host
 evolution supports (see the end of this section).
 
-Executables can evolve some of their elements on the device in *patches*,
-while the other elements stay on the host in the `DgElementArray`. Today these
-are the FD elements of DG-FD hybrid methods (*FD patches*). A patch holds
-elements with the same DG mesh, possibly in several blocks: all of them by
-default, or a piece of them if they are split with the option
-`Patches.MaxElementsPerPatch`, e.g. to spread them over several GPUs. The
-patches are the members of the array component `evolution::patches::PatchElementArray`,
-distributed over the processes (one per GPU) first and over the processing
-elements of each process second (see `evolution::patches::patch_procs`). With
-`Patches.DedicatedProcs`, the elements of the `DgElementArray` avoid the
-processing elements of the patches, so that a patch never waits for other
-elements on its processing element. Which elements are in which patch is fixed
-at the start and stored in an `evolution::patches::PatchTable` in the global
-cache. Executables enable patches with `Metavariables::use_patches`, and
-provide the `patch_table_tag` and the `patch_component` (e.g.
+Executables can evolve their elements on the device in *patches*. An
+executable with patches evolves *all* of its elements in patches and has no
+`DgElementArray`: the FD elements of DG-FD hybrid methods in *FD patches*, and
+the DG elements in *DG patches*. Elements that patches can't evolve (e.g.
+elements that may switch between DG and FD, or with boundary conditions that
+DG patches don't support) are an error at setup, not a fallback to the host.
+A patch holds elements with the same method and DG mesh, possibly in several
+blocks: all of them by default, or a piece of them if they are split with the
+option `Patches.MaxElementsPerPatch`, e.g. to spread them over several GPUs.
+The patches are the members of the array component
+`evolution::patches::PatchElementArray`, distributed over the processes (one
+per GPU) first and over the processing elements of each process second (see
+`evolution::patches::patch_procs`). Which elements are in which patch is
+stored in an `evolution::patches::PatchTable` in the global cache. Executables
+with patches provide the `patch_table_tag` and the `patch_component` (e.g.
 `EvolveValenciaDivCleanFdPatches`).
 
 ## Layers
@@ -405,8 +405,8 @@ share what they can:
   component, the `PatchTable`, the elements of a patch and their maps
   (`evolution::patches::PatchElements`), the actions (sending and receiving
   boundary data, taking steps, the self start, events and observations, slab
-  size changes), the inbox and `send_to_patch` for the elements of the
-  `DgElementArray`, and the batched state tags. These don't depend on the
+  size changes), the inbox of the boundary data, and the batched state tags.
+  These don't depend on the
   method or the system.
 - **Method** (FD: `src/Evolution/DgSubcell/FdPatch`,
   `evolution::dg::subcell::fd_patch`): the elements of a patch with what FD
@@ -414,8 +414,7 @@ share what they can:
   `evolution::patches::PatchElements`), which elements are FD
   (`evolution::dg::subcell::fd_patch::patch_table`), ghost zones, the FD
   geometry, the packaged data
-  from DG neighbors, the FD message format, the initial TCI exchange with DG
-  neighbors, the element DataBox for events
+  from DG neighbors, the FD message format, the element DataBox for events
   (`evolution::dg::subcell::fd_patch::make_element_box`), the check of the
   options (`evolution::dg::subcell::fd_patch::check_options`), and
   `evolution::dg::subcell::fd_patch::PatchBase`, from which the patches of
@@ -458,14 +457,13 @@ and packaged data of the DG elements, see
 non-conforming interfaces, e.g. between cubes and filled cylinders (the data
 interpolated to the points of the neighbors' faces, see
 `evolution::dg::dg_patch::DeviceNonconformingFaces`). Only the data on faces
-with the elements of the `DgElementArray` and of patches in other processes is
-copied to the host and sent as Charm++ messages.
+with the elements of patches in other processes is copied to the host and sent
+as Charm++ messages, in the format of an element of the method on the host
+(e.g. an FD element).
 
-To the rest of the executable, the elements of a patch look like elements of
-the `DgElementArray`: their neighbors there send them their boundary data (see
-`evolution::patches::send_to_patch`), the patch replies in the format of an
-element of its method (e.g. an FD element), and observations and reductions
-identify each element by its `ElementId`.
+To the rest of the executable, the elements of a patch look like the elements
+of a `DgElementArray`: observations and reductions identify each element by
+its `ElementId`.
 
 ## State in the DataBox, operations in the patch
 
@@ -611,18 +609,10 @@ different design.
   generic actions except for saving and restoring the variables, which the patch
   does with explicit deep copies. `TimeSteppers::DeviceHistory` deletes its copy
   operations for the same reason.
-- Charm++ reductions are over the elements of one array component, but some
-  reductions must include the `DgElementArray` and the patches, e.g. the new
-  slab size of `Events::ChangeSlabSize` and the measurements of the control
-  systems. Both components reduce to the first patch, which combines the
-  results and sends them on (`evolution::patches::CombinedReduction`). The
-  executable sets `Metavariables::slab_size_reduction` to
-  `evolution::patches::SlabSizeReduction` and
-  `Metavariables::combined_reduction` to
-  `evolution::patches::CombinedReduction`.
-  Observations don't need this, since the observers already collect the
-  contributions of the elements (or of the first element of a patch for the
-  events it observes on the device) by their `ElementId`.
+- Reductions over all elements, e.g. the new slab size of
+  `Events::ChangeSlabSize` and the measurements of the control systems, are
+  Charm++ reductions over the patches: each patch contributes once for all its
+  elements.
 - Each Charm++ processing element has its own execution space instance (see
   `Parallel::device_execution_space`). Patches enqueue their kernels on it and
   fence it only before host code reads device data, e.g. before sending

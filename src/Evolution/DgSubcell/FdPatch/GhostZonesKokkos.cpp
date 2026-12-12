@@ -190,21 +190,18 @@ GhostZones<Dim>::GhostZones(
               << " neighbors in direction " << direction);
       }
       const ElementId<Dim>& neighbor_id = *neighbors.ids().begin();
-      const auto location = patch_table.location(neighbor_id);
+      const auto& location = patch_table.location(neighbor_id);
       const size_t dimension = direction.dimension();
       const bool upper = direction.side() == Side::Upper;
       const auto ghost_zone_points = ::fd::device::padded_ghost_zone_points(
           subcell_extents_, ghost_width, dimension, upper);
-      if (not location.has_value() or location->patch != patch) {
-        // DG neighbors of the `DgElementArray` or of DG patches send their
-        // volume data
+      if (location.patch != patch) {
+        // DG neighbors (of DG patches) send their volume data
         add_external_face(
             element, slot, number_of_padded_cells, direction, neighbor_id,
-            not location.has_value() or
-                patch_table.method(location->patch) ==
-                    evolution::patches::Method::DiscontinuousGalerkin,
-            location.has_value(), ghost_zone_points, dg_mesh,
-            fd_to_neighbor_fd_interpolants[slot]);
+            patch_table.method(location.patch) ==
+                evolution::patches::Method::DiscontinuousGalerkin,
+            ghost_zone_points, dg_mesh, fd_to_neighbor_fd_interpolants[slot]);
         continue;
       }
       // The cells of the neighbor next to the shared face, in the order of the
@@ -218,7 +215,7 @@ GhostZones<Dim>::GhostZones(
           orientation.inverse_map());
       for (size_t part = 0; part < parts_.size(); ++part) {
         from_patch_[part].add_copy(
-            source_offset(part, location->slot), number_of_cells,
+            source_offset(part, location.slot), number_of_cells,
             slot * padded_element_stride +
                 first_variables_[part] * number_of_padded_cells,
             number_of_padded_cells, source_points, ghost_zone_points);
@@ -364,8 +361,7 @@ void GhostZones<Dim>::add_external_face(
     const Element<Dim>& element, const size_t slot,
     const size_t number_of_padded_cells, const Direction<Dim>& direction,
     const ElementId<Dim>& neighbor_id, const bool neighbor_is_dg,
-    const bool neighbor_in_patch, const std::vector<size_t>& ghost_zone_points,
-    const Mesh<Dim>& dg_mesh,
+    const std::vector<size_t>& ghost_zone_points, const Mesh<Dim>& dg_mesh,
     const DirectionalIdMap<Dim, std::optional<intrp::Irregular<Dim>>>&
         fd_to_neighbor_fd_interpolants) {
   const size_t number_of_ghost_points = ghost_zone_points.size();
@@ -378,7 +374,6 @@ void GhostZones<Dim>::add_external_face(
       .direction_from_neighbor = element.neighbors().at(direction).orientation(
           neighbor_id)(direction.opposite()),
       .neighbor_is_dg = neighbor_is_dg,
-      .neighbor_in_patch = neighbor_in_patch,
       .data_offset = external_data_size_,
       .data_size = number_of_variables_ * (neighbor_is_dg
                                                ? dg_mesh.number_of_grid_points()
@@ -640,15 +635,13 @@ void check_cells_coincide_across_blocks(
         element.id(), domain.blocks()[element.id().block_id()]};
     for (const auto& [direction, neighbors] : element.neighbors()) {
       for (const ElementId<Dim>& neighbor_id : neighbors.ids()) {
-        const auto location = patch_table.location(neighbor_id);
-        if (neighbor_id.block_id() == element.id().block_id() or
-            not location.has_value()) {
+        if (neighbor_id.block_id() == element.id().block_id()) {
           continue;
         }
         const auto& orientation = neighbors.orientation(neighbor_id);
-        const Mesh<Dim> neighbor_subcell_mesh =
-            fd::mesh(patch_table.dg_mesh(location->patch),
-                     evolution::dg::auto_number_of_subcell_points_coefficients);
+        const Mesh<Dim> neighbor_subcell_mesh = fd::mesh(
+            patch_table.dg_mesh(patch_table.location(neighbor_id).patch),
+            evolution::dg::auto_number_of_subcell_points_coefficients);
         if (neighbor_subcell_mesh != subcell_mesh) {
           ERROR(
               "FD patches need the same subcell mesh across block "

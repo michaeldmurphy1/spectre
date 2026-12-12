@@ -327,18 +327,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-std::vector<patch_ns::OutgoingInitialRdmpData<3>>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_rdmp_data(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const EvolvedVariables& evolved_variables,
-    const PrimitiveVariables& /*primitives*/) const {
-  // As `ValenciaDivClean::subcell::SetInitialRdmpData` on the subcell grid
-  return patch_elements().initial_rdmp_data(
-      ValenciaDivClean::subcell::rdmp_tci_data_on_device(exec,
-                                                         evolved_variables));
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
 bool Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_output(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& /*evolved_variables*/,

@@ -3,23 +3,14 @@
 
 #pragma once
 
-#include <string>
-#include <vector>
-
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "NumericalAlgorithms/FiniteDifference/DerivativeOrder.hpp"
 #include "Parallel/GlobalCache.hpp"
-#include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
-#include "ParallelAlgorithms/EventsAndTriggers/EventsAndTriggers.hpp"
-#include "ParallelAlgorithms/EventsAndTriggers/Tags.hpp"
-#include "ParallelAlgorithms/EventsAndTriggers/WhenToCheck.hpp"
 #include "Time/LtsMode.hpp"
 #include "Time/Tags/LtsMode.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
-#include "Utilities/PrettyType.hpp"
-#include "Utilities/StdHelpers.hpp"
 
 namespace evolution::dg::subcell::fd_patch {
 /*!
@@ -37,13 +28,13 @@ namespace evolution::dg::subcell::fd_patch {
  * - FD derivative order 2, since the device time derivatives compute only
  *   second-order FD derivatives of the fluxes (no high-order flux
  *   corrections);
- * - global time stepping, since with local time stepping the DG neighbors
- *   would send data at times the patches never reach;
- * - no events in `EventsAndTriggersAtCheckpoints` and `EventsRunAtCleanup`,
- *   since the DG elements would wait forever for the patches in them. (The
- *   actions that run the other events check which ones the patches support,
- *   see `evolution::patches::Actions::RunEventsAndTriggers` and
- *   `evolution::patches::Actions::RunEventsAndDenseTriggers`.)
+ * - global time stepping, since a patch steps all its elements together.
+ *
+ * (Executables with patches have no `EventsAndTriggersAtCheckpoints` and
+ * `EventsRunAtCleanup`, and the actions that run the other events check which
+ * ones the patches support, see
+ * `evolution::patches::Actions::RunEventsAndTriggers` and
+ * `evolution::patches::Actions::RunEventsAndDenseTriggers`.)
  *
  * The `box` is that of a patch, with the
  * `evolution::dg::subcell::Tags::SubcellOptions<3>` and the
@@ -76,23 +67,6 @@ void check_options(const db::DataBox<DbTagsList>& box,
   if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
     ERROR("FD patches don't support local time stepping, but LtsMode is "
           << db::get<::Tags::LtsMode>(box));
-  }
-  std::vector<std::string> unsupported_events{};
-  const auto add_event = [&unsupported_events](const Event& event) {
-    unsupported_events.push_back(pretty_type::get_runtime_type_name(event));
-  };
-  Parallel::get<
-      ::Tags::EventsAndTriggers<Triggers::WhenToCheck::AtCheckpoints>>(cache)
-      .for_each_event(add_event);
-  for (const auto& event : Parallel::get<::Tags::EventsRunAtCleanup>(cache)) {
-    add_event(*event);
-  }
-  if (not unsupported_events.empty()) {
-    ERROR(
-        "FD patches only run events in EventsAndTriggersAtSteps, "
-        "EventsAndTriggersAtSlabs and EventsAndDenseTriggers, but there are "
-        "events in EventsAndTriggersAtCheckpoints or EventsRunAtCleanup: "
-        << unsupported_events);
   }
 }
 }  // namespace evolution::dg::subcell::fd_patch

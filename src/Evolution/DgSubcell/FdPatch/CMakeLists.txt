@@ -9,7 +9,6 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
-  ActionsKokkos.hpp
   BoundaryMessagesKokkos.hpp
   CheckOptions.hpp
   ConvertElementStateKokkos.hpp
@@ -17,7 +16,6 @@ spectre_target_headers(
   FdPatchElementsKokkos.hpp
   GeometryKokkos.hpp
   GhostZonesKokkos.hpp
-  InboxTags.hpp
   PackagedDataFromDgKokkos.hpp
   PatchBaseKokkos.hpp
   PatchTable.hpp

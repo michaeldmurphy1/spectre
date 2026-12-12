@@ -61,11 +61,11 @@ struct ErrorOnLoadBalancing {
  *
  * \details Each node (process, i.e. GPU) runs the patches of its partitions
  * of the elements (see `PatchTable`), round-robin over its processors,
- * avoiding the `procs_to_ignore` (see `PatchTable::procs()`). The
- * `DgElementArray` of the same executable holds only the elements that aren't
- * in patches, and avoids the processors of the patches if
- * `PatchTable::dedicated_procs()`. See `uses_patches()` for what else
- * executables with patches provide.
+ * avoiding the `procs_to_ignore` (see `PatchTable::procs()`).
+ *
+ * Executables with patches evolve all their elements in patches: the
+ * `PatchTable` (`Metavariables::patch_table_tag`) holds every element, and
+ * the executable has no `DgElementArray`.
  *
  * Patches can't migrate, e.g. because their data is on the device of their
  * node, so the `Parallel::Phase::LoadBalancing` phase is an error (see
@@ -113,21 +113,12 @@ struct PatchElementArray {
         Parallel::get<typename Metavariables::patch_table_tag>(local_cache);
     const size_t number_of_patches = patch_table.number_of_patches();
     const auto procs = patch_table.procs(local_cache, procs_to_ignore);
-    if (number_of_patches > 0) {
-      Parallel::printf("%s\n", partition_summary(patch_table));
-    }
+    Parallel::printf("%s\n", partition_summary(patch_table));
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       patch_element_array(static_cast<int>(patch))
           .insert(global_cache, initialization_items, procs[patch]);
     }
     patch_element_array.doneInserting();
-  }
-
-  /// Whether the array has no patches, e.g. because no element is in a patch,
-  /// so that `Parallel::Main` doesn't wait for its termination status
-  static bool is_empty(Parallel::GlobalCache<Metavariables>& cache) {
-    return Parallel::get<typename Metavariables::patch_table_tag>(cache)
-               .number_of_patches() == 0;
   }
 
   static void execute_next_phase(

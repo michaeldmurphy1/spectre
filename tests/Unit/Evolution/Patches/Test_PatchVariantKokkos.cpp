@@ -70,10 +70,6 @@ struct MockPatch {
   int initial_history(const int order) const {
     return record("initial_history", order);
   }
-  int initial_rdmp_data(const int state) const {
-    return record("initial_rdmp_data", state);
-  }
-  size_t number_of_dg_faces() const { return static_cast<size_t>(10 * Id); }
   const std::vector<size_t>& device_neighbor_patches() const {
     return neighbor_patches;
   }
@@ -169,9 +165,6 @@ void test_forwarding() {
   CHECK(calls.back() == expected("check_last_step", 7));
   CHECK(const_patch.initial_history(2) == Id);
   CHECK(calls.back() == expected("initial_history", 2));
-  CHECK(const_patch.initial_rdmp_data(8) == Id);
-  CHECK(calls.back() == expected("initial_rdmp_data", 8));
-  CHECK(const_patch.number_of_dg_faces() == static_cast<size_t>(10 * Id));
   CHECK(&const_patch.device_neighbor_patches() ==
         &std::get<HeldPatch>(patch.variant()).neighbor_patches);
   CHECK(const_patch.device_data_buffer() == static_cast<size_t>(20 * Id));
@@ -211,12 +204,12 @@ void test_forwarding() {
   CHECK(calls.back() == expected("with_element_box", 16));
   CHECK(box_value == 17);
   CHECK(got_dg_box == (Id == 2));
-  CHECK(calls.size() == 20);
+  CHECK(calls.size() == 19);
 
   // Moving keeps the held patch
   const Patch moved_patch = std::move(patch);
   CHECK(moved_patch.variant().index() == static_cast<size_t>(Id - 1));
-  CHECK(moved_patch.number_of_dg_faces() == static_cast<size_t>(10 * Id));
+  CHECK(moved_patch.initial_history(3) == Id);
 }
 }  // namespace
 

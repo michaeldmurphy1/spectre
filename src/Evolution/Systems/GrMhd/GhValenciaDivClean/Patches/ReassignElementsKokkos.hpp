@@ -279,7 +279,7 @@ struct ReassignElements {
       for (const auto& id : initial_table.element_ids(patch)) {
         ++may_use_subcell;
         const bool on_fd =
-            current_table.method(current_table.location(id)->patch) ==
+            current_table.method(current_table.location(id).patch) ==
             Method::FiniteDifference;
         const int marked_decision = marked.contains(id) ? 1 : 0;
         if (not on_fd) {
@@ -337,14 +337,14 @@ struct ReassignElements {
         [&](const auto fd_element_decisions) {
           std::unordered_map<ElementId<3>, std::pair<int64_t, int>> updated{};
           for (const auto& [id, element_decision] : decision) {
-            if (result.method(result.location(id)->patch) !=
+            if (result.method(result.location(id).patch) !=
                 Method::FiniteDifference) {
               ++on_dg;
               continue;
             }
             const auto record = fd_element_decisions->find(id);
             const bool was_on_fd =
-                current_table.method(current_table.location(id)->patch) ==
+                current_table.method(current_table.location(id).patch) ==
                 Method::FiniteDifference;
             if (was_on_fd and record != fd_element_decisions->end()) {
               updated[id] = {record->second.first, element_decision};

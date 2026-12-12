@@ -65,8 +65,8 @@ struct ElementsInbox {
   }
 };
 
-/// The inbox of a patch for the boundary data that the elements of the
-/// `DgElementArray` and other patches send to its elements, as
+/// The inbox of a patch for the boundary data that the elements of other
+/// patches send to its elements, as
 /// `evolution::dg::Tags::BoundaryCorrectionAndGhostCellsInbox` for an element.
 template <size_t Dim>
 struct BoundaryDataInbox

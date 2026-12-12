@@ -135,15 +135,14 @@ DgPatchElements::DgPatchElements(
       }
       const auto& neighbors = element.neighbors().at(direction);
       const ElementId<3>& neighbor_id = *neighbors.begin();
-      const auto location = patch_table.location(neighbor_id);
-      const bool single_conforming = neighbors.size() == 1 and
-                                     neighbors.are_conforming() and
-                                     location.has_value();
-      bool on_device = single_conforming and location->patch == patch;
-      bool exchanged = single_conforming and location->patch != patch and
-                       location->patch < local_patches.size() and
-                       local_patches[location->patch] and
-                       patch_table.method(location->patch) ==
+      const auto& location = patch_table.location(neighbor_id);
+      const bool single_conforming =
+          neighbors.size() == 1 and neighbors.are_conforming();
+      bool on_device = single_conforming and location.patch == patch;
+      bool exchanged = single_conforming and location.patch != patch and
+                       location.patch < local_patches.size() and
+                       local_patches[location.patch] and
+                       patch_table.method(location.patch) ==
                            evolution::patches::Method::DiscontinuousGalerkin;
       const OrientationMap<3>& orientation = neighbors.orientation(neighbor_id);
       const Direction<3> neighbor_direction = orientation(direction).opposite();
@@ -158,7 +157,7 @@ DgPatchElements::DgPatchElements(
         // (patches of other kinds can have other bases on the face, e.g.
         // cylinder centers and their wedges), so that there is a mortar
         const Mesh<3>& neighbor_mesh =
-            on_device ? mesh : patch_table.dg_mesh(location->patch);
+            on_device ? mesh : patch_table.dg_mesh(location.patch);
         mortar_size = ::dg::mortar_size(element.id(), neighbor_id,
                                         direction.dimension(), orientation);
         // The neighbor's face must be ours: with a coarser neighbor (h
@@ -218,7 +217,7 @@ DgPatchElements::DgPatchElements(
         ExchangedFace exchanged_face{
             .slot = slot,
             .face = face,
-            .neighbor_patch = location->patch,
+            .neighbor_patch = location.patch,
             .neighbor = neighbor_id,
             .neighbor_direction = neighbor_direction,
             .mortar_mesh = *mortar_mesh,
@@ -237,7 +236,7 @@ DgPatchElements::DgPatchElements(
         host_faces_.emplace_back(slot, face);
         continue;
       }
-      const size_t neighbor_slot = location->slot;
+      const size_t neighbor_slot = location.slot;
       // The neighbor's face points in our order, as the neighbor orients its
       // data before sending it
       const Element<3>& neighbor = elements()[neighbor_slot];

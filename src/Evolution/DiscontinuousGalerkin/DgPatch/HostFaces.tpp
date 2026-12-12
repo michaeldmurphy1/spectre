@@ -72,9 +72,8 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
   const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
   const auto in_local_patch = [&patch_table,
                                &local_patches](const ElementId<3>& id) {
-    const auto location = patch_table.location(id);
-    return location.has_value() and location->patch < local_patches.size() and
-           local_patches[location->patch];
+    const size_t patch = patch_table.location(id).patch;
+    return patch < local_patches.size() and local_patches[patch];
   };
   // Whether the faces of the non-conforming interface of the face of
   // `element` in `direction` with several neighbors exchange their data in
@@ -88,7 +87,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
         neighbors.are_conforming() or not in_local_patch(element.id())) {
       return false;
     }
-    const size_t patch = patch_table.location(element.id())->patch;
+    const size_t patch = patch_table.location(element.id()).patch;
     const auto is_dg = [&patch_table](const size_t p) {
       return patch_table.method(p) ==
              evolution::patches::Method::DiscontinuousGalerkin;
@@ -98,8 +97,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
              if (not in_local_patch(neighbor)) {
                return false;
              }
-             const size_t neighbor_patch =
-                 patch_table.location(neighbor)->patch;
+             const size_t neighbor_patch = patch_table.location(neighbor).patch;
              return neighbor_patch != patch and is_dg(neighbor_patch);
            });
   };
@@ -159,11 +157,9 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
               InterfaceDataPolicy::NonconformingSelfInterpolates and
           Spectral::needs_projection(face.face_mesh, mortar.mortar_mesh,
                                      mortar.info.mortar_size());
-      const auto location = patch_table.location(neighbor);
-      mortar.neighbor_is_dg = not location.has_value();
-      mortar.neighbor_is_fd = location.has_value() and
-                              patch_table.method(location->patch) ==
-                                  evolution::patches::Method::FiniteDifference;
+      mortar.neighbor_is_fd =
+          patch_table.method(patch_table.location(neighbor).patch) ==
+          evolution::patches::Method::FiniteDifference;
       if (mortar.neighbor_is_fd and
           (neighbors.size() != 1 or
            mortar.info.interface_data_policy() !=
@@ -197,8 +193,6 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
       for (const auto& neighbor : neighbors) {
         face.neighbors.push_back(neighbor);
         face.neighbor_orientations.push_back(neighbors.orientation(neighbor));
-        face.neighbors_are_dg.push_back(
-            not patch_table.location(neighbor).has_value());
       }
       face.exchanged_on_device = nonconforming_on_device(element, direction);
       if (not face.exchanged_on_device) {
@@ -253,20 +247,19 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
     const auto [f, index] = outgoing_[m];
     const Face& face = faces_[f];
     const Direction<3>& direction = face.direction;
-    const auto message = [&](const ElementId<3>& neighbor, const bool is_dg,
+    const auto message = [&](const ElementId<3>& neighbor,
                              const OrientationMap<3>& orientation,
                              evolution::dg::BoundaryData<3> data) {
       // As `send_data_for_fluxes`
       return evolution::patches::OutgoingBoundaryData<3>{
-          neighbor, is_dg,
+          neighbor,
           DirectionalId<3>{orientation(direction.opposite()), face.element_id},
           std::move(data)};
     };
     if (face.multiple_nonconforming) {
       const Mortar& mortar = face.mortars.front();
       result[m] = message(
-          face.neighbors[index], face.neighbors_are_dg[index],
-          face.neighbor_orientations[index],
+          face.neighbors[index], face.neighbor_orientations[index],
           evolution::dg::BoundaryData<3>{
               mesh_, mesh_, mortar.mortar_mesh, std::nullopt,
               HostFaces_detail::to_data_vector(packaged_data[f]),
@@ -333,7 +326,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::messages(
                 ghost_cell_data->begin());
     }
     result[m] =
-        message(mortar.neighbor, mortar.neighbor_is_dg, mortar.orientation,
+        message(mortar.neighbor, mortar.orientation,
                 evolution::dg::BoundaryData<3>{
                     volume_mesh_for_neighbor, mesh_, mortar_mesh_for_neighbor,
                     std::move(ghost_cell_data), std::move(data),

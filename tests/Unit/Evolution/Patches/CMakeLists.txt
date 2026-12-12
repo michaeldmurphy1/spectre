@@ -4,11 +4,9 @@
 set(LIBRARY "Test_Patches")
 
 set(LIBRARY_SOURCES
-  Test_CombinedReduction.cpp
   Test_EventsOnElements.cpp
   Test_PatchTable.cpp
   Test_RunOnZerothElement.cpp
-  Test_SendToPatch.cpp
   )
 
 if (SPECTRE_KOKKOS)
@@ -51,24 +49,10 @@ add_standalone_test(
   "Unit.Evolution.Patches.PatchElementArray"
   EXECUTABLE ${EXECUTABLE}
   INPUT_FILE "Test_PatchElementArray.yaml")
-add_standalone_test(
-  "Unit.Evolution.Patches.PatchElementArrayAllInPatches"
-  EXECUTABLE ${EXECUTABLE}
-  INPUT_FILE "Test_PatchElementArrayAllInPatches.yaml")
-add_standalone_test(
-  "Unit.Evolution.Patches.PatchElementArrayNoPatches"
-  EXECUTABLE ${EXECUTABLE}
-  INPUT_FILE "Test_PatchElementArrayNoPatches.yaml")
-add_standalone_test(
-  "Unit.Evolution.Patches.PatchElementArrayDedicatedProcs"
-  EXECUTABLE ${EXECUTABLE}
-  INPUT_FILE "Test_PatchElementArrayDedicatedProcs.yaml"
-  REGEX_TO_MATCH "The patches have dedicated processors, so the elements of \
-the DgElementArray need more processors")
-# Where the patches and elements run can only be checked on several
-# processors. Multicore Charm++ builds take the number of processors directly.
+# Where the patches run can only be checked on several processors. Multicore
+# Charm++ builds take the number of processors directly.
 if (NOT CHARM_USE_MPI)
-  foreach(INPUT_FILE PatchElementArray PatchElementArrayDedicatedProcs)
+  foreach(INPUT_FILE PatchElementArray PatchElementArrayAvoidProc0)
     set(TEST_NAME "Unit.Evolution.Patches.${INPUT_FILE}FourProcs")
     add_test(
       NAME ${TEST_NAME}

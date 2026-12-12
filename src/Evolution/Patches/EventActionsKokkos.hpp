@@ -16,7 +16,6 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Domain/Structure/ElementId.hpp"
-#include "Evolution/Patches/CombinedReduction.hpp"
 #include "Evolution/Patches/DeviceObservationsKokkos.hpp"
 #include "Evolution/Patches/ElementBoxesKokkos.hpp"
 #include "Evolution/Patches/EventsOnElements.hpp"
@@ -243,20 +242,14 @@ void run_volume_integrals_events(
 
 // Requests a slab size for the elements of the patch as
 // `Events::ChangeSlabSize` does for each element, with the step choosers on
-// the DataBox of each element, and contributes it to the reduction of the
-// `Metavariables::slab_size_reduction`, which combines it with the requests
-// of the DG elements
+// the DataBox of each element, and contributes it to the reduction over the
+// patches
 template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
           typename Metavariables>
 void change_slab_size(const ::Events::ChangeSlabSize& event,
                       const gsl::not_null<db::DataBox<DbTagsList>*> box,
                       Parallel::GlobalCache<Metavariables>& cache,
                       const int array_index) {
-  static_assert(
-      ::Events::ChangeSlabSize_detail::has_slab_size_reduction<Metavariables>(),
-      "Executables with patches must set Metavariables::slab_size_reduction to "
-      "patches::SlabSizeReduction so that the DgElementArray and the patches "
-      "agree on the slab size.");
   for (const auto& step_chooser : event.step_choosers()) {
     // These use the history and the error estimates of the elements, or
     // local time stepping, which the DataBoxes of the elements don't hold
@@ -297,7 +290,7 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
  * \details Each element of the patch is a contributor with its `ElementId`,
  * and its registration is that of the events on its DataBox (see
  * `Patch::make_element_box`), so its data is written and reduced like that of
- * an element of the `DgElementArray`. The exceptions are the events that the
+ * an element of a `DgElementArray`. The exceptions are the events that the
  * patch observes on the device (see `Tags::ObserveOnDevice`) and
  * `ObserveTimeStep`: the patch contributes to them once per subfile, for all
  * its elements that contribute to it, so only the first of these registers.
@@ -390,24 +383,22 @@ struct RegisterWithObservers {
  * - `Events::Completion` stops the evolution of the patch.
  * - Events that each element contributes data to (see
  *   `RunsOnElements`) run on the DataBox of each element of the patch
- *   (see `Patch::make_element_box`), as on the elements of the
+ *   (see `Patch::make_element_box`), as on the elements of a
  *   `DgElementArray`, except those the patch observes on the device (see
  *   `Tags::ObserveOnDevice`) and `Events::ObserveTimeStep`, to which the
  *   patch contributes once for all its elements, since they share its step.
  * - `Events::ChangeSlabSize` evaluates its step choosers on the DataBox of
- *   each element, and the requests are combined with those of the DG elements
- *   (see `SlabSizeReduction`). `::Actions::ChangeSlabSize` changes the slab
- *   size.
+ *   each element, and the patch contributes the requests of its elements to
+ *   the reduction over the patches. `::Actions::ChangeSlabSize` changes the
+ *   slab size.
  *
- * Other events and `Triggers::OnSubsteps` are an error, since the DG elements
- * would wait for the patches forever (e.g. in a reduction). The observation
- * value is the time.
+ * Other events and `Triggers::OnSubsteps` are an error. The observation value
+ * is the time.
  */
 template <Triggers::WhenToCheck WhenToCheck, typename PatchTag>
 struct RunEventsAndTriggers {
-  // The first patch combines reductions over all elements, e.g. of the slab
-  // size requests (see `CombinedReduction`)
-  using simple_tags = tmpl::list<Tags::PendingReductions>;
+  using const_global_cache_tags =
+      tmpl::list<::Tags::EventsAndTriggers<WhenToCheck>>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -466,16 +457,11 @@ struct RunEventsAndTriggers {
  *   contributes the sum once with the time the trigger fired before (see
  *   `EventActions_detail::run_volume_integrals_events`).
  *
- * Other events are an error, since the DG elements would wait for the patches
- * forever (e.g. in a reduction). Dense triggers are skipped during the self
+ * Other events are an error. Dense triggers are skipped during the self
  * start, as on the host.
  */
 template <typename PatchTag>
 struct RunEventsAndDenseTriggers {
-  // The first patch combines reductions over all elements, e.g. of the
-  // measurements (see `CombinedReduction`)
-  using simple_tags = tmpl::list<Tags::PendingReductions>;
-
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
   static Parallel::iterable_action_return_t apply(

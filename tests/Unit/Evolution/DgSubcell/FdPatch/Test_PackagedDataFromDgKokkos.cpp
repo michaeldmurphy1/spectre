@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 #include "DataStructures/DataBox/Prefixes.hpp"
@@ -56,12 +57,18 @@ void test_packaged_data_from_dg(const gsl::not_null<std::mt19937*> generator) {
                           {{0.0, 1.0, 2.0, 3.0}, {0.0, 1.0, 2.0, 3.0}}});
   const std::vector<std::array<size_t, 2>> refinement(9, {{2, 2}});
   const std::vector<std::array<size_t, 2>> extents(9, {{5, 5}});
+  // The elements of the DG-only blocks and their neighbors are in a DG patch
+  // (patch 0), the 4 interior elements of the central block in an FD patch
   const auto patches = evolution::dg::subcell::fd_patch::patch_table<2>(
       domain.blocks(), refinement, extents, Spectral::Quadrature::GaussLobatto,
-      {0, 1, 2, 3, 5, 6, 7, 8}, true);
-  REQUIRE(patches.number_of_patches() == 1);
+      {0, 1, 2, 3, 5, 6, 7, 8}, true, true, std::nullopt,
+      std::vector<std::unordered_set<Direction<2>>>(
+          9, {Direction<2>::lower_xi(), Direction<2>::upper_xi(),
+              Direction<2>::lower_eta(), Direction<2>::upper_eta()}));
+  constexpr size_t fd_patch_index = 1;
+  REQUIRE(patches.number_of_patches() == 2);
   std::vector<Element<2>> elements{};
-  for (const auto& id : patches.element_ids(0)) {
+  for (const auto& id : patches.element_ids(fd_patch_index)) {
     elements.push_back(
         domain::create_initial_element(id, domain.blocks(), refinement));
   }
@@ -70,7 +77,7 @@ void test_packaged_data_from_dg(const gsl::not_null<std::mt19937*> generator) {
       exec,
       elements,
       patches,
-      0,
+      fd_patch_index,
       number_of_packaged_components,
       number_of_dg_components,
       offset};
@@ -85,7 +92,7 @@ void test_packaged_data_from_dg(const gsl::not_null<std::mt19937*> generator) {
   }
   CHECK(packaged_data_from_dg.received_data_size() == expected_offset);
 
-  const Mesh<2>& dg_mesh = patches.dg_mesh(0);
+  const Mesh<2>& dg_mesh = patches.dg_mesh(fd_patch_index);
   const Mesh<2> subcell_mesh = evolution::dg::subcell::fd::mesh(
       dg_mesh, evolution::dg::auto_number_of_subcell_points_coefficients);
   const size_t number_of_face_points = 10_st * 9_st;

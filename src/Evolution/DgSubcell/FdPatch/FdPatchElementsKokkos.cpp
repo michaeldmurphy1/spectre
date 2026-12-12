@@ -93,17 +93,17 @@ FdPatchElements::FdPatchElements(
   evolution::patches::DeviceOutbox outbox{.buffers = send_data_, .faces = {}};
   for (size_t f = 0; f < external_faces.size(); ++f) {
     const auto& face = external_faces[f];
-    const auto location = patch_table.location(face.neighbor);
-    if (not location.has_value() or location->patch >= local_patches.size() or
-        not local_patches[location->patch] or
-        patch_table.method(location->patch) !=
+    const size_t neighbor_patch = patch_table.location(face.neighbor).patch;
+    if (neighbor_patch >= local_patches.size() or
+        not local_patches[neighbor_patch] or
+        patch_table.method(neighbor_patch) !=
             evolution::patches::Method::DiscontinuousGalerkin) {
       continue;
     }
     device_faces_[f] = true;
-    device_face_patches_[f] = location->patch;
-    if (not alg::found(device_neighbor_patches_, location->patch)) {
-      device_neighbor_patches_.push_back(location->patch);
+    device_face_patches_[f] = neighbor_patch;
+    if (not alg::found(device_neighbor_patches_, neighbor_patch)) {
+      device_neighbor_patches_.push_back(neighbor_patch);
     }
     outbox.faces.emplace(
         DirectionalId<3>{face.direction, elements()[face.slot].id()},
@@ -347,16 +347,6 @@ std::vector<OutgoingBoundaryData<3>> FdPatchElements::boundary_data_to_send(
       gsl::span<const double>{host_send_data_.data(), host_send_data_.size()},
       element_ids(), dg_mesh(), rdmp_tci_data, next_time_step_id, tci_status,
       integration_order, device_faces_);
-}
-
-std::vector<OutgoingInitialRdmpData<3>> FdPatchElements::initial_rdmp_data(
-    const std::vector<RdmpTciData>& rdmp_tci_data) const {
-  return initial_rdmp_data_for_dg_neighbors(ghost_zones_, element_ids(),
-                                            rdmp_tci_data);
-}
-
-size_t FdPatchElements::number_of_dg_faces() const {
-  return fd_patch::number_of_dg_faces(ghost_zones_);
 }
 
 bool FdPatchElements::received_all(

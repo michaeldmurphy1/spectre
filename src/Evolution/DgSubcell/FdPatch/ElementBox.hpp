@@ -262,7 +262,7 @@ using compute_tags = tmpl::remove_duplicates<tmpl::flatten<tmpl::list<
     FromInertialCellGeometry<fd::Tags::DetInverseJacobianLogicalToInertial,
                              Dim>,
     observer_geometry_tags<Dim>,
-    // As for an element of the `DgElementArray`
+    // As for an element of a `DgElementArray`
     evolution::dg::Tags::EqualRateRegionsRef<
         Dim, typename Metavariables::equal_rate_regions>,
     SystemComputeTags,
@@ -279,7 +279,7 @@ using element_box_type = db::compute_databox_type<tmpl::append<
 
 /*!
  * \brief A DataBox on the host for an element of an FD patch, with what the
- * DataBox of an FD element of the `DgElementArray` holds for events and step
+ * DataBox of an FD element of a `DgElementArray` holds for events and step
  * choosers.
  *
  * \details The DataBox holds the element, its DG mesh, maps, the time and step
@@ -307,7 +307,7 @@ using element_box_type = db::compute_databox_type<tmpl::append<
  * `Events::Tags::ObserverDetInvJacobian` and `Events::Tags::ObserverJacobian`)
  * is that of the subcell grid, which is the active grid of the elements.
  * Events can then run on the elements of patches as they do on the elements of
- * the `DgElementArray`, with the same results up to roundoff.
+ * a `DgElementArray`, with the same results up to roundoff.
  *
  * The variables and the cell geometries may refer to memory owned elsewhere
  * (without copying), which must outlive the DataBox.

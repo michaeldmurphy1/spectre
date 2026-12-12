@@ -26,7 +26,6 @@
 #include "Evolution/DgSubcell/CellCenteredFlux.hpp"
 #include "Evolution/DgSubcell/ComputeBoundaryTerms.hpp"
 #include "Evolution/DgSubcell/CorrectPackagedData.hpp"
-#include "Evolution/DgSubcell/FdPatch/ActionsKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/PatchTable.hpp"
 #include "Evolution/DgSubcell/GetTciDecision.hpp"
 #include "Evolution/DgSubcell/GhostZoneInverseJacobian.hpp"
@@ -187,10 +186,10 @@
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
 #include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/ElementCacheItems.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
-#include "Evolution/Patches/SlabSize.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/InitializePatchKokkos.hpp"
 #endif  // SPECTRE_KOKKOS and USE_FD_PATCHES
 
@@ -207,10 +206,11 @@ class CProxy_GlobalCache;
 }  // namespace Parallel
 /// \endcond
 
-/// `UseFdPatches`: evolve the FD elements on the device with
-/// `evolution::patches::PatchElementArray` (see
-/// `grmhd::ValenciaDivClean::fd_patch::Patch` for what is supported). Only with
-/// Kokkos.
+/// `UseFdPatches`: evolve all elements on the device in FD patches with
+/// `evolution::patches::PatchElementArray` instead of a `DgElementArray` (see
+/// `grmhd::ValenciaDivClean::fd_patch::Patch` for what is supported). There are
+/// no DG patches, so every element must be FD for the whole evolution (see
+/// `evolution::dg::subcell::fd_patch::patch_table`). Only with Kokkos.
 template <typename InterpolationTargetTags, bool UseParametrizedDeleptonization,
           bool UseFdPatches = false>
 struct EvolutionMetavars;
@@ -224,9 +224,10 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
   static constexpr bool use_parametrized_deleptonization =
       UseParametrizedDeleptonization;
   static constexpr bool use_dg_subcell = true;
-  static constexpr bool use_patches = UseFdPatches;
   static_assert(not(UseFdPatches and UseParametrizedDeleptonization),
                 "FD patches don't apply the parametrized deleptonization.");
+  static_assert(not UseFdPatches or sizeof...(InterpolationTargetTags) == 0,
+                "FD patches don't run interpolation events.");
   static constexpr size_t volume_dim = 3;
   using initial_data_list =
       grmhd::ValenciaDivClean::InitialData::initial_data_list;
@@ -647,18 +648,21 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
                      tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
                                 Parallel::Actions::TerminatePhase>>>>;
 
+  // With patches, the patches register their elements with the observers
+  // themselves
   struct registration
       : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {
     using element_registrars =
-        tmpl::map<tmpl::pair<dg_element_array_component, dg_registration_list>>;
+        tmpl::conditional_t<UseFdPatches, tmpl::map<>,
+                            tmpl::map<tmpl::pair<dg_element_array_component,
+                                                 dg_registration_list>>>;
   };
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_FD_PATCHES) and USE_FD_PATCHES
   using fd_patch_tag = grmhd::ValenciaDivClean::fd_patch::Tags::Patch<
       ordered_list_of_primitive_recovery_schemes>;
   using fd_patch_step_actions = tmpl::list<
-      evolution::patches::Actions::SendBoundaryData<fd_patch_tag,
-                                                    dg_element_array_component>,
+      evolution::patches::Actions::SendBoundaryData<fd_patch_tag>,
       evolution::patches::Actions::ReceiveBoundaryData<volume_dim,
                                                        fd_patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<fd_patch_tag>,
@@ -672,13 +676,11 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
               tmpl::list<
                   Initialization::Actions::InitializeItems<
                       Initialization::TimeStepping<EvolutionMetavars,
-                                                   TimeStepper, false, true>>,
+                                                   TimeStepper, false, true>,
+                      evolution::patches::InitializeElementCacheItems<
+                          EvolutionMetavars>>,
                   grmhd::ValenciaDivClean::fd_patch::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
-                  evolution::dg::subcell::fd_patch::Actions::SendInitialTciData<
-                      fd_patch_tag, dg_element_array_component>,
-                  evolution::dg::subcell::fd_patch::Actions::
-                      ReceiveInitialTciData<volume_dim, fd_patch_tag>,
                   Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::InitializeTimeStepperHistory,
@@ -709,36 +711,31 @@ struct EvolutionMetavars<tmpl::list<InterpolationTargetTags...>,
                   Actions::MutateApply<AdvanceTime<>>,
                   evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
                       fd_patch_tag>,
-                  // As for the DG elements, so that all elements halt for
-                  // phase changes (e.g. checkpoints) at the same slab
+                  // As for the elements of the `dg_element_array_component`,
+                  // so that all patches halt for phase changes (e.g.
+                  // checkpoints) at the same slab
                   PhaseControl::Actions::ExecutePhaseChange>>>>>;
   using patch_table_tag =
       tmpl::conditional_t<UseFdPatches,
                           evolution::dg::subcell::fd_patch::Tags::PatchTable<3>,
                           void>;
-  // The DG elements and the patches agree on the slab size
-  using slab_size_reduction =
-      tmpl::conditional_t<UseFdPatches,
-                          evolution::patches::SlabSizeReduction<
-                              patch_component, dg_element_array_component>,
-                          void>;
-  using patch_components =
+  // The elements are all in patches or all in the DG element array
+  using element_components =
       tmpl::conditional_t<UseFdPatches, tmpl::list<patch_component>,
-                          tmpl::list<>>;
+                          tmpl::list<dg_element_array_component>>;
 #else
   static_assert(not UseFdPatches,
                 "FD patches need Kokkos and the compile definition "
                 "USE_FD_PATCHES=true.");
-  using patch_components = tmpl::list<>;
+  using element_components = tmpl::list<dg_element_array_component>;
 #endif  // SPECTRE_KOKKOS and USE_FD_PATCHES
 
   using component_list = tmpl::append<
       tmpl::list<observers::Observer<EvolutionMetavars>,
                  observers::ObserverWriter<EvolutionMetavars>,
                  intrp::InterpolationTarget<EvolutionMetavars,
-                                            InterpolationTargetTags>...,
-                 dg_element_array_component>,
-      patch_components>;
+                                            InterpolationTargetTags>...>,
+      element_components>;
 
   using const_global_cache_tags = tmpl::push_back<
       tmpl::conditional_t<

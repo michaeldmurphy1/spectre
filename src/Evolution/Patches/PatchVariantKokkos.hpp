@@ -143,15 +143,6 @@ class PatchVariant {
       return patch.initial_history(std::forward<Args>(args)...);
     });
   }
-  template <typename... Args>
-  decltype(auto) initial_rdmp_data(Args&&... args) const {
-    return visit([&](const auto& patch) -> decltype(auto) {
-      return patch.initial_rdmp_data(std::forward<Args>(args)...);
-    });
-  }
-  size_t number_of_dg_faces() const {
-    return visit([](const auto& patch) { return patch.number_of_dg_faces(); });
-  }
   const std::vector<size_t>& device_neighbor_patches() const {
     return visit([](const auto& patch) -> const std::vector<size_t>& {
       return patch.device_neighbor_patches();

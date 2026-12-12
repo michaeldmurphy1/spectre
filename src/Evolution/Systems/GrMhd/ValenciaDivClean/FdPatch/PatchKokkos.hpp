@@ -246,16 +246,6 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
                const TimeStepId& next_time_step_id, size_t integration_order,
                const domain::FunctionsOfTimeMap& functions_of_time);
 
-  /// The RDMP data that the elements send to their DG neighbors during
-  /// initialization (see `initial_rdmp_data_for_dg_neighbors`)
-  std::vector<evolution::dg::subcell::fd_patch::OutgoingInitialRdmpData<3>>
-  initial_rdmp_data(
-      const Kokkos::DefaultExecutionSpace& exec,
-      const EvolvedVariables& evolved_variables,
-      const PrimitiveVariables& primitives,
-      const CellSpacetimeVariables& cell_spacetime_variables,
-      const FaceSpacetimeVariables& face_spacetime_variables) const;
-
   /// @{
   /// Save the evolved and primitive variables, and restore them, e.g., at
   /// the end of each order of the self start, as the self start actions do

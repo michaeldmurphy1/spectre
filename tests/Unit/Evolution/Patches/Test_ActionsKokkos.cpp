@@ -1,18 +1,6 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-#include "Framework/TestingFramework.hpp"
-
-#include <cstddef>
-#include <memory>
-#include <optional>
-#include <pup.h>
-#include <string>
-#include <tuple>
-#include <unordered_map>
-#include <utility>
-#include <vector>
-
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataBox/Tag.hpp"
@@ -27,12 +15,12 @@
 #include "Domain/Structure/SegmentId.hpp"
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
-#include "Evolution/DiscontinuousGalerkin/InboxTags.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Framework/ActionTesting.hpp"
+#include "Framework/TestingFramework.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/Phase.hpp"
 #include "Parallel/PhaseDependentActionList.hpp"
@@ -47,6 +35,7 @@
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/AdamsBashforth.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/Serialization/RegisterDerivedClassesWithCharm.hpp"
 #include "Utilities/TMPL.hpp"
@@ -63,7 +52,8 @@ using HistoryTag =
     ::Tags::DeviceHistoryEvolvedVariables<::Tags::Variables<tmpl::list<Var>>>;
 
 const ElementId<3> patch_element{0, {{{1, 0}, {0, 0}, {0, 0}}}};
-const ElementId<3> dg_neighbor{1};
+// A neighbor in patch 1 that sends to the element of patch 0
+const ElementId<3> other_neighbor{1};
 const ElementId<3> neighbor_in_patch_1{0, {{{1, 1}, {0, 0}, {0, 0}}}};
 
 // A patch that records what the actions ask of it
@@ -82,12 +72,7 @@ struct MockPatch {
     sent_integration_order = integration_order;
     evolution::dg::BoundaryData<3> data{};
     data.integration_order = integration_order;
-    return {{.receiver = dg_neighbor,
-             .receiver_is_dg = true,
-             .sender = {Direction<3>::lower_xi(), patch_element},
-             .data = data},
-            {.receiver = neighbor_in_patch_1,
-             .receiver_is_dg = false,
+    return {{.receiver = neighbor_in_patch_1,
              .sender = {Direction<3>::lower_xi(), patch_element},
              .data = data}};
   }
@@ -178,12 +163,12 @@ struct PatchTag : db::SimpleTag {
 
 // The part of the patch table that the actions use
 struct MockPatchTable {
-  static std::optional<evolution::patches::PatchTable<3>::Location> location(
+  static evolution::patches::PatchTable<3>::Location location(
       const ElementId<3>& element_id) {
-    if (element_id == neighbor_in_patch_1) {
-      return evolution::patches::PatchTable<3>::Location{.patch = 1, .slot = 0};
+    if (element_id != neighbor_in_patch_1) {
+      ERROR("Unexpected element " << element_id);
     }
-    return std::nullopt;
+    return {.patch = 1, .slot = 0};
   }
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& /*p*/) {}
@@ -192,36 +177,8 @@ struct MockPatchTableTag : db::SimpleTag {
   using type = MockPatchTable;
 };
 
-using DgInbox =
-    evolution::dg::Tags::BoundaryCorrectionAndGhostCellsInbox<3, false>;
 using PatchInbox = evolution::patches::Tags::BoundaryDataInbox<3>;
 using DeviceInbox = evolution::patches::Tags::DeviceDataInbox;
-
-// Declares the inbox of the DG elements
-struct ReceiveOnDg {
-  using inbox_tags = tmpl::list<DgInbox>;
-  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
-            typename ArrayIndex, typename ActionList,
-            typename ParallelComponent>
-  static Parallel::iterable_action_return_t apply(
-      db::DataBox<DbTagsList>& /*box*/,
-      tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
-      const Parallel::GlobalCache<Metavariables>& /*cache*/,
-      const ArrayIndex& /*array_index*/, ActionList /*meta*/,
-      const ParallelComponent* const /*meta*/) {
-    return {Parallel::AlgorithmExecution::Continue, std::nullopt};
-  }
-};
-
-template <typename Metavariables>
-struct MockDgElementArray {
-  using metavariables = Metavariables;
-  using chare_type = ActionTesting::MockArrayChare;
-  using array_index = ElementId<3>;
-  using phase_dependent_action_list =
-      tmpl::list<Parallel::PhaseActions<Parallel::Phase::Testing,
-                                        tmpl::list<ReceiveOnDg>>>;
-};
 
 struct SelfStartExit;
 struct InsideSelfStart;
@@ -247,8 +204,7 @@ struct MockPatchElementArray {
       Parallel::PhaseActions<
           Parallel::Phase::Testing,
           tmpl::list<
-              evolution::patches::Actions::SendBoundaryData<
-                  PatchTag, MockDgElementArray<Metavariables>>,
+              evolution::patches::Actions::SendBoundaryData<PatchTag>,
               evolution::patches::Actions::ReceiveBoundaryData<3, PatchTag>,
               evolution::patches::Actions::ComputeTimeDerivative<PatchTag>,
               evolution::patches::Actions::UpdateVariables<PatchTag>,
@@ -267,12 +223,10 @@ struct Metavariables {
   static constexpr size_t volume_dim = 3;
   using patch_table_tag = MockPatchTableTag;
   using patch_component = MockPatchElementArray<Metavariables>;
-  using component_list = tmpl::list<MockPatchElementArray<Metavariables>,
-                                    MockDgElementArray<Metavariables>>;
+  using component_list = tmpl::list<MockPatchElementArray<Metavariables>>;
 };
 
 using patch_component = MockPatchElementArray<Metavariables>;
-using dg_component = MockDgElementArray<Metavariables>;
 using Runner = ActionTesting::MockRuntimeSystem<Metavariables>;
 
 void set_up(const gsl::not_null<Runner*> runner, const TimeStepId& time_step_id,
@@ -285,9 +239,6 @@ void set_up(const gsl::not_null<Runner*> runner, const TimeStepId& time_step_id,
             next_time_step_id, time_step,
             std::make_unique<TimeSteppers::AdamsBashforth>(3)});
   }
-  ActionTesting::emplace_array_component<dg_component>(
-      runner, ActionTesting::NodeId{0}, ActionTesting::LocalCoreId{0},
-      dg_neighbor);
   db::mutate<HistoryTag>(
       [](const gsl::not_null<TimeSteppers::DeviceHistory<>*> history) {
         history->integration_order(2);
@@ -300,8 +251,7 @@ const MockPatch& patch(const Runner& runner) {
 }
 
 // The actions of a substep pass the state, the history and the time step
-// ids to the patch, and route the boundary data to the DG elements and the
-// other patches
+// ids to the patch, and route the boundary data to the other patches
 void test_step_actions() {
   const Slab slab{1.0, 2.0};
   const TimeStepId time_step_id{true, 3, slab.start()};
@@ -317,19 +267,14 @@ void test_step_actions() {
   CHECK(patch(runner).sent_time_step_id == time_step_id);
   CHECK(patch(runner).sent_next_time_step_id == next_time_step_id);
   CHECK(patch(runner).sent_integration_order == 2);
-  const auto& dg_messages =
-      ActionTesting::get_inbox_tag<dg_component, DgInbox>(runner, dg_neighbor)
-          .messages;
-  REQUIRE(dg_messages.count(time_step_id) == 1);
-  REQUIRE(dg_messages.at(time_step_id).size() == 1);
-  CHECK(dg_messages.at(time_step_id)[0].first ==
-        DirectionalId<3>{Direction<3>::lower_xi(), patch_element});
-  CHECK(dg_messages.at(time_step_id)[0].second.integration_order == 2);
   const auto& patch_1_inbox =
       ActionTesting::get_inbox_tag<patch_component, PatchInbox>(runner, 1);
   REQUIRE(patch_1_inbox.count(time_step_id) == 1);
   REQUIRE(patch_1_inbox.at(time_step_id).size() == 1);
   CHECK(std::get<0>(patch_1_inbox.at(time_step_id)[0]) == neighbor_in_patch_1);
+  CHECK(std::get<1>(patch_1_inbox.at(time_step_id)[0]) ==
+        DirectionalId<3>{Direction<3>::lower_xi(), patch_element});
+  CHECK(std::get<2>(patch_1_inbox.at(time_step_id)[0]).integration_order == 2);
   // The notice of the data in device memory, with the patch and its buffer
   const auto& patch_1_device_inbox =
       ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(runner, 1);
@@ -339,18 +284,18 @@ void test_step_actions() {
 
   // ReceiveBoundaryData retries until all data of the substep has arrived,
   // and keeps the data of later substeps
-  const DirectionalId<3> from_dg{Direction<3>::upper_xi(), dg_neighbor};
+  const DirectionalId<3> from_other{Direction<3>::upper_xi(), other_neighbor};
   auto& patch_0_inbox =
       ActionTesting::get_inbox_tag<patch_component, PatchInbox>(
           make_not_null(&runner), 0);
-  patch_0_inbox[time_step_id].emplace_back(patch_element, from_dg,
+  patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
                                            evolution::dg::BoundaryData<3>{});
   patch_0_inbox[next_time_step_id].emplace_back(
-      patch_element, from_dg, evolution::dg::BoundaryData<3>{});
+      patch_element, from_other, evolution::dg::BoundaryData<3>{});
   CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));
   CHECK(patch(runner).received == 0);
-  patch_0_inbox[time_step_id].emplace_back(patch_element, from_dg,
+  patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
                                            evolution::dg::BoundaryData<3>{});
   CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
       make_not_null(&runner), 0));

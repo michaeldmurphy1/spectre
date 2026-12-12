@@ -10,13 +10,13 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   ActionsKokkos.hpp
-  CombinedReduction.hpp
   CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
   DeviceObservationsKokkos.hpp
   DeviceOutboxesKokkos.hpp
   ElementBoxesKokkos.hpp
+  ElementCacheItems.hpp
   ElementStatesKokkos.hpp
   EventActionsKokkos.hpp
   EventsOnElements.hpp
@@ -33,11 +33,8 @@ spectre_target_headers(
   RunOnZerothElement.hpp
   SavedBatchesKokkos.hpp
   SelfStartKokkos.hpp
-  SendToPatch.hpp
-  SlabSize.hpp
   Tags.hpp
   TagsKokkos.hpp
-  UsesPatches.hpp
   )
 
 spectre_target_sources(
@@ -63,7 +60,6 @@ target_link_libraries(
   Parallel
   Spectral
   Utilities
-
   PRIVATE
   Domain
   )

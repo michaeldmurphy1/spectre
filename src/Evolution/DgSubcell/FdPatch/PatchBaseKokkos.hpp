@@ -104,7 +104,7 @@ class PatchBase {
 
   /*!
    * \brief The DataBox of the element in `slot` for events, as that of an FD
-   * element of the `DgElementArray` (see
+   * element of a `DgElementArray` (see
    * `evolution::dg::subcell::fd_patch::make_element_box`), at the time
    * `time` of the substep `time_step_id` with the step `time_step`, holding
    * the element's `variables`.
@@ -150,13 +150,6 @@ class PatchBase {
       const ::domain::FunctionsOfTimeMap& functions_of_time) const {
     patch_elements_.prepare_host_inertial_cell_geometry(exec, time,
                                                         functions_of_time);
-  }
-
-  /// The number of initial TCI messages that the patch receives from its DG
-  /// neighbors for each temporal id (see
-  /// `FdPatchElements::number_of_dg_faces()`)
-  size_t number_of_dg_faces() const {
-    return patch_elements_.number_of_dg_faces();
   }
 
   /// Whether `messages` and `device_messages` hold all the boundary data that

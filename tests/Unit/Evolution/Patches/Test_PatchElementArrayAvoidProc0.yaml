@@ -2,15 +2,12 @@
 # See LICENSE.txt for details.
 
 Description: |
-  All elements are in patches, so the DgElementArray is empty.
+  As Test_PatchElementArray.yaml, but the patches avoid processor 0.
 
 ---
 
-Parallelization:
-  ElementDistribution: NumGridPoints
-
 ResourceInfo:
-  AvoidGlobalProc0: false
+  AvoidGlobalProc0: true
   Singletons: Auto
 
 DomainCreator:
@@ -23,12 +20,7 @@ DomainCreator:
     InitialGridPoints: [4, 4]
     TimeDependence: None
 
-SpatialDiscretization:
-  DiscontinuousGalerkin:
-    Quadrature: GaussLobatto
-
 Patches:
   ObserveOnDevice: false
-  ColumnsInPatches: 4
-  MaxElementsPerPatch: 5
-  DedicatedProcs: false
+  FdColumns: 2
+  MaxElementsPerPatch: 3

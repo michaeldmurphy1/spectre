@@ -5,7 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <pup.h>
@@ -15,16 +14,11 @@
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/MetavariablesTag.hpp"
 #include "DataStructures/DataBox/Tag.hpp"
-#include "Framework/ActionTesting.hpp"
 #include "Options/Context.hpp"
 #include "Options/Protocols/FactoryCreation.hpp"
 #include "Options/String.hpp"
-#include "Parallel/GlobalCache.hpp"
-#include "Parallel/Phase.hpp"
-#include "Parallel/PhaseDependentActionList.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "Time/ChangeSlabSize/Event.hpp"
-#include "Time/ChangeSlabSize/Tags.hpp"
 #include "Time/LtsMode.hpp"
 #include "Time/Slab.hpp"
 #include "Time/StepChoosers/Constant.hpp"
@@ -71,39 +65,8 @@ struct LocalChooser : StepChooser<StepChooserUse::Slab> {
 template <bool MustSetStepSize>
 PUP::able::PUP_ID LocalChooser<MustSetStepSize>::my_PUP_ID = 0;  // NOLINT
 
-// Records the reductions instead of reducing over the elements, which
-// ActionTesting doesn't support
-struct RecordReduction {
-  static std::vector<std::pair<int64_t, TimeStepRequestProcessor>> contributed;
-
-  template <typename ParallelComponent, typename Metavariables,
-            typename SenderProxy>
-  static void contribute(Parallel::GlobalCache<Metavariables>& /*cache*/,
-                         const SenderProxy& /*sender_proxy*/,
-                         Events::ChangeSlabSize::ReductionData reduction_data) {
-    const auto& [slab, requests] = reduction_data.data();
-    contributed.emplace_back(slab, requests);
-  }
-};
-std::vector<std::pair<int64_t, TimeStepRequestProcessor>>
-    RecordReduction::contributed{};
-
-using element_tags = tmpl::list<Tags::ChangeSlabSize::NumberOfExpectedMessages,
-                                Tags::ChangeSlabSize::NewSlabSize, LocalStep>;
-
-template <typename Metavariables>
-struct Component {
-  using metavariables = Metavariables;
-  using chare_type = ActionTesting::MockArrayChare;
-  using array_index = int;
-  using phase_dependent_action_list = tmpl::list<Parallel::PhaseActions<
-      Parallel::Phase::Initialization,
-      tmpl::list<ActionTesting::InitializeDataBox<element_tags>>>>;
-};
-
 struct Metavariables {
-  using component_list = tmpl::list<Component<Metavariables>>;
-  using slab_size_reduction = RecordReduction;
+  using component_list = tmpl::list<>;
   struct factory_creation
       : tt::ConformsTo<Options::protocols::FactoryCreation> {
     using factory_classes = tmpl::map<
@@ -168,53 +131,9 @@ void test_request_step_sizes() {
           "evolution."));
 }
 
-// The event (`operator()`) on an element: the requests are stored for the
-// slab to change, or reduced over the elements
-void test_send_requests() {
-  using component = Component<Metavariables>;
-  ActionTesting::MockRuntimeSystem<Metavariables> runner{{}};
-  ActionTesting::emplace_array_component_and_initialize<component>(
-      make_not_null(&runner), ActionTesting::NodeId{0},
-      ActionTesting::LocalCoreId{0}, 0,
-      tuples::TaggedTuple<Tags::ChangeSlabSize::NumberOfExpectedMessages,
-                          Tags::ChangeSlabSize::NewSlabSize, LocalStep>{
-          std::map<int64_t, size_t>{},
-          std::map<int64_t, std::vector<TimeStepRequestProcessor>>{}, 0.25});
-  ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Testing);
-  auto& box = ActionTesting::get_databox<component>(make_not_null(&runner), 0);
-  auto& cache = ActionTesting::cache<component>(runner, 0);
-  const Slab slab(1.0, 2.0);
-  const TimeStepId time_step_id(true, 3, slab.start());
-  const auto run = [&](const Events::ChangeSlabSize& event) {
-    event(make_not_null(&box), time_step_id, LtsMode::Off, cache, 0,
-          static_cast<const component*>(nullptr),
-          Event::ObservationValue{.name = "Time", .value = 1.0});
-  };
-
-  TimeStepRequestProcessor constant_requests(true);
-  constant_requests.process(TimeStepRequest{.size_goal = 0.5});
-  run(make_event(1, StepChoosers::Constant{0.5}));
-  CHECK(db::get<Tags::ChangeSlabSize::NumberOfExpectedMessages>(box) ==
-        std::map<int64_t, size_t>{{4, 1}});
-  CHECK(db::get<Tags::ChangeSlabSize::NewSlabSize>(box) ==
-        std::map<int64_t, std::vector<TimeStepRequestProcessor>>{
-            {4, {constant_requests}}});
-  CHECK(RecordReduction::contributed.empty());
-
-  TimeStepRequestProcessor local_requests(true);
-  local_requests.process(TimeStepRequest{.size_goal = 0.25});
-  run(make_event(0, LocalChooser<false>{}));
-  CHECK(db::get<Tags::ChangeSlabSize::NumberOfExpectedMessages>(box) ==
-        std::map<int64_t, size_t>{{3, 1}, {4, 1}});
-  CHECK(db::get<Tags::ChangeSlabSize::NewSlabSize>(box).size() == 1);
-  CHECK(RecordReduction::contributed ==
-        std::vector<std::pair<int64_t, TimeStepRequestProcessor>>{
-            {3, local_requests}});
-}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Time.ChangeSlabSize.Event", "[Unit][Time]") {
   test_slab_to_change();
   test_request_step_sizes();
-  test_send_requests();
 }

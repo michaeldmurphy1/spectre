@@ -73,7 +73,7 @@ template <typename Tags, typename HostVars>
 PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                const std::vector<HostVars>& host_vars,
                                const size_t number_of_points) {
-  PatchVariables<Tags, Kokkos::HostSpace> host_batch{
+  const PatchVariables<Tags, Kokkos::HostSpace> host_batch{
       Kokkos::DefaultHostExecutionSpace{}, number_of_points, host_vars.size()};
   for (size_t e = 0; e < host_vars.size(); ++e) {
     Variables<Tags> element{};

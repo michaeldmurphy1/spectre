@@ -229,7 +229,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
                                      << " elements, but the patch has "
                                      << number_of_elements);
   }
-  PatchVariables<initial_data_tags, Kokkos::HostSpace> host_batch{
+  const PatchVariables<initial_data_tags, Kokkos::HostSpace> host_batch{
       Kokkos::DefaultHostExecutionSpace{}, number_of_cells, number_of_elements};
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<initial_data_tags> element{};

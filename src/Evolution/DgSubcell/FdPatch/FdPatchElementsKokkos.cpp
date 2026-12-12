@@ -228,7 +228,7 @@ Variables<host_inertial_cell_tags> FdPatchElements::host_inertial_cell_geometry(
   } else {
     // The grid coordinates and the logical to grid Jacobians, since the grid
     // to inertial map is the identity
-    PatchVariables<host_inertial_cell_tags, Kokkos::HostSpace> host_cells{
+    const PatchVariables<host_inertial_cell_tags, Kokkos::HostSpace> host_cells{
         logical_to_grid_.host_cells.view()};
     set_data_ref_to_element(make_not_null(&result), host_cells, slot);
   }

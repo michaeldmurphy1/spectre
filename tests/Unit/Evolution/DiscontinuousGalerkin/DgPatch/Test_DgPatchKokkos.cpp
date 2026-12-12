@@ -277,8 +277,8 @@ void test_refined_neighbors() {
     // The 8 fine elements have 3 faces each on other blocks, and the 3 blocks
     // next to block 0 in one dimension touch it on 2 faces (periodic), each
     // with 4 mortars
-    CHECK(fine_mortars == 8 * 3);
-    CHECK(coarse_mortars == 3 * 2 * 4);
+    CHECK(fine_mortars == 8_st * 3);
+    CHECK(coarse_mortars == 3_st * 2 * 4);
   }
 }
 

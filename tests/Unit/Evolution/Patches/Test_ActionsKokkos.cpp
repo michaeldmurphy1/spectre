@@ -193,7 +193,6 @@ struct MockPatchElementArray {
 };
 
 struct Metavariables {
-  static constexpr size_t volume_dim = 3;
   using patch_component = MockPatchElementArray<Metavariables>;
   using component_list = tmpl::list<MockPatchElementArray<Metavariables>>;
 };

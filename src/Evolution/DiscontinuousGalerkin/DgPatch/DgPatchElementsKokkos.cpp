@@ -258,8 +258,8 @@ DgPatchElements::DgPatchElements(
       // `internal_mortar_data` needs no projection. All other faces exchange
       // their data on their mortars with the neighbors' patches (or the
       // patch itself) in device memory.
-      if (not(mortars.size() == 1 and same_points and
-              mortars.front().neighbor_patch == patch)) {
+      if (mortars.size() != 1 or not same_points or
+          mortars.front().neighbor_patch != patch) {
         for (ExchangedFace& mortar : mortars) {
           set_neighbor_points(make_not_null(&mortar));
         }

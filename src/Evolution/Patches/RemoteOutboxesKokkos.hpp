@@ -75,7 +75,8 @@ struct RemoteData {
  * patches read (see `set_remote_patches()`), e.g. those in other processes.
  *
  * \details The readers of a face of an outbox, keyed by its direction and
- * element, are the patches of the element's neighbors in that direction. For
+ * element, are the patches of the element's neighbors in that direction (or
+ * the patch of the element if the outbox is keyed by the reading faces). For
  * each remote reader, `enqueue()` gathers the faces it reads (each block of
  * the outboxes once) into one contiguous buffer and copies it to the host,
  * and after the device finished, `data()` holds it, as one message for each

@@ -72,8 +72,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
   // Whether the faces of the non-conforming interface of the face of
   // `element` in `direction` with several neighbors exchange their data in
   // device memory: the neighbors interpolate on the device, and all faces are
-  // in DG patches, the neighbors in patches other than the element's. Both
-  // sides of the interface decide the same.
+  // in DG patches. Both sides of the interface decide the same.
   const auto nonconforming_on_device = [&](const Element<3>& element,
                                            const Direction<3>& direction) {
     const auto& neighbors = element.neighbors().at(direction);
@@ -88,8 +87,7 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     };
     return is_dg(patch) and
            alg::all_of(neighbors, [&](const ElementId<3>& neighbor) {
-             const size_t neighbor_patch = patch_table.location(neighbor).patch;
-             return neighbor_patch != patch and is_dg(neighbor_patch);
+             return is_dg(patch_table.location(neighbor).patch);
            });
   };
   for (const auto& [slot, direction] : host_faces) {

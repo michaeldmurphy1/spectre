@@ -411,12 +411,19 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                      faces.mortar_size == mortar_size;
             });
         if (group == mortar_faces_.end()) {
-          group = mortar_faces_.insert(mortar_faces_.end(),
-                                       MortarFaces{.face = face,
-                                                   .exchanged = exchanged,
-                                                   .face_mesh = face_mesh,
-                                                   .mortar_mesh = mortar_mesh,
-                                                   .mortar_size = mortar_size});
+          // A mortar covering part of the face (h refinement) is one of
+          // several, whose corrections add up
+          group = mortar_faces_.insert(
+              mortar_faces_.end(),
+              MortarFaces{.face = face,
+                          .exchanged = exchanged,
+                          .face_mesh = face_mesh,
+                          .mortar_mesh = mortar_mesh,
+                          .mortar_size = mortar_size,
+                          .adds_corrections =
+                              alg::any_of(mortar_size, [](const auto segment) {
+                                return segment != Spectral::SegmentSize::Full;
+                              })});
         }
         group->faces.push_back(index);
         group->host_slots.push_back(slot);
@@ -430,6 +437,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
   const auto& exchanged_faces = patch_elements_.exchanged_faces();
+  // The slots of the faces with several mortars in each direction, whose
+  // corrections are the sum of those of their mortars
+  std::vector<std::vector<size_t>> multi_mortar_slots(face_directions.size());
   for (size_t k = 0; k < exchanged_faces.size(); ++k) {
     const auto& exchanged = exchanged_faces[k];
     if (exchanged.projected) {
@@ -438,6 +448,21 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           mesh.on_interface(face_directions[exchanged.face].dimension()),
           exchanged.mortar_mesh, exchanged.mortar_size);
     }
+    if (exchanged.number_of_mortars > 1 and
+        not alg::found(multi_mortar_slots[exchanged.face], exchanged.slot)) {
+      multi_mortar_slots[exchanged.face].push_back(exchanged.slot);
+    }
+  }
+  for (const auto& slots : multi_mortar_slots) {
+    auto& device_slots = multi_mortar_slots_.emplace_back(
+        Kokkos::view_alloc(exec, "DG patch faces with several mortars"),
+        slots.size());
+    const auto host_slots = Kokkos::create_mirror_view(device_slots);
+    for (size_t k = 0; k < slots.size(); ++k) {
+      host_slots(k) = slots[k];
+    }
+    Kokkos::deep_copy(exec, device_slots, host_slots);
+    exec.fence("DG patch faces with several mortars");
   }
   // The sources and destinations of the exchanged faces' data: the batches of
   // the faces, followed by those of the mortars
@@ -1038,8 +1063,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
                              packaged_data_[face], exterior_data_[face],
                              boundary_terms_at_face_points_[face]);
-    // The faces processed on the host whose corrections are computed on their
-    // mortars, as `HostFaces::boundary_corrections` does
+    // The faces with several mortars sum the corrections of their mortars
+    if (multi_mortar_slots_[face].extent(0) > 0) {
+      evolution::dg::dg_patch::zero_device_elements(
+          exec, corrections_[face].view(), multi_mortar_slots_[face]);
+    }
+    // The faces whose corrections are computed on their mortars, as
+    // `HostFaces::boundary_corrections` does
     for (size_t g = 0; g < mortar_faces_.size(); ++g) {
       MortarFaces& faces = mortar_faces_[g];
       if (faces.face != face) {
@@ -1059,7 +1089,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                               faces.corrections.view());
       evolution::dg::dg_patch::scatter_device_elements(
           exec, corrections_[face].view(), faces.corrections_on_face.view(),
-          faces.slots);
+          faces.slots, faces.adds_corrections);
     }
     // The faces on external boundaries get their corrections after the
     // filters (below), which act on all faces of their elements

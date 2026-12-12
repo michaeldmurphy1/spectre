@@ -90,8 +90,8 @@ struct PatchElementArray {
   using array_index = int;
 
   using const_global_cache_tags =
-      tmpl::list<typename Metavariables::patch_table_tag,
-                 Tags::ObserveOnDevice>;
+      tmpl::list<typename Metavariables::patch_table_tag, Tags::ObserveOnDevice,
+                 Tags::TreatAllPatchesAsRemote>;
 
   using simple_tags_from_options = Parallel::get_simple_tags_from_options<
       Parallel::get_initialization_actions_list<phase_dependent_action_list>>;

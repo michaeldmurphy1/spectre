@@ -29,6 +29,7 @@ spectre_target_headers(
   PatchState.hpp
   PatchTable.hpp
   PatchVariantKokkos.hpp
+  RemoteOutboxesKokkos.hpp
   RepatchKokkos.hpp
   RunOnZerothElement.hpp
   SavedBatchesKokkos.hpp
@@ -46,6 +47,7 @@ spectre_target_sources(
   GridToInertial.cpp
   PatchElementsKokkos.cpp
   PatchTable.cpp
+  RemoteOutboxesKokkos.cpp
   )
 
 target_link_libraries(

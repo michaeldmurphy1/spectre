@@ -299,6 +299,7 @@ class FdNeighborFaces {
       const EquationOfState& equation_of_state);
   void build_ghost_cell_reads(const Kokkos::DefaultExecutionSpace& exec);
 
+  size_t patch_ = 0;
   Mesh<3> dg_mesh_{};
   Index<3> subcell_extents_{};
   std::vector<Element<3>> elements_{};

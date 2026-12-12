@@ -325,6 +325,7 @@ Patches:
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: false
+  TreatAllPatchesAsRemote: false
 
 Observers:
   VolumeFileName: "GhMhdBondiMichelDgPatchesVolume"

@@ -151,6 +151,10 @@ class PatchVariant {
   size_t device_data_buffer() const {
     return visit([](const auto& patch) { return patch.device_data_buffer(); });
   }
+  decltype(auto) remote_data() {
+    return visit(
+        [](auto& patch) -> decltype(auto) { return patch.remote_data(); });
+  }
   template <typename... Args>
   decltype(auto) save_initial_values(Args&&... args) {
     return visit([&](auto& patch) -> decltype(auto) {

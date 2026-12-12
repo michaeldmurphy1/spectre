@@ -541,3 +541,4 @@ Patches:
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: true
+  TreatAllPatchesAsRemote: false

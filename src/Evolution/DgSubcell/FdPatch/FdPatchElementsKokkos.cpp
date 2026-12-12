@@ -49,8 +49,7 @@ FdPatchElements::FdPatchElements(
     std::vector<GhostVariablesPart> ghost_variables_parts,
     const size_t number_of_packaged_variables,
     const size_t number_of_dg_packaged_variables,
-    const size_t dg_packaged_variables_offset, const bool compute_cell_geometry,
-    const std::vector<bool>& local_patches)
+    const size_t dg_packaged_variables_offset, const bool compute_cell_geometry)
     : evolution::patches::PatchElements(
           exec, domain, patch_table, patch, initial_refinement_levels,
           evolution::patches::Method::FiniteDifference),
@@ -85,8 +84,8 @@ FdPatchElements::FdPatchElements(
                            "FD patch send data"),
         ghost_zones_.send_data_size());
   }
-  // The faces with neighbors in DG patches of this process exchange their
-  // data in device memory, and the patch publishes its data for them
+  // The faces with neighbors in DG patches exchange their data in device
+  // memory, and the patch publishes its data for them
   const auto& external_faces = ghost_zones_.external_faces();
   device_faces_.assign(external_faces.size(), false);
   device_face_patches_.assign(external_faces.size(), 0);
@@ -94,10 +93,8 @@ FdPatchElements::FdPatchElements(
   for (size_t f = 0; f < external_faces.size(); ++f) {
     const auto& face = external_faces[f];
     const size_t neighbor_patch = patch_table.location(face.neighbor).patch;
-    if (neighbor_patch >= local_patches.size() or
-        not local_patches[neighbor_patch] or
-        patch_table.method(neighbor_patch) !=
-            evolution::patches::Method::DiscontinuousGalerkin) {
+    if (patch_table.method(neighbor_patch) !=
+        evolution::patches::Method::DiscontinuousGalerkin) {
       continue;
     }
     device_faces_[f] = true;
@@ -114,6 +111,9 @@ FdPatchElements::FdPatchElements(
     evolution::patches::publish_device_outbox(patch, "fd_ghost_cells",
                                               std::move(outbox));
   }
+  remote_outboxes_ =
+      evolution::patches::RemoteOutboxes{exec, patch, elements(), patch_table};
+  remote_outboxes_.check_readers(device_neighbor_patches_);
   packaged_data_from_dg_ =
       PackagedDataFromDg<3>{exec,
                             elements(),
@@ -334,6 +334,7 @@ void FdPatchElements::enqueue_boundary_data(
   const auto& send_data = gsl::at(send_data_, device_data_buffer_);
   ghost_zones_.slice_for_external(exec, send_data, ghost_variables);
   Kokkos::deep_copy(exec, host_send_data_, send_data);
+  remote_outboxes_.enqueue(exec, device_data_buffer_);
 }
 
 std::vector<OutgoingBoundaryData<3>> FdPatchElements::boundary_data_to_send(
@@ -372,10 +373,10 @@ void FdPatchElements::build_device_reads(
   const auto& external_faces = ghost_zones_.external_faces();
   device_reads_.clear();
   for (const size_t neighbor_patch : device_neighbor_patches_) {
-    const auto ghost_variables = evolution::patches::published_device_outbox(
-        neighbor_patch, "dg_ghost_variables");
-    const auto packaged_data = evolution::patches::published_device_outbox(
-        neighbor_patch, "dg_packaged");
+    const auto ghost_variables = evolution::patches::device_outbox(
+        patch(), neighbor_patch, "dg_ghost_variables");
+    const auto packaged_data = evolution::patches::device_outbox(
+        patch(), neighbor_patch, "dg_packaged");
     std::vector<evolution::patches::DeviceBlockCopies::Block> ghost_blocks{};
     std::vector<evolution::patches::DeviceBlockCopies::Block> packaged_blocks{};
     for (size_t f = 0; f < external_faces.size(); ++f) {

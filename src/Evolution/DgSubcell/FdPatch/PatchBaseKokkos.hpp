@@ -173,8 +173,8 @@ class PatchBase {
   }
 
   /// @{
-  /// The DG patches of the process with which the patch exchanges data in
-  /// device memory, and the buffer of its outbox that the last substep wrote
+  /// The DG patches with which the patch exchanges data in device memory,
+  /// and the buffer of its outbox that the last substep wrote
   /// (see `evolution::patches::Tags::DeviceDataInbox` and
   /// `FdPatchElements::device_neighbor_patches()`)
   const std::vector<size_t>& device_neighbor_patches() const {
@@ -184,6 +184,12 @@ class PatchBase {
     return patch_elements_.device_data_buffer();
   }
   /// @}
+
+  /// The data for the remote patches of the last substep, after the patch
+  /// waited for the device (see `FdPatchElements::remote_data()`)
+  std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
+    return patch_elements_.remote_data();
+  }
 
   /// The number of evolved values of each element, i.e., the number of
   /// cells times the number of independent components of the evolved

@@ -19,6 +19,7 @@
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
@@ -61,6 +62,10 @@ namespace evolution::patches::Actions {
  * elements. Messages to receivers on the PE that serializes them are sent
  * after the others, from the patch's PE, so that no receiver runs its actions
  * inside the loop.
+ *
+ * The patches that read data of the patch in device memory get a notice of
+ * it (`Tags::DeviceDataInbox`), or the data itself if they are remote
+ * (`Tags::RemoteDataInbox`, see `evolution::patches::RemoteOutboxes`).
  */
 template <typename PatchTag>
 struct SendBoundaryData {
@@ -122,13 +127,23 @@ struct SendBoundaryData {
       send(outgoing[m]);
     }
     // The patches that read the data of their faces with this patch's
-    // elements from device memory
+    // elements from device memory, and the remote patches that read it from
+    // messages
+    const auto patch_index = static_cast<size_t>(array_index);
     const auto& patch = db::get<PatchTag>(box);
     for (const size_t neighbor : patch.device_neighbor_patches()) {
-      Parallel::receive_data<Tags::DeviceDataInbox>(
-          patch_proxy[static_cast<int>(neighbor)], time_step_id,
-          std::pair{static_cast<size_t>(array_index),
-                    patch.device_data_buffer()});
+      if (not is_remote(neighbor, patch_index)) {
+        Parallel::receive_data<Tags::DeviceDataInbox>(
+            patch_proxy[static_cast<int>(neighbor)], time_step_id,
+            std::pair{patch_index, patch.device_data_buffer()});
+      }
+    }
+    auto remote_data = db::mutate<PatchTag>(
+        [](const auto mutable_patch) { return mutable_patch->remote_data(); },
+        make_not_null(&box));
+    for (auto& [reader, data] : remote_data) {
+      Parallel::receive_data<Tags::RemoteDataInbox>(
+          patch_proxy[static_cast<int>(reader)], time_step_id, std::move(data));
     }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
@@ -137,32 +152,51 @@ struct SendBoundaryData {
 /*!
  * \brief Wait for the boundary data of the current substep from the
  * neighbors outside the patch and pass it to the patch (`Patch::receive`).
+ *
+ * \details The data of remote patches is copied to the patch's copies of
+ * their outboxes in device memory (`evolution::patches::receive_remote_data`)
+ * and passed to the patch as notices, as from the patches of the process.
  */
 template <size_t Dim, typename PatchTag>
 struct ReceiveBoundaryData {
-  using inbox_tags =
-      tmpl::list<Tags::BoundaryDataInbox<Dim>, Tags::DeviceDataInbox>;
+  using inbox_tags = tmpl::list<Tags::BoundaryDataInbox<Dim>,
+                                Tags::DeviceDataInbox, Tags::RemoteDataInbox>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
   static Parallel::iterable_action_return_t apply(
       db::DataBox<DbTagsList>& box, tuples::TaggedTuple<InboxTags...>& inboxes,
       const Parallel::GlobalCache<Metavariables>& /*cache*/,
-      const int /*array_index*/, ActionList /*meta*/,
+      const int array_index, ActionList /*meta*/,
       const ParallelComponent* const /*meta*/) {
     auto& inbox = tuples::get<Tags::BoundaryDataInbox<Dim>>(inboxes);
     auto& device_inbox = tuples::get<Tags::DeviceDataInbox>(inboxes);
+    auto& remote_inbox = tuples::get<Tags::RemoteDataInbox>(inboxes);
     const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(box);
     const auto messages = inbox.find(time_step_id);
     const auto device_messages = device_inbox.find(time_step_id);
+    const auto remote_messages = remote_inbox.find(time_step_id);
     typename Tags::BoundaryDataInbox<Dim>::messages_type no_messages{};
-    Tags::DeviceDataInbox::messages_type no_device_messages{};
+    Tags::DeviceDataInbox::messages_type device_received{};
     auto& received = messages == inbox.end() ? no_messages : messages->second;
-    auto& device_received = device_messages == device_inbox.end()
-                                ? no_device_messages
-                                : device_messages->second;
+    if (device_messages != device_inbox.end()) {
+      device_received = device_messages->second;
+    }
+    // The data of remote patches counts as their notices
+    if (remote_messages != remote_inbox.end()) {
+      for (const RemoteData& data : remote_messages->second) {
+        device_received.emplace_back(data.writer, 0);
+      }
+    }
     if (not db::get<PatchTag>(box).received_all(received, device_received)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+    }
+    if (remote_messages != remote_inbox.end()) {
+      for (RemoteData& data : remote_messages->second) {
+        receive_remote_data(Parallel::device_execution_space(),
+                            static_cast<size_t>(array_index), std::move(data));
+      }
+      remote_inbox.erase(remote_messages);
     }
     db::mutate<PatchTag>(
         [&received, &device_received](const auto patch) {

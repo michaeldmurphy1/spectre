@@ -30,6 +30,7 @@
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/OutgoingBoundaryData.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Evolution/Patches/TagsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
@@ -181,9 +182,8 @@ class Patch {
    * filters of the elements, in slot order, as
    * `evolution::dg::Initialization::SpectralFilters` chooses them; elements
    * with the same filter are filtered together on the device (see
-   * `evolution::dg::dg_patch::DeviceFilter`). With the `local_patches` (the
-   * patches in this process, indexed by patch) the patch exchanges the data of
-   * conforming faces in device memory (see
+   * `evolution::dg::dg_patch::DeviceFilter`). The patch exchanges the data of
+   * conforming faces with other DG patches in device memory (see
    * `evolution::dg::dg_patch::DeviceFaceExchange`). The
    * `external_boundary_conditions` (by block and direction) are those of the
    * domain; the patch's elements on external boundaries have the conditions
@@ -212,7 +212,6 @@ class Patch {
         const std::vector<std::unique_ptr<
             Filters::Filter<3, typename System::variables_tag::tags_list>>>&
             filters,
-        const std::vector<bool>& local_patches,
         const std::vector<DirectionMap<
             3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
             external_boundary_conditions);
@@ -285,6 +284,12 @@ class Patch {
   }
   size_t device_data_buffer() const { return device_data_buffer_; }
   /// @}
+
+  /// The data of the outboxes of the last `prepare_send()` for the remote
+  /// patches that read them (see `evolution::patches::RemoteOutboxes`)
+  std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
+    return remote_outboxes_.data();
+  }
 
   /// @{
   /// Take the substep `time_step_id` in two parts (see the class
@@ -445,20 +450,21 @@ class Patch {
   std::vector<size_t> interpolated_host_faces_{};
   evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
   // The faces of non-conforming interfaces whose data is exchanged with
-  // patches of the process in device memory
+  // other patches in device memory
   evolution::dg::dg_patch::DeviceNonconformingFaces nonconforming_faces_{};
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
   // The faces with FD neighbors, whose data the host exchanges with them
   FdNeighborFaces fd_neighbor_faces_{};
-  // The exchange of faces with patches of the process in device memory, the
-  // buffer of the last `prepare_send()` and the notices of the last
-  // `receive()`
+  // The exchange of faces with other patches in device memory, the buffer of
+  // the last `prepare_send()` and the notices of the last `receive()`
   evolution::dg::dg_patch::DeviceFaceExchange face_exchange_{};
   size_t device_data_buffer_ = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
   std::vector<size_t> device_neighbor_patches_{};
+  // The data of the outboxes for remote patches
+  evolution::patches::RemoteOutboxes remote_outboxes_{};
   ValenciaDivClean::fd_patch::FixingAndRecovery<
       OrderedListOfPrimitiveRecoverySchemes>
       fixing_{};

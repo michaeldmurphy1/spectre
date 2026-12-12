@@ -66,25 +66,19 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     const std::vector<std::pair<size_t, Direction<3>>>& host_faces,
     const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
     const std::vector<std::array<size_t, 3>>& initial_extents,
-    const Spectral::Quadrature quadrature, const bool interpolate_on_device,
-    const std::vector<bool>& local_patches)
+    const Spectral::Quadrature quadrature, const bool exchange_on_device)
     : mesh_(mesh) {
   const Spectral::Basis i1_basis{Spectral::Basis::Legendre};
-  const auto in_local_patch = [&patch_table,
-                               &local_patches](const ElementId<3>& id) {
-    const size_t patch = patch_table.location(id).patch;
-    return patch < local_patches.size() and local_patches[patch];
-  };
   // Whether the faces of the non-conforming interface of the face of
   // `element` in `direction` with several neighbors exchange their data in
   // device memory: the neighbors interpolate on the device, and all faces are
-  // in DG patches of this process, the neighbors in patches other than the
-  // element's. Both sides of the interface decide the same.
+  // in DG patches, the neighbors in patches other than the element's. Both
+  // sides of the interface decide the same.
   const auto nonconforming_on_device = [&](const Element<3>& element,
                                            const Direction<3>& direction) {
     const auto& neighbors = element.neighbors().at(direction);
-    if (not interpolate_on_device or neighbors.size() < 2 or
-        neighbors.are_conforming() or not in_local_patch(element.id())) {
+    if (not exchange_on_device or neighbors.size() < 2 or
+        neighbors.are_conforming()) {
       return false;
     }
     const size_t patch = patch_table.location(element.id()).patch;
@@ -94,9 +88,6 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
     };
     return is_dg(patch) and
            alg::all_of(neighbors, [&](const ElementId<3>& neighbor) {
-             if (not in_local_patch(neighbor)) {
-               return false;
-             }
              const size_t neighbor_patch = patch_table.location(neighbor).patch;
              return neighbor_patch != patch and is_dg(neighbor_patch);
            });
@@ -173,13 +164,12 @@ HostFaces<BoundaryCorrection, EvolvedTags>::HostFaces(
             << " in the direction " << direction);
       }
       mortar.interpolated_on_device =
-          interpolate_on_device and not face.multiple_nonconforming and
+          exchange_on_device and not face.multiple_nonconforming and
           mortar.info.interface_data_policy() ==
               InterfaceDataPolicy::NonconformingSelfInterpolates;
       if (mortar.neighbor_is_fd) {
-        face.exchanged_on_device = in_local_patch(neighbor);
-      } else if (mortar.interpolated_on_device and neighbors.size() == 1 and
-                 in_local_patch(neighbor)) {
+        face.exchanged_on_device = exchange_on_device;
+      } else if (mortar.interpolated_on_device and neighbors.size() == 1) {
         // The neighbor's face averages the data of its neighbors
         const Element<3> neighbor_element = ::domain::create_initial_element(
             neighbor, domain.blocks(), initial_refinement_levels);

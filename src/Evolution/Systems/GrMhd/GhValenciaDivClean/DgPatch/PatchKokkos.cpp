@@ -101,13 +101,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const std::vector<std::unique_ptr<
         Filters::Filter<3, typename System::variables_tag::tags_list>>>&
         filters,
-    const std::vector<bool>& local_patches,
     const std::vector<DirectionMap<
         3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
         external_boundary_conditions)
     : patch_elements_(exec, domain, patch_table, patch,
-                      initial_refinement_levels, time, functions_of_time,
-                      local_patches),
+                      initial_refinement_levels, time, functions_of_time),
       fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
@@ -192,9 +190,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     host_faces.emplace_back(slot, patch_elements_.face_directions()[face]);
   }
   // The neighbors' data of the faces with non-conforming neighbors that the
-  // faces interpolate to their points is interpolated on the device
-  // The faces with FD neighbors, or of non-conforming interfaces, in patches of
-  // this process exchange their data with them in device memory
+  // faces interpolate to their points is interpolated on the device, and the
+  // faces with FD neighbors, or of non-conforming interfaces, exchange their
+  // data with them in device memory
   host_faces_ = HostFaces{domain,
                           patch_table,
                           patch_elements_.elements(),
@@ -203,8 +201,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                           initial_refinement_levels,
                           initial_extents,
                           quadrature,
-                          true,
-                          local_patches};
+                          true};
   // The faces with FD neighbors
   {
     std::vector<FdNeighborFaces::Face> fd_neighbor_faces{};
@@ -509,6 +506,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   std::ranges::set_union(dg_neighbor_patches,
                          fd_neighbor_faces_.device_neighbor_patches(),
                          std::back_inserter(device_neighbor_patches_));
+  // The remote patches among them get the data of the outboxes in messages
+  remote_outboxes_ = evolution::patches::RemoteOutboxes{
+      exec, patch, patch_elements_.elements(), patch_table};
+  remote_outboxes_.check_readers(device_neighbor_patches_);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -859,6 +860,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
                             volume_terms_.gammas(), geometry.inertial(),
                             patch_elements_.mesh_is_moving(), normals_,
                             packaged_data_, device_data_buffer_);
+  // The data of the outboxes for remote patches, sent after the wait below
+  remote_outboxes_.enqueue(exec, device_data_buffer_);
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");

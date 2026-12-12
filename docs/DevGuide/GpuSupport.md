@@ -444,22 +444,30 @@ elements of the patch is one allocation, laid out element by element (see
 `PatchVariables`). Every operation on the elements is one kernel over the
 whole batch, e.g. `apply_pointwise_on_device`, instead of one kernel per
 element. Ghost zones between the elements of a patch are filled on the device
-without leaving it. Patches in the same process exchange the data of the
-faces between their elements in device memory too: each patch writes it into
-*outboxes* (`evolution::patches::DeviceOutbox`), two buffers that it alternates
-between substeps and publishes in the process, and after waiting for the device
-sends its neighbor patches only a notice with the buffer to read
-(`evolution::patches::Tags::DeviceDataInbox`). DG patches exchange their faces
+without leaving it. Patches exchange the data of the faces between their
+elements in device memory too: each patch writes it into *outboxes*
+(`evolution::patches::DeviceOutbox`), two buffers that it alternates between
+substeps and publishes in the process, and after waiting for the device sends
+its neighbor patches in the process only a notice with the buffer to read
+(`evolution::patches::Tags::DeviceDataInbox`). Patches in other processes get
+one message with the data of all faces they read instead
+(`evolution::patches::RemoteOutboxes`), which they copy into device memory and
+read as the outboxes of the patches of their process
+(`evolution::patches::device_outbox`). The option
+`Patches.TreatAllPatchesAsRemote` sends these messages between all patches,
+which tests the exchange between processes in one process. DG patches exchange
+their faces
 with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
 with FD patches (the ghost cells of the FD elements, and the ghost variables
 and packaged data of the DG elements, see
 `grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`), as well as across
 non-conforming interfaces, e.g. between cubes and filled cylinders (the data
 interpolated to the points of the neighbors' faces, see
-`evolution::dg::dg_patch::DeviceNonconformingFaces`). Only the data on faces
-with the elements of patches in other processes is copied to the host and sent
-as Charm++ messages, in the format of an element of the method on the host
-(e.g. an FD element).
+`evolution::dg::dg_patch::DeviceNonconformingFaces`). Only the faces that
+the device doesn't handle yet (e.g. between FD patches, or with h-refined or
+projected mortars, see `evolution::dg::dg_patch::HostFaces`) are sent as
+Charm++ messages for each face, in the format of an element of the method on
+the host (e.g. an FD element).
 
 To the rest of the executable, the elements of a patch look like the elements
 of a `DgElementArray`: observations and reductions identify each element by

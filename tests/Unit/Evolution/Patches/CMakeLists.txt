@@ -17,6 +17,7 @@ if (SPECTRE_KOKKOS)
     Test_ElementStatesKokkos.cpp
     Test_HostCopyKokkos.cpp
     Test_PatchVariantKokkos.cpp
+    Test_RemoteOutboxesKokkos.cpp
     Test_SavedBatchesKokkos.cpp
     )
   # A separate executable, so that the benchmark builds quickly
@@ -31,6 +32,7 @@ target_link_libraries(
   CoordinateMaps
   DataStructures
   DataStructuresHelpers
+  DomainCreators
   Evolution
   Domain
   DomainStructure

@@ -16,8 +16,10 @@
 #include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
 #include "Framework/ActionTesting.hpp"
 #include "Framework/TestingFramework.hpp"
@@ -103,6 +105,16 @@ struct MockPatch {
   }
   static size_t device_data_buffer() { return 1; }
 
+  // Patch 1 reads the data of the outboxes in messages if it is remote
+  static std::vector<std::pair<size_t, evolution::patches::RemoteData>>
+  remote_data() {
+    if (not evolution::patches::is_remote(1, 0)) {
+      return {};
+    }
+    return {{1, evolution::patches::RemoteData{
+                    .writer = 0, .layout = std::nullopt, .data = {5.0}}}};
+  }
+
   void compute_time_derivative(
       const Kokkos::DefaultExecutionSpace& /*exec*/,
       const gsl::not_null<int*> state,
@@ -179,6 +191,7 @@ struct MockPatchTableTag : db::SimpleTag {
 
 using PatchInbox = evolution::patches::Tags::BoundaryDataInbox<3>;
 using DeviceInbox = evolution::patches::Tags::DeviceDataInbox;
+using RemoteInbox = evolution::patches::Tags::RemoteDataInbox;
 
 struct SelfStartExit;
 struct InsideSelfStart;
@@ -331,6 +344,76 @@ void test_step_actions() {
   CHECK(MockPatch::checks_of_last_step == 1);
 }
 
+// With a remote patch, the data of the outboxes replaces the notices: it is
+// sent to the remote patch, and the received data is copied to the copy of
+// the remote patch's outboxes and passed to the patch as a notice
+void test_remote_patches() {
+  const Slab slab{1.0, 2.0};
+  const TimeStepId time_step_id{true, 3, slab.start()};
+  const TimeStepId next_time_step_id{true, 3,
+                                     slab.start() + slab.duration() / 2};
+  Runner runner{{MockPatchTable{}}, {domain::FunctionsOfTimeMap{}}};
+  set_up(make_not_null(&runner), time_step_id, next_time_step_id,
+         slab.duration() / 2);
+  ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Testing);
+  evolution::patches::set_remote_patches({false, true});
+
+  // SendBoundaryData
+  ActionTesting::next_action<patch_component>(make_not_null(&runner), 0);
+  CHECK_FALSE(
+      ActionTesting::get_inbox_tag<patch_component, DeviceInbox>(runner, 1)
+          .contains(time_step_id));
+  const auto& patch_1_remote_inbox =
+      ActionTesting::get_inbox_tag<patch_component, RemoteInbox>(runner, 1);
+  REQUIRE(patch_1_remote_inbox.count(time_step_id) == 1);
+  REQUIRE(patch_1_remote_inbox.at(time_step_id).size() == 1);
+  CHECK(patch_1_remote_inbox.at(time_step_id)[0].writer == 0);
+  CHECK(patch_1_remote_inbox.at(time_step_id)[0].data ==
+        std::vector<double>{5.0});
+
+  // ReceiveBoundaryData: the data of patch 1 counts as its notice
+  const DirectionalId<3> from_other{Direction<3>::upper_xi(), other_neighbor};
+  auto& patch_0_inbox =
+      ActionTesting::get_inbox_tag<patch_component, PatchInbox>(
+          make_not_null(&runner), 0);
+  for (size_t i = 0; i < 2; ++i) {
+    patch_0_inbox[time_step_id].emplace_back(patch_element, from_other,
+                                             evolution::dg::BoundaryData<3>{});
+  }
+  CHECK_FALSE(ActionTesting::next_action_if_ready<patch_component>(
+      make_not_null(&runner), 0));
+  const DirectionalId<3> face{Direction<3>::upper_xi(), neighbor_in_patch_1};
+  evolution::patches::RemoteLayout layout{};
+  layout.outboxes.push_back(
+      {.name = "test_outbox", .faces = {{face, 1, 2, {4, 7}}}});
+  layout.size = 3;
+  ActionTesting::get_inbox_tag<patch_component, RemoteInbox>(
+      make_not_null(&runner), 0)[time_step_id]
+      .push_back(evolution::patches::RemoteData{
+          .writer = 1, .layout = layout, .data = {1.0, 2.0, 3.0}});
+  CHECK(ActionTesting::next_action_if_ready<patch_component>(
+      make_not_null(&runner), 0));
+  CHECK(patch(runner).received == 2);
+  CHECK(patch(runner).received_device_messages ==
+        DeviceInbox::messages_type{{1, 0}});
+  CHECK_FALSE(
+      ActionTesting::get_inbox_tag<patch_component, RemoteInbox>(runner, 0)
+          .contains(time_step_id));
+  const auto copy = evolution::patches::device_outbox(0, 1, "test_outbox");
+  CHECK(copy.faces.at(face) == std::pair<size_t, size_t>{1, 2});
+  CHECK(copy.points.at(face) == std::vector<size_t>{4, 7});
+  const auto host_copy =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, copy.buffers[0]);
+  REQUIRE(host_copy.extent(0) == 3);
+  CHECK(host_copy(1) == 2.0);
+  CHECK(host_copy(2) == 3.0);
+  CHECK(copy.buffers[1].data() == copy.buffers[0].data());
+
+  evolution::patches::set_remote_patches({});
+  evolution::patches::withdraw_device_outboxes(0);
+  evolution::patches::withdraw_remote_data(0);
+}
+
 // The self start saves the variables, takes smaller steps, restores the
 // variables at the end of each order and leaves the loop at the end
 void test_self_start() {
@@ -400,5 +483,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Patches.ActionsKokkos",
                   "[Unit][Evolution][Kokkos]") {
   register_classes_with_charm<TimeSteppers::AdamsBashforth>();
   test_step_actions();
+  test_remote_patches();
   test_self_start();
 }

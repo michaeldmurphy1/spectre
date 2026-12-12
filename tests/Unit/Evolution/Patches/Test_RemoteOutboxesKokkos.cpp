@@ -196,6 +196,11 @@ void test_remote_outboxes() {
                     Catch::Matchers::ContainsSubstring(
                         "The patch 1 has no copy of the outbox 'first' of "
                         "the remote patch 0"));
+  data = outboxes.data();
+  CHECK_THROWS_WITH(
+      receive_remote_data(exec, reader, std::move(data[0].second)),
+      Catch::Matchers::ContainsSubstring(
+          "The patch 1 got data of the remote patch 0 without its layout"));
 
   set_remote_patches({});
   CHECK_FALSE(has_remote_patches());

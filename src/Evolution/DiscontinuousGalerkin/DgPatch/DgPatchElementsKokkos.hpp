@@ -222,8 +222,6 @@ class DgPatchElements : public evolution::patches::PatchElements {
   /// only part of the face, as an element sends it, and the receiver orients
   /// it. The face has `number_of_mortars` mortars, one for each neighbor (h
   /// refinement), and the neighbor's face several if `neighbor_has_mortars`.
-  /// With `same_points` neither side projects and the faces have the same
-  /// number of points.
   struct ExchangedFace {
     size_t slot = 0;
     size_t face = 0;
@@ -236,7 +234,6 @@ class DgPatchElements : public evolution::patches::PatchElements {
     std::vector<size_t> neighbor_points{};
     size_t number_of_mortars = 1;
     bool neighbor_has_mortars = false;
-    bool same_points = false;
   };
 
   /// The mortars of the faces whose data the patch exchanges with patches

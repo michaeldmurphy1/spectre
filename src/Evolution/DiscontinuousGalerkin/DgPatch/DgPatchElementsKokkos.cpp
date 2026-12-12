@@ -141,9 +141,10 @@ DgPatchElements::DgPatchElements(
       // same bases (patches of other kinds can have other bases on the face,
       // e.g. cylinder centers and their wedges), so that there is a mortar.
       // Each side sends its packaged data on the mortar, projected if needed,
-      // as `ApplyBoundaryCorrections` does.
-      const auto mortar_with =
-          [&](const ElementId<3>& neighbor_id) -> std::optional<ExchangedFace> {
+      // as `ApplyBoundaryCorrections` does. Also whether neither side projects
+      // and the faces have the same points.
+      const auto mortar_with = [&](const ElementId<3>& neighbor_id)
+          -> std::optional<std::pair<ExchangedFace, bool>> {
         const auto& neighbor_location = patch_table.location(neighbor_id);
         if (patch_table.method(neighbor_location.patch) !=
             evolution::patches::Method::DiscontinuousGalerkin) {
@@ -175,25 +176,6 @@ DgPatchElements::DgPatchElements(
         const auto neighbor_mortar_size = ::dg::mortar_size(
             neighbor_id, element.id(), neighbor_direction.dimension(),
             orientation.inverse_map());
-        // The points of the neighbor's data on its mortar (or face, if it
-        // doesn't project) in our order, as the neighbor orients its data
-        // before sending it
-        const Element<3> neighbor = ::domain::create_initial_element(
-            neighbor_id, domain.blocks(), initial_refinement_levels);
-        const OrientationMap<3>& neighbor_orientation =
-            neighbor.neighbors()
-                .at(neighbor_direction)
-                .orientation(element.id());
-        const Mesh<2> neighbor_mortar_mesh = orient_mesh_on_slice(
-            mortar_mesh, direction.dimension(), orientation);
-        DataVector neighbor_points{
-            neighbor_mortar_mesh.number_of_grid_points()};
-        for (size_t i = 0; i < neighbor_points.size(); ++i) {
-          neighbor_points[i] = static_cast<double>(i);
-        }
-        const DataVector oriented_points = orient_variables_on_slice(
-            neighbor_points, neighbor_mortar_mesh.extents(),
-            neighbor_direction.dimension(), neighbor_orientation);
         ExchangedFace result{
             .slot = slot,
             .face = face,
@@ -210,28 +192,62 @@ DgPatchElements::DgPatchElements(
                 alg::any_of(neighbor_mortar_size, [](const auto segment) {
                   return segment != Spectral::SegmentSize::Full;
                 })};
-        for (const double point : oriented_points) {
-          result.neighbor_points.push_back(
-              static_cast<size_t>(std::lround(point)));
-        }
-        // No projection on the neighbor's side either
-        result.same_points = not result.projected and
-                             not result.neighbor_has_mortars and
-                             interface_mesh.number_of_grid_points() ==
-                                 neighbor_face_mesh.number_of_grid_points();
-        return result;
+        const bool same_points = not result.projected and
+                                 not result.neighbor_has_mortars and
+                                 interface_mesh.number_of_grid_points() ==
+                                     neighbor_face_mesh.number_of_grid_points();
+        return std::pair{std::move(result), same_points};
       };
+      // The points of the neighbor's data on its mortar (or face, if it
+      // doesn't project) in our order, as the neighbor orients its data before
+      // sending it
+      const auto set_neighbor_points =
+          [&](const gsl::not_null<ExchangedFace*> mortar) {
+            const auto& neighbor_location =
+                patch_table.location(mortar->neighbor);
+            std::optional<Element<3>> created_neighbor{};
+            if (neighbor_location.patch != patch) {
+              created_neighbor = ::domain::create_initial_element(
+                  mortar->neighbor, domain.blocks(), initial_refinement_levels);
+            }
+            const Element<3>& neighbor =
+                created_neighbor.has_value()
+                    ? *created_neighbor
+                    : elements()[neighbor_location.slot];
+            const OrientationMap<3>& orientation =
+                neighbors.orientation(mortar->neighbor);
+            const OrientationMap<3>& neighbor_orientation =
+                neighbor.neighbors()
+                    .at(mortar->neighbor_direction)
+                    .orientation(element.id());
+            const Mesh<2> neighbor_mortar_mesh = orient_mesh_on_slice(
+                mortar->mortar_mesh, direction.dimension(), orientation);
+            DataVector neighbor_points{
+                neighbor_mortar_mesh.number_of_grid_points()};
+            for (size_t i = 0; i < neighbor_points.size(); ++i) {
+              neighbor_points[i] = static_cast<double>(i);
+            }
+            const DataVector oriented_points = orient_variables_on_slice(
+                neighbor_points, neighbor_mortar_mesh.extents(),
+                mortar->neighbor_direction.dimension(), neighbor_orientation);
+            for (const double point : oriented_points) {
+              mortar->neighbor_points.push_back(
+                  static_cast<size_t>(std::lround(point)));
+            }
+          };
       if (not neighbors.are_conforming()) {
         nonconforming_and_fd_faces_.emplace_back(slot, face);
         continue;
       }
       std::vector<ExchangedFace> mortars{};
+      bool same_points = false;
       for (const ElementId<3>& neighbor_id : neighbors) {
         auto mortar = mortar_with(neighbor_id);
         if (not mortar.has_value()) {
           break;
         }
-        mortars.push_back(std::move(*mortar));
+        same_points = mortar->second;
+        mortars.push_back(std::move(mortar->first));
       }
       if (mortars.size() != neighbors.size()) {
         nonconforming_and_fd_faces_.emplace_back(slot, face);
@@ -242,8 +258,11 @@ DgPatchElements::DgPatchElements(
       // `internal_mortar_data` needs no projection. All other faces exchange
       // their data on their mortars with the neighbors' patches (or the
       // patch itself) in device memory.
-      if (not(mortars.size() == 1 and mortars.front().same_points and
+      if (not(mortars.size() == 1 and same_points and
               mortars.front().neighbor_patch == patch)) {
+        for (ExchangedFace& mortar : mortars) {
+          set_neighbor_points(make_not_null(&mortar));
+        }
         std::ranges::sort(
             mortars, [](const ExchangedFace& lhs, const ExchangedFace& rhs) {
               return lhs.neighbor < rhs.neighbor;

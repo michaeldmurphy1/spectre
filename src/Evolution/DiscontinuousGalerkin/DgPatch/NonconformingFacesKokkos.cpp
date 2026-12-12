@@ -452,7 +452,7 @@ void DeviceNonconformingFaces::apply(const Kokkos::DefaultExecutionSpace& exec,
   const size_t number_of_points = face_points_[direction];
   const size_t number_of_components = number_of_components_;
   // A thread for each point, component and face, summing the values at the
-  // point as `HostFaces::receive()` does, starting from zero
+  // point as an element's `receive_boundary_data` does, starting from zero
   Kokkos::parallel_for(
       "dg_patch::DeviceNonconformingFaces::apply",
       Kokkos::RangePolicy<>(

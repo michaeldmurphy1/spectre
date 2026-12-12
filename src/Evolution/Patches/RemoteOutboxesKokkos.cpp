@@ -293,6 +293,12 @@ std::pair<size_t, size_t> receive_remote_data(
                                  std::move(outbox));
       }
     }
+    if (entry.buffer.size() == 0 and not data.data.empty()) {
+      ERROR("The patch " << reader << " got data of the remote patch " << writer
+                         << " without its layout, which the "
+                            "first data after the patch was "
+                            "built has");
+    }
     if (entry.buffer.size() != data.data.size()) {
       ERROR("The patch " << reader << " got " << data.data.size()
                          << " values from the remote patch " << writer

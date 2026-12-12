@@ -249,7 +249,6 @@ void test_refined_neighbors() {
           CHECK(exchanged.neighbor_has_mortars);
           CHECK(full(exchanged.mortar_size));
           CHECK_FALSE(exchanged.projected);
-          CHECK_FALSE(exchanged.same_points);
         } else if (own_level < neighbor_level) {
           ++coarse_mortars;
           CHECK(exchanged.number_of_mortars == 4);

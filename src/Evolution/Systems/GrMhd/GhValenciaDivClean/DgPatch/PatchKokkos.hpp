@@ -17,7 +17,6 @@
 #include "Domain/BoundaryConditions/BoundaryCondition.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Domain/Structure/DirectionMap.hpp"
-#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DgSubcell/ReconstructionMethod.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"

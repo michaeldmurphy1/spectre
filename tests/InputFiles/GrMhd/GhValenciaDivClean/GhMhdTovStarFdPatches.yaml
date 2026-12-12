@@ -286,7 +286,7 @@ EventsAndDenseTriggers:
               Components: Individual
 
 Patches:
-  MaxElementsPerPatch: Auto
+  MaxElementsPerPatch: 3
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
   ObserveOnDevice: true

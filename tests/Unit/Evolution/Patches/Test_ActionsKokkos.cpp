@@ -13,11 +13,11 @@
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/SegmentId.hpp"
-#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/BoundaryData.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/OutgoingBoundaryData.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
@@ -63,12 +63,11 @@ struct MockPatch {
   using state_tags = tmpl::list<State>;
   static size_t checks_of_last_step;
 
-  std::vector<evolution::dg::subcell::fd_patch::OutgoingBoundaryData<3>>
-  prepare_send(const Kokkos::DefaultExecutionSpace& /*exec*/,
-               const int& /*state*/, const TimeStepId& time_step_id,
-               const TimeStepId& next_time_step_id,
-               const size_t integration_order,
-               const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
+  std::vector<evolution::patches::OutgoingBoundaryData<3>> prepare_send(
+      const Kokkos::DefaultExecutionSpace& /*exec*/, const int& /*state*/,
+      const TimeStepId& time_step_id, const TimeStepId& next_time_step_id,
+      const size_t integration_order,
+      const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
     sent_time_step_id = time_step_id;
     sent_next_time_step_id = next_time_step_id;
     sent_integration_order = integration_order;

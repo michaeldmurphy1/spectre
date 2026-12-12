@@ -84,21 +84,14 @@ FdPatchElements::FdPatchElements(
                            "FD patch send data"),
         ghost_zones_.send_data_size());
   }
-  // The faces with neighbors in DG patches exchange their data in device
-  // memory, and the patch publishes its data for them
+  // All external faces exchange their data in device memory, and the patch
+  // publishes its data for them
   const auto& external_faces = ghost_zones_.external_faces();
-  gathered_faces_.assign(external_faces.size(), false);
-  device_face_patches_.assign(external_faces.size(), 0);
+  face_patches_.reserve(external_faces.size());
   evolution::patches::DeviceOutbox outbox{.buffers = send_data_, .faces = {}};
-  for (size_t f = 0; f < external_faces.size(); ++f) {
-    const auto& face = external_faces[f];
+  for (const auto& face : external_faces) {
     const size_t neighbor_patch = patch_table.location(face.neighbor).patch;
-    if (patch_table.method(neighbor_patch) !=
-        evolution::patches::Method::DiscontinuousGalerkin) {
-      continue;
-    }
-    gathered_faces_[f] = true;
-    device_face_patches_[f] = neighbor_patch;
+    face_patches_.push_back(neighbor_patch);
     if (not alg::found(device_neighbor_patches_, neighbor_patch)) {
       device_neighbor_patches_.push_back(neighbor_patch);
     }
@@ -107,7 +100,7 @@ FdPatchElements::FdPatchElements(
         std::pair{face.send_offset, face.send_size});
   }
   std::ranges::sort(device_neighbor_patches_);
-  if (not device_neighbor_patches_.empty()) {
+  if (has_external_faces()) {
     evolution::patches::publish_device_outbox(patch, "fd_ghost_cells",
                                               std::move(outbox));
   }
@@ -126,20 +119,6 @@ FdPatchElements::FdPatchElements(
       Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
                          "FD patch received mortar data"),
       packaged_data_from_dg_.received_data_size());
-  // Pinned, so that copies between them and the device don't wait for the
-  // device
-  const auto pinned_buffer = [&exec](const std::string& label,
-                                     const size_t size) {
-    return HostBuffer{
-        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, label), size};
-  };
-  host_received_ghost_data_ = pinned_buffer(
-      "FD patch received ghost data on the host", received_ghost_data_.size());
-  host_received_mortar_data_ =
-      pinned_buffer("FD patch received mortar data on the host",
-                    received_mortar_data_.size());
-  host_send_data_ =
-      pinned_buffer("FD patch send data on the host", send_data_[0].size());
 
   // Geometry
   // The cell centers are needed to evaluate the maps there for the cell
@@ -333,36 +312,20 @@ void FdPatchElements::enqueue_boundary_data(
   device_data_buffer_ = 1 - device_data_buffer_;
   const auto& send_data = gsl::at(send_data_, device_data_buffer_);
   ghost_zones_.slice_for_external(exec, send_data, ghost_variables);
-  Kokkos::deep_copy(exec, host_send_data_, send_data);
   remote_outboxes_.enqueue(exec, device_data_buffer_);
-}
-
-std::vector<OutgoingBoundaryData<3>> FdPatchElements::boundary_data_to_send(
-    const TimeStepId& next_time_step_id, const int tci_status,
-    const size_t integration_order) const {
-  const Kokkos::Profiling::ScopedRegion region{
-      "fd_patch::FdPatchElements::boundary_data_to_send"};
-  return pack_boundary_data(
-      ghost_zones_,
-      gsl::span<const double>{host_send_data_.data(), host_send_data_.size()},
-      element_ids(), dg_mesh(), next_time_step_id, tci_status,
-      integration_order, gathered_faces_);
 }
 
 bool FdPatchElements::received_all(
     const evolution::patches::Tags::BoundaryDataInbox<3>::messages_type&
-        messages,
+    /*messages*/,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) const {
-  return device_messages.size() >= device_neighbor_patches_.size() and
-         received_all_boundary_data(ghost_zones_, element_ids(), messages,
-                                    gathered_faces_);
+  return device_messages.size() >= device_neighbor_patches_.size();
 }
 
 void FdPatchElements::build_device_reads(
     const Kokkos::DefaultExecutionSpace& exec) {
-  // The faces of each neighbor patch, as (external face, face of the
-  // packaged data from DG)
+  // The faces of the packaged data from DG neighbors, by direction and element
   std::unordered_map<DirectionalId<3>, size_t> packaged_faces{};
   const auto& dg_faces = packaged_data_from_dg_.faces();
   for (size_t f = 0; f < dg_faces.size(); ++f) {
@@ -373,52 +336,65 @@ void FdPatchElements::build_device_reads(
   const auto& external_faces = ghost_zones_.external_faces();
   device_reads_.clear();
   for (const size_t neighbor_patch : device_neighbor_patches_) {
-    const auto ghost_variables = evolution::patches::device_outbox(
-        patch(), neighbor_patch, "dg_ghost_variables");
-    const auto packaged_data = evolution::patches::device_outbox(
-        patch(), neighbor_patch, "dg_packaged");
+    // FD neighbors send the ghost data for this patch's ghost zones, DG
+    // neighbors their ghost variables (projected to the subcells by
+    // `GhostZones::fill_from_external()`) and their packaged data
+    const auto first_face = std::ranges::find(face_patches_, neighbor_patch);
+    const bool neighbor_is_dg =
+        external_faces[static_cast<size_t>(
+                           std::distance(face_patches_.begin(), first_face))]
+            .neighbor_is_dg;
+    const auto ghost_data = evolution::patches::device_outbox(
+        patch(), neighbor_patch,
+        neighbor_is_dg ? "dg_ghost_variables" : "fd_ghost_cells");
+    const auto packaged_data = neighbor_is_dg
+                                   ? evolution::patches::device_outbox(
+                                         patch(), neighbor_patch, "dg_packaged")
+                                   : evolution::patches::DeviceOutbox{};
     std::vector<evolution::patches::DeviceBlockCopies::Block> ghost_blocks{};
     std::vector<evolution::patches::DeviceBlockCopies::Block> packaged_blocks{};
     for (size_t f = 0; f < external_faces.size(); ++f) {
       const auto& face = external_faces[f];
-      if (not gathered_faces_[f] or device_face_patches_[f] != neighbor_patch) {
+      if (face_patches_[f] != neighbor_patch) {
         continue;
       }
       // The neighbor's face toward this element
       const DirectionalId<3> neighbor_face{face.direction_from_neighbor,
                                            face.neighbor};
       const ElementId<3>& element_id = elements()[face.slot].id();
-      const auto ghost = ghost_variables.faces.find(neighbor_face);
-      const auto packaged = packaged_data.faces.find(neighbor_face);
-      const auto dg_face =
-          packaged_faces.find(DirectionalId<3>{face.direction, element_id});
-      if (ghost == ghost_variables.faces.end() or
-          packaged == packaged_data.faces.end() or
-          dg_face == packaged_faces.end()) {
-        ERROR("The DG patch "
-              << neighbor_patch << " doesn't publish the data of the face "
-              << neighbor_face << " for the element " << element_id
-              << " of an FD patch");
-      }
-      const auto& packaged_face = dg_faces[dg_face->second];
-      if (ghost->second.second != face.data_size or
-          packaged->second.second != packaged_face.data_size) {
-        ERROR("The DG patch "
-              << neighbor_patch << " publishes " << ghost->second.second
-              << " ghost values and " << packaged->second.second
-              << " packaged values of the face " << neighbor_face
-              << " but the FD element " << element_id << " expects "
-              << face.data_size << " and " << packaged_face.data_size);
+      const auto ghost = ghost_data.faces.find(neighbor_face);
+      if (ghost == ghost_data.faces.end() or
+          ghost->second.second != face.data_size) {
+        ERROR("The patch " << neighbor_patch << " doesn't publish "
+                           << face.data_size << " ghost values of the face "
+                           << neighbor_face << " for the element " << element_id
+                           << " of an FD patch");
       }
       ghost_blocks.push_back({.source = ghost->second.first,
                               .destination = face.data_offset,
                               .size = face.data_size});
+      if (not neighbor_is_dg) {
+        continue;
+      }
+      const auto packaged = packaged_data.faces.find(neighbor_face);
+      const auto dg_face =
+          packaged_faces.find(DirectionalId<3>{face.direction, element_id});
+      if (packaged == packaged_data.faces.end() or
+          dg_face == packaged_faces.end() or
+          packaged->second.second != dg_faces[dg_face->second].data_size) {
+        ERROR("The DG patch " << neighbor_patch
+                              << " doesn't publish the packaged data of the "
+                                 "face "
+                              << neighbor_face << " for the element "
+                              << element_id << " of an FD patch");
+      }
+      const auto& packaged_face = dg_faces[dg_face->second];
       packaged_blocks.push_back({.source = packaged->second.first,
                                  .destination = packaged_face.data_offset,
                                  .size = packaged_face.data_size});
     }
     device_reads_.push_back(DeviceReads{
-        .ghost_variables = ghost_variables.buffers,
+        .ghost_data = ghost_data.buffers,
         .packaged_data = packaged_data.buffers,
         .ghost_copies =
             evolution::patches::DeviceBlockCopies{exec, ghost_blocks},
@@ -433,54 +409,42 @@ void FdPatchElements::receive(
         messages,
     const evolution::patches::Tags::DeviceDataInbox::messages_type&
         device_messages) {
+  if (not messages.empty()) {
+    ERROR("FD patch " << patch() << " got " << messages.size()
+                      << " boundary data messages, but FD patches exchange "
+                         "all data in device memory");
+  }
   if (not has_external_faces()) {
     return;
   }
   const Kokkos::Profiling::ScopedRegion region{
       "fd_patch::FdPatchElements::receive"};
-  const auto& host_ghost_data = host_received_ghost_data_;
-  const auto& host_mortar_data = host_received_mortar_data_;
-  unpack_boundary_data(
-      gsl::span<double>{host_ghost_data.data(), host_ghost_data.size()},
-      gsl::span<double>{host_mortar_data.data(), host_mortar_data.size()},
-      ghost_zones_, packaged_data_from_dg_, dg_mesh(), element_ids(), messages,
-      gathered_faces_);
-  Kokkos::deep_copy(exec, received_ghost_data_, host_ghost_data);
-  Kokkos::deep_copy(exec, received_mortar_data_, host_mortar_data);
-  // The data of the faces with neighbors in DG patches of the process, read
-  // from their outboxes after the copies from the host, which overwrite
-  // these faces
-  if (not device_neighbor_patches_.empty()) {
-    if (device_reads_.empty()) {
-      build_device_reads(exec);
+  if (device_reads_.empty()) {
+    build_device_reads(exec);
+  }
+  if (device_messages.size() != device_neighbor_patches_.size()) {
+    ERROR("Got " << device_messages.size()
+                 << " notices of data in device memory instead of one from "
+                    "each of the patches "
+                 << device_neighbor_patches_);
+  }
+  for (const auto& [sender, buffer] : device_messages) {
+    const auto it = std::ranges::find(device_neighbor_patches_, sender);
+    if (it == device_neighbor_patches_.end() or buffer > 1) {
+      ERROR("Got a notice of data in device memory from patch "
+            << sender << " (buffer " << buffer
+            << "), which isn't one of the patches "
+            << device_neighbor_patches_);
     }
-    if (device_messages.size() != device_neighbor_patches_.size()) {
-      ERROR("Got " << device_messages.size()
-                   << " notices of data in device memory instead of one from "
-                      "each of the patches "
-                   << device_neighbor_patches_);
-    }
-    for (const auto& [sender, buffer] : device_messages) {
-      const auto it = std::ranges::find(device_neighbor_patches_, sender);
-      if (it == device_neighbor_patches_.end() or buffer > 1) {
-        ERROR("Got a notice of data in device memory from patch "
-              << sender << " (buffer " << buffer
-              << "), which isn't one of the patches "
-              << device_neighbor_patches_);
-      }
-      const DeviceReads& reads = device_reads_[static_cast<size_t>(
-          std::distance(device_neighbor_patches_.begin(), it))];
-      reads.ghost_copies.apply(exec, received_ghost_data_,
-                               gsl::at(reads.ghost_variables, buffer));
-      reads.packaged_copies.apply(exec, received_mortar_data_,
-                                  gsl::at(reads.packaged_data, buffer));
-    }
+    const DeviceReads& reads = device_reads_[static_cast<size_t>(
+        std::distance(device_neighbor_patches_.begin(), it))];
+    reads.ghost_copies.apply(exec, received_ghost_data_,
+                             gsl::at(reads.ghost_data, buffer));
+    reads.packaged_copies.apply(exec, received_mortar_data_,
+                                gsl::at(reads.packaged_data, buffer));
   }
   ghost_zones_.fill_from_external(exec, padded_ghost_variables_,
                                   received_ghost_data_);
-  // The host buffers mustn't change until the copies are done. They change
-  // only in the next `receive()`, and the boundary data of the next substep
-  // is sent before that, which waits for `exec`.
 }
 }  // namespace evolution::dg::subcell::fd_patch
 #endif  // SPECTRE_KOKKOS

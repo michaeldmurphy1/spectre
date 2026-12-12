@@ -20,7 +20,6 @@
 #include "DataStructures/Variables.hpp"
 #include "Domain/Domain.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
-#include "Evolution/DgSubcell/FdPatch/BoundaryMessagesKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/FdPatchElementsKokkos.hpp"
 #include "Evolution/DgSubcell/FdPatch/GeometryKokkos.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -288,7 +287,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
     const PrimitiveVariables& primitives, const TimeStepId& /*time_step_id*/,
-    const TimeStepId& next_time_step_id, const size_t integration_order,
+    const TimeStepId& /*next_time_step_id*/, const size_t /*integration_order*/,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::fd_patch::Patch::prepare_send"};
@@ -305,17 +304,12 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   stage.emplace("GhValenciaDivClean::fd_patch::wait_for_device");
   check_last_step(exec);
   // The ghost zones between the elements of the patch are filled after the
-  // wait, so that the data for the neighbors outside the patch is sent without
+  // wait, so that the neighbors outside the patch are notified without
   // waiting for them
   stage.emplace("GhValenciaDivClean::fd_patch::fill_ghost_zones");
   patch_elements().fill_ghost_zones(
       exec, {flat(ghost_variables_), flat(evolved_variables)});
-  stage.reset();
-  if (not patch_elements().has_external_faces()) {
-    return {};
-  }
-  return patch_elements().boundary_data_to_send(
-      next_time_step_id, tci_status_sent, integration_order);
+  return {};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

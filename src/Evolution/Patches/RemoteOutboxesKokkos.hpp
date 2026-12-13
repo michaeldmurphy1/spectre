@@ -33,14 +33,15 @@ namespace evolution::patches {
  *
  * \details For each outbox (by name), the offset and size in the data of each
  * face (keyed as in the outbox, by direction and element) and the outbox's
- * `points` of the face (empty if it has none).
+ * `points` of the face, if it has them (which may be none, e.g. for a
+ * non-conforming face that shares no points with its neighbor's face).
  */
 struct RemoteLayout {
   struct Face {
     DirectionalId<3> key{};
     size_t offset = 0;
     size_t size = 0;
-    std::vector<size_t> points{};
+    std::optional<std::vector<size_t>> points{};
     // NOLINTNEXTLINE(google-runtime-references)
     void pup(PUP::er& p);
   };

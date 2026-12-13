@@ -199,8 +199,9 @@ RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
               .key = key,
               .offset = size,
               .size = block.second,
-              .points = points == outbox.points.end() ? std::vector<size_t>{}
-                                                      : points->second});
+              .points = points == outbox.points.end()
+                            ? std::nullopt
+                            : std::optional{points->second}});
         }
         size += block.second;
       }
@@ -286,8 +287,8 @@ std::pair<size_t, size_t> receive_remote_data(
                             .points = {}};
         for (const RemoteLayout::Face& face : layout.faces) {
           outbox.faces.emplace(face.key, std::pair{face.offset, face.size});
-          if (not face.points.empty()) {
-            outbox.points.emplace(face.key, face.points);
+          if (face.points.has_value()) {
+            outbox.points.emplace(face.key, *face.points);
           }
         }
         set_remote_device_outbox(reader, writer, layout.name,

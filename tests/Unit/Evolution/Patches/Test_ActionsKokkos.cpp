@@ -314,7 +314,8 @@ void test_remote_patches() {
   const DirectionalId<3> face{Direction<3>::upper_xi(), ElementId<3>{1}};
   evolution::patches::RemoteLayout layout{};
   layout.outboxes.push_back(
-      {.name = "test_outbox", .faces = {{face, 1, 2, {4, 7}}}});
+      {.name = "test_outbox",
+       .faces = {{face, 1, 2, std::vector<size_t>{4, 7}}}});
   layout.size = 3;
   ActionTesting::get_inbox_tag<patch_component, RemoteInbox>(
       make_not_null(&runner), 0)[time_step_id]

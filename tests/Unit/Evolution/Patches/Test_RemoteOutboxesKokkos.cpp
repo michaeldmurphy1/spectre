@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -92,7 +93,10 @@ void test_remote_outboxes() {
       DeviceOutbox{.buffers = {{to_device(exec, range(0.0, 6)),
                                 to_device(exec, range(10.0, 6))}},
                    .faces = {{upper, {0, 2}}, {lower, {2, 3}}, {other, {5, 1}}},
-                   .points = {}});
+                   // A face with points, but none of them (e.g. a
+                   // non-conforming face that shares no points with its
+                   // neighbor's face)
+                   .points = {{upper, {}}}});
   publish_device_outbox(
       writer, "second",
       DeviceOutbox{.buffers = {{to_device(exec, range(100.0, 6)),
@@ -142,18 +146,25 @@ void test_remote_outboxes() {
   CHECK(layout.outboxes[0].faces[1].key == lower);
   CHECK(layout.outboxes[0].faces[1].offset == 2);
   CHECK(layout.outboxes[0].faces[1].size == 3);
+  CHECK(layout.outboxes[0].faces[0].points == std::vector<size_t>{});
+  CHECK_FALSE(layout.outboxes[0].faces[1].points.has_value());
   CHECK(layout.outboxes[1].name == "second");
   REQUIRE(layout.outboxes[1].faces.size() == 2);
   for (const auto& face : layout.outboxes[1].faces) {
     CHECK(face.offset == 5);
     CHECK(face.size == 4);
-    CHECK(face.points == (face.key == lower ? std::vector<size_t>{3, 1}
-                                            : std::vector<size_t>{}));
+    CHECK(face.points == (face.key == lower
+                              ? std::optional{std::vector<size_t>{3, 1}}
+                              : std::nullopt));
   }
   const auto round_trip = serialize_and_deserialize(data[0].second);
   CHECK(round_trip.data == data[0].second.data);
   CHECK(round_trip.layout.value().outboxes[1].faces[0].key ==
         layout.outboxes[1].faces[0].key);
+  CHECK(round_trip.layout.value().outboxes[0].faces[0].points ==
+        std::vector<size_t>{});
+  CHECK_FALSE(
+      round_trip.layout.value().outboxes[0].faces[1].points.has_value());
 
   // The reader's copies of the outboxes, read as the writer's outboxes
   CHECK(receive_remote_data(exec, reader, std::move(data[0].second)) ==
@@ -162,6 +173,8 @@ void test_remote_outboxes() {
   const DeviceOutbox second = device_outbox(reader, writer, "second");
   CHECK(first.faces.size() == 2);
   CHECK(first.faces.at(lower) == std::pair<size_t, size_t>{2, 3});
+  CHECK(first.points.at(upper).empty());
+  CHECK_FALSE(first.points.contains(lower));
   CHECK(second.faces.at(upper) == std::pair<size_t, size_t>{5, 4});
   CHECK(second.points.at(lower) == std::vector<size_t>{3, 1});
   CHECK_FALSE(second.points.contains(upper));

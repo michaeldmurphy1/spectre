@@ -2,9 +2,8 @@
 # See LICENSE.txt for details.
 
 # The binary neutron star of BinaryNeutronStar.yaml with all elements evolved
-# on the device in patches, without the CCE worldtube (BondiSachsInterpolation),
-# which patches don't support yet. The volume data of its NumericInitialData
-# isn't in the repository, so this input is only parsed.
+# on the device in patches. The volume data of its NumericInitialData isn't in
+# the repository, so this input is only parsed.
 Executable: EvolveGhValenciaDivCleanBnsPatches
 Testing:
   Check: parse
@@ -309,6 +308,14 @@ EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
         EvenlySpaced:
+          Interval: 120
+          Offset: 0
+    Events:
+      - BondiSachsInterpolation
+
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
           Interval: 10
           Offset: 0
     Events:
@@ -445,6 +452,22 @@ EventsAndTriggersAtSlabs:
       - Completion
 
 EventsAndTriggersAtSteps:
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 16
+    # So far the R=200M_sun seems to be best. Could be that we need a bigger
+    # outer boundary or that BBH and BNS just are sufficiently different that
+    # even a closer worldtube may do better.
+    Radius: [100, 150, 200, 250, 300, 400,  500]
+    Center: [0, 0, 0]
+    AngularOrdering: Cce
+
+Cce:
+  BondiSachsOutputFilePrefix: "BondiSachs"
+
+Interpolator:
+  Verbosity: Silent
 
 Observers:
   VolumeFileName: "GhMhdVolume"

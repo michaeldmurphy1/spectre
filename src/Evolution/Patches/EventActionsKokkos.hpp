@@ -14,10 +14,12 @@
 #include "DataStructures/DataBox/ObservationBox.hpp"
 #include "DataStructures/DataBox/TagName.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "Domain/Creators/Tags/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Evolution/Patches/DeviceObservationsKokkos.hpp"
 #include "Evolution/Patches/ElementBoxesKokkos.hpp"
+#include "Evolution/Patches/ElementsWithPoints.hpp"
 #include "Evolution/Patches/EventsOnElements.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/Tags.hpp"
@@ -38,6 +40,7 @@
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Tags.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/WhenToCheck.hpp"
+#include "ParallelAlgorithms/Interpolation/PointInfoTag.hpp"
 #include "Time/ChangeSlabSize/Event.hpp"
 #include "Time/EvolutionOrdering.hpp"
 #include "Time/LtsMode.hpp"
@@ -92,9 +95,79 @@ void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
       });
 }
 
+// The argument of the `ArgumentTag` of an interpolation event: the target
+// `points` of the patch for the `PointInfoTag`, and else the item of the
+// `observation_box` of the element
+template <typename ArgumentTag, typename PointInfoTag, typename ObservationBox>
+decltype(auto) interpolation_argument(
+    const ObservationBox& observation_box,
+    const typename PointInfoTag::type& points) {
+  if constexpr (std::is_same_v<ArgumentTag, PointInfoTag>) {
+    return points;
+  } else {
+    return get<ArgumentTag>(observation_box);
+  }
+}
+
+// Runs the interpolation `events` (see `IsInterpolationEvent`) as on the
+// elements of a `DgElementArray`, on only the elements of the patch that
+// contain target points (see `elements_with_points`), since the others don't
+// send anything. The target points are in the DataBox of the patch, to which
+// the target sends them as to elements (`intrp::Tags::PointInfo`), and the
+// events get them from there instead of from the DataBoxes of the elements.
+template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void run_interpolation_events(const std::vector<const Event*>& events,
+                              const gsl::not_null<db::DataBox<DbTagsList>*> box,
+                              Parallel::GlobalCache<Metavariables>& cache,
+                              const Event::ObservationValue& observation_value,
+                              const bool dense_output) {
+  constexpr size_t dim = Metavariables::volume_dim;
+  for (const Event* const event : events) {
+    call_with_dynamic_type<void, interpolation_events<Metavariables>>(
+        event, [&]<typename EventType>(const EventType* const derived_event) {
+          const Kokkos::Profiling::ScopedRegion region{
+              "patches::run_interpolation_events"};
+          using point_info_tag = intrp::Tags::PointInfo<
+              typename IsInterpolationEvent<EventType>::target_tag,
+              tmpl::size_t<dim>>;
+          const auto& points = db::get<point_info_tag>(*box);
+          const std::vector<size_t> slots = elements_with_points(
+              db::get<::domain::Tags::Domain<dim>>(*box),
+              db::get<PatchTag>(*box).patch_elements().element_ids(), points,
+              db::get<::Tags::Time>(*box),
+              Parallel::get<::domain::Tags::FunctionsOfTime>(cache));
+          if (slots.empty()) {
+            return;
+          }
+          for_each_element_box<PatchTag>(
+              box, cache,
+              dense_output ? ElementVariables::DenseOutput
+                           : ElementVariables::State,
+              slots, [&](const auto& element_id, auto& element_box) {
+                auto observation_box =
+                    make_observation_box<element_observation_compute_tags<
+                        Metavariables, std::decay_t<decltype(element_box)>>>(
+                        make_not_null(&element_box));
+                [&]<typename... ArgumentTags>(
+                    tmpl::list<ArgumentTags...> /*meta*/) {
+                  (*derived_event)(
+                      interpolation_argument<ArgumentTags, point_info_tag>(
+                          observation_box, points)...,
+                      cache, element_id,
+                      static_cast<const ParallelComponent*>(nullptr),
+                      observation_value);
+                }(typename EventType::argument_tags{});
+              });
+        });
+  }
+}
+
 // Runs the `events` on each element of the patch, as
-// `EventsAndTriggers::run_events` does for an element. With `dense_output`,
-// the variables of the elements are the last dense output of the patch.
+// `EventsAndTriggers::run_events` does for an element (the interpolation
+// events on only the elements with target points, see
+// `run_interpolation_events`). With `dense_output`, the variables of the
+// elements are the last dense output of the patch.
 //
 // The patch contributes to `ObserveTimeStep` events once for all its elements
 // (see `observe_time_step`). With `Tags::ObserveOnDevice`, the events that the
@@ -110,14 +183,19 @@ void run_events_on_elements(const std::vector<const Event*>& events,
   using Patch = typename PatchTag::type;
   std::vector<const Event*> host_events{};
   std::vector<const Event*> element_events{};
+  std::vector<const Event*> interpolations{};
   for (const Event* const event : events) {
     if (is_observe_time_step<Metavariables>(*event)) {
       observe_time_step<PatchTag, ParallelComponent>(*event, *box, cache,
                                                      observation_value);
+    } else if (is_interpolation_event<Metavariables>(*event)) {
+      interpolations.push_back(event);
     } else {
       element_events.push_back(event);
     }
   }
+  run_interpolation_events<PatchTag, ParallelComponent>(
+      interpolations, box, cache, observation_value, dense_output);
   if constexpr (ComputesDeviceObservables<Patch>) {
     std::vector<const Event*> device_events{};
     for (const Event* const event : element_events) {
@@ -158,7 +236,9 @@ void run_events_on_elements(const std::vector<const Event*>& events,
                 make_not_null(&element_box));
         observation_box_region.reset();
         for (const Event* const event : host_events) {
-          call_with_dynamic_type<void, events_on_elements<Metavariables>>(
+          call_with_dynamic_type<
+              void, tmpl::remove_if<events_on_elements<Metavariables>,
+                                    IsInterpolationEvent<tmpl::_1>>>(
               event, [&]<typename EventType>(EventType* const derived_event) {
                 // One profiling region per type of event, named without its
                 // template arguments
@@ -387,6 +467,9 @@ struct RegisterWithObservers {
  *   `DgElementArray`, except those the patch observes on the device (see
  *   `Tags::ObserveOnDevice`) and `Events::ObserveTimeStep`, to which the
  *   patch contributes once for all its elements, since they share its step.
+ *   Interpolation events (`intrp::Events::InterpolateWithoutInterpComponent`)
+ *   run only on the elements that contain target points, with the target
+ *   points that the patch received (see `elements_with_points`).
  * - `Events::ChangeSlabSize` evaluates its step choosers on the DataBox of
  *   each element, and the patch contributes the requests of its elements to
  *   the reduction over the patches. `::Actions::ChangeSlabSize` changes the
@@ -448,7 +531,9 @@ struct RunEventsAndTriggers {
  * - `Events::Completion` stops the evolution of the patch.
  * - `ObserveFields` and `ObserveNorms` run on the DataBox of each element of
  *   the patch at the time of the trigger (see `Patch::make_element_box`), with
- *   the dense output. The observation value is the time.
+ *   the dense output, and interpolation events on those of the elements that
+ *   contain target points (see `RunEventsAndTriggers`). The observation value
+ *   is the time.
  * - Events that integrate tensors over the volume of the elements, e.g. the
  *   measurements of control systems
  *   (`control_system::measurements::VolumeIntegralsEvent`), are integrated

@@ -19,6 +19,7 @@ spectre_target_headers(
   ElementBoxItems.hpp
   ElementCacheItems.hpp
   ElementStatesKokkos.hpp
+  ElementsWithPoints.hpp
   EventActionsKokkos.hpp
   EventsOnElements.hpp
   GridToInertial.hpp
@@ -45,6 +46,7 @@ spectre_target_sources(
   DeviceComputeTagsKokkos.cpp
   DeviceObservationsKokkos.cpp
   DeviceOutboxesKokkos.cpp
+  ElementsWithPoints.cpp
   GridToInertial.cpp
   PatchElementsKokkos.cpp
   PatchTable.cpp
@@ -60,6 +62,7 @@ target_link_libraries(
   EventsAndTriggers
   Observer
   ErrorHandling
+  FunctionsOfTime
   Parallel
   Spectral
   Time

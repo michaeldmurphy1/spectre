@@ -458,8 +458,9 @@ read as the outboxes of the patches of their process
 (`evolution::patches::device_outbox`). The option
 `Patches.TreatAllPatchesAsRemote` sends these messages between all patches,
 which tests the exchange between processes in one process. DG patches exchange
-their faces with each other this way (`evolution::dg::dg_patch::DeviceFaceExchange`) and
-with FD patches (the ghost cells of the FD elements, and the ghost variables
+their faces with each other this way
+(`evolution::dg::dg_patch::DeviceFaceExchange`) and with FD patches (the ghost
+cells of the FD elements, and the ghost variables
 and packaged data of the DG elements, see
 `grmhd::GhValenciaDivClean::dg_patch::FdNeighborFaces`), as well as across
 non-conforming interfaces, e.g. between cubes and filled cylinders (the data
@@ -538,6 +539,15 @@ which replaces the events' compute tags for it. Computing it per element
 dominated the cost of an `ObserveNorms` (~0.21 ms per element on a GH200
 node).
 
+Interpolation events (`intrp::Events::InterpolateWithoutInterpComponent`,
+e.g. the `BondiSachsInterpolation` of the CCE worldtube) run the same way, but
+only on the elements that contain target points, since the others don't send
+anything (`evolution::patches::elements_with_points`, which decides as the
+event does on each element). The interpolation targets send their points to
+the patches as to elements (`intrp::Tags::PointInfo` in the DataBox of the
+patch), and the events of the elements get them from there. The targets and
+their output are those of the host.
+
 Dense events (`EventsAndDenseTriggers`) run the same way, at the times of the
 triggers within a step
 (`evolution::patches::Actions::RunEventsAndDenseTriggers`, between the time
@@ -548,9 +558,9 @@ dense output of the time stepper (`TimeSteppers::dense_update_u_on_device`)
 into scratch data, without changing its state, and fixes and recovers them as
 the host does after dense output (`Patch::dense_output()`). The DataBoxes of
 the elements are then built at the time of the trigger from that data. Only
-`Events::Completion`, `dg::Events::ObserveFields` and `Events::ObserveNorms`
-are supported as dense events so far; others, e.g. the measurements of control
-systems, are an error.
+`Events::Completion`, `dg::Events::ObserveFields`, `Events::ObserveNorms`,
+interpolation events and the measurements of control systems are supported as
+dense events so far; others are an error.
 
 With `Patches: ObserveOnDevice: true` in the input file, patches observe the
 events they support on the device instead
@@ -651,10 +661,12 @@ GhValenciaDivClean), and blocks whose cells line up across block boundaries
 GhValenciaDivClean patches support the harmonic and damped harmonic gauges
 (see `gh::gauges::gauge_on_device`) and damping functions that are sums of
 Gaussians. Dense events are supported for `Completion`,
-`ObserveFields`, `ObserveNorms` and events that integrate over the volume of
-the elements, such as the BNS center-of-mass measurement of the control
+`ObserveFields`, `ObserveNorms`, interpolation events
+(`InterpolateWithoutInterpComponent`) and events that integrate over the volume
+of the elements, such as the BNS center-of-mass measurement of the control
 systems (`control_system::measurements::VolumeIntegralsEvent`), which patches
 evaluate on the device. With control systems, patches wait for the functions
 of time and switch the grid rotation like the elements. Patches don't
 support external boundary conditions, local time stepping, step size control
-by error estimates, interpolation or events at cleanup yet. Anything unsupported is an error.
+by error estimates, interpolation through the `Interpolator` component (e.g.
+horizon finding) or events at cleanup yet. Anything unsupported is an error.

@@ -1025,6 +1025,8 @@ struct GhValenciaDivCleanTemplateBase<
               Parallel::Phase::PostFailureCleanup,
               tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
                          Parallel::Actions::TerminatePhase>>>>>;
+  // The component whose elements interpolate to the interpolation targets
+  using interpolating_component = dg_element_array_component;
 
 #if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
   // All elements on the device in FD and DG patches, for the metavariables of
@@ -1056,6 +1058,12 @@ struct GhValenciaDivCleanTemplateBase<
                           derived_metavars, use_control_systems>>,
                   grmhd::GhValenciaDivClean::patches::Actions::InitializePatch<
                       ordered_list_of_primitive_recovery_schemes>,
+                  // The target points, which the patch receives as the
+                  // elements of the `dg_element_array_component` do and gives
+                  // to the interpolation events of its elements (see
+                  // `evolution::patches::Actions::RunEventsAndTriggers`)
+                  intrp::Actions::ElementInitInterpPoints<
+                      volume_dim, interpolation_target_tags>,
                   // As the elements of the `dg_element_array_component`, so
                   // that the patches have the measurements of the control
                   // systems among their dense triggers and contribute to them
@@ -1182,5 +1190,5 @@ struct BondiSachs : tt::ConformsTo<intrp::protocols::InterpolationTargetTag> {
   using compute_items_on_target = tmpl::list<>;
   template <typename Metavariables>
   using interpolating_component =
-      typename Metavariables::dg_element_array_component;
+      typename Metavariables::interpolating_component;
 };

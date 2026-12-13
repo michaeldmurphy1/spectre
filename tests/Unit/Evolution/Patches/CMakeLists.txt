@@ -4,6 +4,7 @@
 set(LIBRARY "Test_Patches")
 
 set(LIBRARY_SOURCES
+  Test_ElementsWithPoints.cpp
   Test_EventsOnElements.cpp
   Test_PatchTable.cpp
   Test_RunOnZerothElement.cpp

@@ -26,6 +26,11 @@ HostComparison:
       SkipColumns: [6, 7]  # Walltime
   # Whether to compare the volume data element by element
   Volume: True
+  # Other H5 files to compare dataset by dataset (glob patterns), relative to
+  # the largest value of each dataset, e.g. the worldtube data of
+  # `BondiSachsInterpolation`, whose Bondi-Sachs quantities are derived with
+  # radial derivatives and have values that are roundoff from cancellations
+  H5Files: [BondiSachsCceR*.h5]
   AbsoluteTolerance: 1e-14
   RelativeTolerance: 1e-12
 ```
@@ -34,6 +39,7 @@ The file names of the output come from the `Observers` options.
 """
 
 import argparse
+import glob
 import logging
 import os
 import re
@@ -133,7 +139,9 @@ class Comparison:
         # label)
         self.differences = []
 
-    def __call__(self, label, actual, expected, locate=None):
+    def __call__(
+        self, label, actual, expected, locate=None, relative_to_largest=False
+    ):
         if actual.shape != expected.shape:
             self.failures.append(
                 f"{label}: shape {actual.shape} != host {expected.shape}"
@@ -150,7 +158,12 @@ class Comparison:
                 label,
             )
         )
-        if np.allclose(actual, expected, atol=self.atol, rtol=self.rtol):
+        if relative_to_largest:
+            # Relative to the largest value instead of to each value, for data
+            # with values that are roundoff from cancellations
+            if np.max(difference) <= self.atol + self.rtol * scale:
+                return
+        elif np.allclose(actual, expected, atol=self.atol, rtol=self.rtol):
             return
         worst = np.unravel_index(
             np.argmax(difference - self.rtol * np.abs(expected)),
@@ -264,6 +277,53 @@ def compare_volume(comparison, patch_files, host_files):
             )
 
 
+def datasets(file):
+    """The float datasets of the H5 `file`, by path"""
+    result = {}
+    with h5py.File(file, "r") as h5:
+
+        def add(name, item):
+            if isinstance(item, h5py.Dataset) and item.dtype.kind == "f":
+                result[name] = item[()]
+
+        h5.visititems(add)
+    return result
+
+
+def compare_h5_files(comparison, patterns, patch_directory, host_directory):
+    """Compares all float datasets of the H5 files that match the glob
+    `patterns` in the run directories, relative to the largest value of each
+    dataset"""
+
+    def files(directory):
+        return sorted(
+            os.path.relpath(file, directory)
+            for pattern in patterns
+            for file in glob.glob(os.path.join(directory, pattern))
+        )
+
+    host_files = files(host_directory)
+    if not host_files or files(patch_directory) != host_files:
+        comparison.failures.append(
+            f"H5 files {patterns}: the patches wrote"
+            f" {files(patch_directory)} and the host {host_files}"
+        )
+        return
+    for file in host_files:
+        patch_data = datasets(os.path.join(patch_directory, file))
+        host_data = datasets(os.path.join(host_directory, file))
+        if sorted(patch_data) != sorted(host_data):
+            comparison.failures.append(f"{file}: different datasets")
+            continue
+        for name, host_values in host_data.items():
+            comparison(
+                f"{file}/{name}",
+                patch_data[name],
+                host_values,
+                relative_to_largest=True,
+            )
+
+
 def compare_with_host(
     input_file,
     bin_directory,
@@ -346,6 +406,13 @@ def compare_with_host(
             comparison,
             volume_files(patch_directory),
             volume_files(host_directory),
+        )
+    if "H5Files" in host_comparison:
+        compare_h5_files(
+            comparison,
+            host_comparison["H5Files"],
+            patch_directory,
+            host_directory,
         )
     comparison.report()
     if comparison.failures:

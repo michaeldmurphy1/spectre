@@ -28,28 +28,17 @@ HostComparison:
     EventsRunAtCleanup:
       ObservationValue: -1000.0
       Events:
-    InterpolationTargets:
-      BondiSachsInterpolation:
-        LMax: 16
-        Radius: [1]
-        Center: [0, 0, 0]
-        AngularOrdering: Cce
-    Cce:
-      BondiSachsOutputFilePrefix: BondiSachs
-    Interpolator:
-      Verbosity: Silent
     Evolution:
       LtsStepChoosers:
       VariableOrderAlgorithm:
         GoalOrder: 3
-    ResourceInfo:
-      Singletons: Auto
   Reductions:
   - Subfile: Norms.dat
   - Subfile: DenseNorms.dat
   - Subfile: TimeSteps.dat
     SkipColumns: [6, 7]
   Volume: true
+  H5Files: [BondiSachsCceR*.h5]
   AbsoluteTolerance: 1e-14
   RelativeTolerance: 1e-12
 
@@ -57,6 +46,7 @@ HostComparison:
 
 ResourceInfo:
   AvoidGlobalProc0: false
+  Singletons: Auto
 
 Evolution:
   InitialTime: 0.0
@@ -250,6 +240,7 @@ EventsAndTriggersAtSlabs:
           SubfileName: TimeSteps
           PrintTimeToTerminal: False
           ObservePerCore: False
+      - BondiSachsInterpolation
       - ObserveNorms:
           SubfileName: Norms
           BlocksToObserve: All
@@ -316,6 +307,7 @@ EventsAndDenseTriggers:
         Specified:
           Values: [0.015]
     Events:
+      - BondiSachsInterpolation
       - ObserveNorms:
           SubfileName: DenseNorms
           BlocksToObserve: All
@@ -334,6 +326,19 @@ Patches:
   Partitions: Auto
   ObserveOnDevice: true
   TreatAllPatchesAsRemote: false
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 8
+    Radius: [2.2, 3.0]
+    Center: [0.0, 0.0, 0.0]
+    AngularOrdering: Cce
+
+Cce:
+  BondiSachsOutputFilePrefix: BondiSachs
+
+Interpolator:
+  Verbosity: Silent
 
 Observers:
   VolumeFileName: "GhMhdTovStarDgPatchesShellsVolume"

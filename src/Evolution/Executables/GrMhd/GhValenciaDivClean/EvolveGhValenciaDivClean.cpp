@@ -18,7 +18,7 @@
 #if defined(USE_PATCHES) and USE_PATCHES
 using metavariables =
     EvolutionMetavarsWithPatches<USE_CONTROL_SYSTEMS,
-                                 USE_PARAMETRIZED_DELEPTONIZATION>;
+                                 USE_PARAMETRIZED_DELEPTONIZATION, BondiSachs>;
 #else
 using metavariables =
     EvolutionMetavars<USE_CONTROL_SYSTEMS, USE_PARAMETRIZED_DELEPTONIZATION,

@@ -83,9 +83,10 @@ extern template void gh::constraint_energy(
     double four_index_constraint_multiplier);
 
 namespace {
+// The metavariables of the executable (see EvolveGhValenciaDivClean.cpp)
 using metavariables =
     EvolutionMetavarsWithPatches<USE_CONTROL_SYSTEMS,
-                                 USE_PARAMETRIZED_DELEPTONIZATION>;
+                                 USE_PARAMETRIZED_DELEPTONIZATION, BondiSachs>;
 using sources =
     typename metavariables::base::patch_tag::type::device_observable_sources;
 }  // namespace

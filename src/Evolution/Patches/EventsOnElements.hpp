@@ -18,6 +18,7 @@
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/EventsAndTriggers.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Trigger.hpp"
+#include "ParallelAlgorithms/Interpolation/Events/InterpolateWithoutInterpComponent.hpp"
 #include "Time/ChangeSlabSize/Event.hpp"
 #include "Time/Triggers/OnSubsteps.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -48,6 +49,9 @@ template <size_t Dim, typename Fields, typename NonTensorComputeTags>
 struct RunsOnElements<
     ::Events::ErrorIfDataTooBig<Dim, Fields, NonTensorComputeTags>>
     : std::true_type {};
+template <size_t Dim, typename InterpolationTargetTag, typename SourceVarTags>
+struct RunsOnElements<intrp::Events::InterpolateWithoutInterpComponent<
+    Dim, InterpolationTargetTag, SourceVarTags>> : std::true_type {};
 /// \endcond
 
 /// The events that the elements of a patch run at the times of dense
@@ -65,6 +69,9 @@ template <typename Fields, typename NonTensorComputeTags,
 struct RunsDenseOnElements<::Events::ObserveNorms<
     Fields, NonTensorComputeTags, ArraySectionIdTag, OptionName>>
     : std::true_type {};
+template <size_t Dim, typename InterpolationTargetTag, typename SourceVarTags>
+struct RunsDenseOnElements<intrp::Events::InterpolateWithoutInterpComponent<
+    Dim, InterpolationTargetTag, SourceVarTags>> : std::true_type {};
 /// \endcond
 
 /// The events of the executable that the elements of a patch run (see
@@ -90,6 +97,25 @@ template <typename Metavariables>
 using observe_norms_events = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     IsObserveNorms<tmpl::_1>>;
+
+/// Whether `T` is an `intrp::Events::InterpolateWithoutInterpComponent`,
+/// which patches run on only the elements that contain target points (see
+/// `elements_with_points`)
+template <typename T>
+struct IsInterpolationEvent : std::false_type {};
+/// \cond
+template <size_t Dim, typename InterpolationTargetTag, typename SourceVarTags>
+struct IsInterpolationEvent<intrp::Events::InterpolateWithoutInterpComponent<
+    Dim, InterpolationTargetTag, SourceVarTags>> : std::true_type {
+  using target_tag = InterpolationTargetTag;
+};
+/// \endcond
+
+/// The interpolation events of the executable (see `IsInterpolationEvent`)
+template <typename Metavariables>
+using interpolation_events = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    IsInterpolationEvent<tmpl::_1>>;
 
 /// Whether `T` is an `Events::ObserveTimeStep`
 template <typename T>
@@ -188,6 +214,14 @@ template <typename Metavariables>
 bool is_observe_time_step(const Event& event) {
   return EventsOnElements_detail::is_one_of<
       observe_time_step_events<Metavariables>>(event);
+}
+
+/// Whether the `event` is an interpolation event (see
+/// `interpolation_events`)
+template <typename Metavariables>
+bool is_interpolation_event(const Event& event) {
+  return EventsOnElements_detail::is_one_of<
+      interpolation_events<Metavariables>>(event);
 }
 
 /// Whether the elements of a patch run the `event` (see `RunsOnElements`)

@@ -37,7 +37,7 @@ enum class ElementVariables {
 /*!
  * \brief Calls `function(element_id, box)` with the DataBox of each element of
  * the patch in `PatchTag` (see `Patch::with_element_box`) at the time in the
- * DataBox of the patch.
+ * DataBox of the patch, or of only the elements in the `slots` of the patch.
  *
  * \details The `variables_source` of the elements is copied from the device,
  * once for all elements. `ElementVariables::WithoutValues` is enough for
@@ -49,6 +49,7 @@ template <typename PatchTag, typename DbTagsList, typename Metavariables,
 void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
                           Parallel::GlobalCache<Metavariables>& cache,
                           const ElementVariables variables_source,
+                          const std::optional<std::vector<size_t>>& slots,
                           const Function& function) {
   constexpr size_t dim = Metavariables::volume_dim;
   const Kokkos::Profiling::ScopedRegion region{"patches::element_boxes"};
@@ -83,7 +84,9 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
     });
   }
   const auto& element_ids = patch.patch_elements().element_ids();
-  for (size_t slot = 0; slot < element_ids.size(); ++slot) {
+  for (size_t i = 0;
+       i < (slots.has_value() ? slots->size() : element_ids.size()); ++i) {
+    const size_t slot = slots.has_value() ? (*slots)[i] : i;
     std::optional<Kokkos::Profiling::ScopedRegion> make_box_region{
         "patches::element_boxes::make_box"};
     patch.with_element_box(cache, domain, slot, db::get<::Tags::Time>(box),
@@ -94,6 +97,18 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
                              function(element_ids[slot], element_box);
                            });
   }
+}
+
+/// Calls `function(element_id, box)` with the DataBox of each element of the
+/// patch in `PatchTag` (see the overload with `slots`)
+template <typename PatchTag, typename DbTagsList, typename Metavariables,
+          typename Function>
+void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
+                          Parallel::GlobalCache<Metavariables>& cache,
+                          const ElementVariables variables_source,
+                          const Function& function) {
+  for_each_element_box<PatchTag>(box_ptr, cache, variables_source, std::nullopt,
+                                 function);
 }
 }  // namespace evolution::patches
 #endif  // SPECTRE_KOKKOS

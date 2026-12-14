@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "DataStructures/Index.hpp"
+#include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/DirectionMap.hpp"
 #include "Domain/Structure/DirectionalIdMap.hpp"
@@ -41,11 +42,9 @@ namespace evolution::dg::subcell::fd_patch {
  * elements from.
  *
  * \details The ghost variables are split into consecutive parts, each of which
- * is read from its own unpadded batch (with the layout of a
- * `PatchVariables`): the `number_of_variables` variables of a part are the
- * variables `first_variable, ...` of a batch with `variables_per_element`
- * variables, so variable `v` of the part of element `e` starts at
- * `(e * variables_per_element + first_variable + v) * number_of_cells`. E.g.
+ * is read from its own unpadded batch (a `PatchVariables` with the `layout`):
+ * the `number_of_variables` variables of a part are the variables
+ * `first_variable, ...` of a batch with `variables_per_element` variables. E.g.
  * ghost variables that are also evolved variables can be read from the
  * evolved variables without copying them into a batch of the ghost variables
  * first. In the padded view and in the ghost data sent to and received from
@@ -61,6 +60,7 @@ struct GhostVariablesPart {
   size_t variables_per_element;
   size_t first_variable = 0;
   bool fill_interior = true;
+  PatchLayout layout = default_patch_layout();
 };
 
 /*!
@@ -150,8 +150,8 @@ class GhostZones {
   /// `elements` are the elements of the `patch` and
   /// `fd_to_neighbor_fd_interpolants` their interpolants, in slot order. The
   /// ghost variables are read in `parts` (see `GhostVariablesPart`), or all
-  /// `number_of_variables` from one batch. The transfers are copied to the
-  /// device on `exec`.
+  /// `number_of_variables` from one batch with the `layout`. The transfers are
+  /// copied to the device on `exec`.
   GhostZones(const Kokkos::DefaultExecutionSpace& exec,
              const std::vector<Element<Dim>>& elements,
              const std::vector<
@@ -167,7 +167,8 @@ class GhostZones {
                  DirectionalIdMap<Dim, std::optional<intrp::Irregular<Dim>>>>&
                  fd_to_neighbor_fd_interpolants,
              const evolution::patches::PatchTable<Dim>& patch_table,
-             size_t patch, size_t ghost_width, size_t number_of_variables);
+             size_t patch, size_t ghost_width, size_t number_of_variables,
+             PatchLayout layout = default_patch_layout());
   /// @}
 
   /// The number of cells of each element in each dimension
@@ -250,6 +251,8 @@ class GhostZones {
   // Where the variables of `part` of the element in `slot` start in the batch
   // of the part
   size_t source_offset(size_t part, size_t slot) const;
+  // The strides of the batch of a part
+  PatchVariables_detail::Strides source_strides(size_t part) const;
 
   // Checks the sizes of the batches of the parts
   void check_ghost_variables(

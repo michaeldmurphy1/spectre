@@ -30,8 +30,8 @@ double value(const size_t i, const size_t component, const size_t e,
 template <typename TagsList>
 PatchVariables<TagsList> make_batch(const size_t number_of_elements,
                                     const double offset) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host{number_of_points,
-                                                   number_of_elements};
+  PatchVariables<TagsList, Kokkos::HostSpace> host{
+      number_of_points, number_of_elements, PatchLayout::ElementMajor};
   const auto& view = host.view();
   for (size_t e = 0; e < view.extent(2); ++e) {
     for (size_t c = 0; c < view.extent(1); ++c) {
@@ -76,19 +76,13 @@ void test_saved_batches() {
   exec.fence();
   saved.restore(exec, make_not_null(&all), make_not_null(&vector));
   exec.fence();
-  check_values(
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, all.view()), 3,
-      0, 0.0);
-  check_values(
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, vector.view()),
-      2, 0, 0.5);
+  check_values(create_host_copy(all).view(), 3, 0, 0.0);
+  check_values(create_host_copy(vector).view(), 2, 0, 0.5);
   // They can be restored again
   Kokkos::deep_copy(exec, all.view(), 1.0);
   saved.restore(exec, make_not_null(&all), make_not_null(&vector));
   exec.fence();
-  check_values(
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, all.view()), 3,
-      0, 0.0);
+  check_values(create_host_copy(all).view(), 3, 0, 0.0);
   saved.discard();
 }
 }  // namespace

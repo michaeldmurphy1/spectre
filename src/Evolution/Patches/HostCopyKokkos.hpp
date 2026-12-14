@@ -21,11 +21,14 @@ namespace evolution::patches {
  * \details The host memory is allocated at the first copy and kept for later
  * copies, so a patch whose events never read its variables doesn't hold it,
  * and the copies of later observations don't allocate. It is pinned, so that
- * the copy from the device is asynchronous. The source batch may hold more
- * variables than `TagsList`, e.g. all spacetime variables at the cell centers
- * of which the element boxes only hold some. These are gathered on the device
- * first, into a device buffer that is also kept, so that each copy to the
- * host is a single transfer.
+ * the copy from the device is asynchronous. The host copy has the
+ * `PatchLayout::ElementMajor` layout, so that host `Variables` can refer to
+ * the data of each element (see `set_data_ref_to_element`). The source batch
+ * may have another layout, or hold more variables than `TagsList`, e.g. all
+ * spacetime variables at the cell centers of which the element boxes only hold
+ * some. Then the data is reordered or gathered on the device first, into a
+ * device buffer that is also kept, so that each copy to the host is a single
+ * transfer.
  *
  * \note The copy holds all `TagsList` of all elements, as the DataBox of an
  * element on the host does. Events often read only a few of them, e.g. one
@@ -60,16 +63,24 @@ class HostCopy {
     const size_t number_of_elements = source.number_of_elements();
     if (host_.number_of_grid_points() != number_of_grid_points or
         host_.number_of_elements() != number_of_elements) {
-      host_ = HostBatch{exec, number_of_grid_points, number_of_elements};
+      host_ = HostBatch{exec, number_of_grid_points, number_of_elements,
+                        PatchLayout::ElementMajor};
     }
     if constexpr (std::is_same_v<TagsList, SourceTagsList>) {
-      deep_copy(exec, make_not_null(&host_), source);
-    } else {
-      if (gathered_.number_of_grid_points() != number_of_grid_points or
-          gathered_.number_of_elements() != number_of_elements) {
-        gathered_ = PatchVariables<TagsList>{exec, number_of_grid_points,
-                                             number_of_elements};
+      if (source.layout() == PatchLayout::ElementMajor) {
+        deep_copy(exec, make_not_null(&host_), source);
+        return host_;
       }
+    }
+    if (gathered_.number_of_grid_points() != number_of_grid_points or
+        gathered_.number_of_elements() != number_of_elements) {
+      gathered_ = PatchVariables<TagsList>{exec, number_of_grid_points,
+                                           number_of_elements,
+                                           PatchLayout::ElementMajor};
+    }
+    if constexpr (std::is_same_v<TagsList, SourceTagsList>) {
+      deep_copy(exec, make_not_null(&gathered_), source);
+    } else {
       tmpl::for_each<TagsList>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
         const auto& from = get<::Tags::PatchView<Tag>>(source);
         const auto& to = get<::Tags::PatchView<Tag>>(gathered_);
@@ -77,8 +88,8 @@ class HostCopy {
           Kokkos::deep_copy(exec, to[component], from[component]);
         }
       });
-      deep_copy(exec, make_not_null(&host_), gathered_);
     }
+    deep_copy(exec, make_not_null(&host_), gathered_);
     return host_;
   }
 

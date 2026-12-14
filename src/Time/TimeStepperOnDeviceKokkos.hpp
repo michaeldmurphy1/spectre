@@ -25,34 +25,51 @@
 #ifdef SPECTRE_KOKKOS
 namespace TimeSteppers {
 namespace TimeStepperOnDevice_detail {
-// The data of the batch as history data, which has the same layout
+// All data of the batch as the history data of a single element. The history
+// only combines the data of its records point by point, so it doesn't depend
+// on the layout of the batch, and the padding of the layout holds zeros.
 template <typename TagsList>
 HistoryBatchView<> as_history_batch(const PatchVariables<TagsList>& batch) {
-  const size_t number_of_values =
-      batch.number_of_grid_points() *
-      PatchVariables<TagsList>::number_of_independent_components;
   return HistoryBatchView<>(
       batch.view().data(),
-      Kokkos::LayoutStride(number_of_values, 1, batch.number_of_elements(),
-                           number_of_values));
+      Kokkos::LayoutStride(batch.span(), 1, 1, batch.span()));
 }
 
 template <typename TagsList>
 void check_sizes(const DeviceHistory<>& history,
                  const PatchVariables<TagsList>& batch) {
-  ASSERT(
-      history.number_of_values() ==
-              batch.number_of_grid_points() *
-                  PatchVariables<TagsList>::number_of_independent_components and
-          history.number_of_elements() == batch.number_of_elements(),
-      "The history holds "
-          << history.number_of_values() << " values of "
-          << history.number_of_elements() << " elements, but the batch has "
-          << batch.number_of_grid_points() *
-                 PatchVariables<TagsList>::number_of_independent_components
-          << " values of " << batch.number_of_elements() << " elements.");
+  ASSERT(history.number_of_values() == batch.span() and
+             history.number_of_elements() == 1,
+         "The history holds " << history.number_of_values() << " values of "
+                              << history.number_of_elements()
+                              << " elements, but the batch spans "
+                              << batch.span()
+                              << " values (see `history_for_batches`).");
 }
 }  // namespace TimeStepperOnDevice_detail
+
+/*!
+ * \ingroup TimeSteppersGroup
+ * \brief The number of values of a `DeviceHistory` of the batches of
+ * `number_of_elements` elements with `number_of_grid_points` grid points each
+ * and the components of `TagsList`, in the `layout`.
+ *
+ * \details The history holds all data of each batch (its `span()`) as the
+ * data of a single element (see `DeviceHistory`), so it doesn't depend on the
+ * layout of the batches. All batches whose data the history records or
+ * updates must have the same shape and layout. With a single element, the
+ * error estimates of `update_u_on_device` are those of the whole batch.
+ */
+template <typename TagsList>
+size_t history_values_of_batches(
+    const size_t number_of_grid_points, const size_t number_of_elements,
+    const PatchLayout layout = default_patch_layout()) {
+  return PatchVariables_detail::strides(
+             layout, number_of_grid_points,
+             PatchVariables<TagsList>::number_of_independent_components,
+             number_of_elements)
+      .span;
+}
 
 /*!
  * \ingroup TimeSteppersGroup
@@ -81,8 +98,9 @@ void record_on_device(const Kokkos::DefaultExecutionSpace& exec,
 /*!
  * \ingroup TimeSteppersGroup
  * \brief The derivative of a `record` of a `DeviceHistory` (see
- * `DeviceHistory::insert`) as a batch of the variables `DtVarsTags`, so that
- * the time derivative can be computed in place.
+ * `DeviceHistory::insert`) as a batch of the variables `DtVarsTags` with the
+ * shape and layout of the batch `vars`, so that the time derivative can be
+ * computed in place.
  *
  * \details This avoids the copy of the derivative in `record_on_device`: insert
  * the record, compute the time derivative into the returned batch and copy the
@@ -90,25 +108,23 @@ void record_on_device(const Kokkos::DefaultExecutionSpace& exec,
  * history without owning it. It is valid until the history next grows, i.e.
  * at most until the next `DeviceHistory::insert`.
  */
-template <typename DtVarsTags>
+template <typename DtVarsTags, typename VarsTags>
 PatchVariables<DtVarsTags> derivative_batch(
     const DeviceHistory<>::RecordView& record,
-    const size_t number_of_grid_points) {
-  constexpr size_t number_of_components =
-      PatchVariables<DtVarsTags>::number_of_independent_components;
+    const PatchVariables<VarsTags>& vars) {
+  static_assert(PatchVariables<DtVarsTags>::number_of_independent_components ==
+                    PatchVariables<VarsTags>::number_of_independent_components,
+                "The derivatives must have the components of the variables.");
   const auto& derivative = record.derivative;
-  ASSERT(derivative.extent(0) == number_of_grid_points * number_of_components,
-         "The record holds " << derivative.extent(0)
-                             << " values per element, but the batch has "
-                             << number_of_grid_points * number_of_components);
-  // The data of the elements are contiguous, as in a batch
-  ASSERT(derivative.stride(0) == 1 and
-             derivative.stride(1) == derivative.extent(0),
-         "The derivative of the record isn't contiguous");
-  return PatchVariables<DtVarsTags>{
-      typename PatchVariables<DtVarsTags>::storage_type{
-          derivative.data(), number_of_grid_points, number_of_components,
-          derivative.extent(1)}};
+  ASSERT(derivative.extent(0) == vars.span() and derivative.extent(1) == 1 and
+             derivative.stride(0) == 1,
+         "The record holds "
+             << derivative.extent(0) << " values of " << derivative.extent(1)
+             << " elements, but the variables span " << vars.span()
+             << " values.");
+  return PatchVariables<DtVarsTags>{derivative.data(),
+                                    vars.number_of_grid_points(),
+                                    vars.number_of_elements(), vars.layout()};
 }
 
 /*!
@@ -143,7 +159,10 @@ void record_value_on_device(const Kokkos::DefaultExecutionSpace& exec,
  * As in `UpdateU`, nothing is done on a step that is unused in the self-start
  * procedure, and the `errors` of each element hold the error estimates of the
  * current and the previous step (if `error_estimates_enabled`). The `history`
- * must hold the data of the elements of the batch (see `DeviceHistory`).
+ * must hold the data of the batch (see `history_values_of_batches`), so the
+ * estimate of each element is that of the whole batch, i.e. the largest of its
+ * elements, which is what the step of the elements, shared with global time
+ * stepping, depends on.
  *
  * The update is written to `vars` on the device in `exec`. With error
  * estimates, this waits for `exec` to complete, since the estimates are needed
@@ -191,8 +210,10 @@ void update_u_on_device(
       time_stepper.step_coefficients(history->times(), time_step, tolerances),
       tolerances, history->step_coefficients_parameters());
   errors->resize(vars->number_of_elements());
-  for (size_t e = 0; e < new_errors.size(); ++e) {
-    const auto& new_error = new_errors[e];
+  // The history holds the batch as a single element (see
+  // `history_values_of_batches`), so its estimate is that of all elements
+  for (size_t e = 0; e < vars->number_of_elements(); ++e) {
+    const auto& new_error = new_errors[new_errors.size() == 1 ? 0 : e];
     auto& element_errors = (*errors)[e];
     if (new_error.has_value()) {
       // Save the previous error if there was one, but not if this is a retry

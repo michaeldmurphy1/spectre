@@ -68,7 +68,8 @@ PackagedDataFromDg<Dim>::PackagedDataFromDg(
     const evolution::patches::PatchTable<Dim>& patch_table, const size_t patch,
     const size_t number_of_packaged_components,
     const size_t number_of_dg_components,
-    const size_t variables_to_offset_in_dg_grid)
+    const size_t variables_to_offset_in_dg_grid,
+    const PatchLayout packaged_data_layout)
     : number_of_packaged_components_(number_of_packaged_components) {
   const auto& element_ids = patch_table.element_ids(patch);
   if (elements.size() != element_ids.size()) {
@@ -103,8 +104,10 @@ PackagedDataFromDg<Dim>::PackagedDataFromDg(
   Index<Dim> face_extents = subcell_extents;
   ++face_extents[0];
   const size_t number_of_face_points = face_extents.product();
-  packaged_data_size_ = Dim * number_of_elements *
-                        number_of_packaged_components * number_of_face_points;
+  const auto packaged_strides = PatchVariables_detail::strides(
+      packaged_data_layout, number_of_face_points,
+      number_of_packaged_components, Dim * number_of_elements);
+  packaged_data_size_ = packaged_strides.span;
 
   // The projection in each dimension, stored once for each side
   std::array<std::optional<size_t>, Dim> lower_projections{};
@@ -165,9 +168,8 @@ PackagedDataFromDg<Dim>::PackagedDataFromDg(
       transfers.add_matrix(
           face.data_offset +
               variables_to_offset_in_dg_grid * number_of_dg_face_points,
-          number_of_dg_face_points,
-          face_set * number_of_packaged_components * number_of_face_points,
-          number_of_face_points, projection.value(),
+          number_of_dg_face_points, face_set * packaged_strides.element,
+          packaged_strides.component, projection.value(),
           ::fd::device::slab_points(extents_with_faces, dimension, face_index,
                                     face_index + 1));
       received_data_size_ += face.data_size;

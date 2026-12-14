@@ -80,7 +80,8 @@ void test_packaged_data_from_dg(const gsl::not_null<std::mt19937*> generator) {
       fd_patch_index,
       number_of_packaged_components,
       number_of_dg_components,
-      offset};
+      offset,
+      PatchLayout::ElementMajor};
   // Each element has two DG neighbors
   const auto& faces = packaged_data_from_dg.faces();
   REQUIRE(faces.size() == 8);

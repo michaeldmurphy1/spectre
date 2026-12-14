@@ -187,7 +187,7 @@ class FdNeighborFaces {
   /// in `face_directions()[face]` on `exec`
   void scatter_exterior(
       const Kokkos::DefaultExecutionSpace& exec, size_t face,
-      const Kokkos::View<double***, Kokkos::LayoutLeft>& exterior) const;
+      const Kokkos::View<double***, Kokkos::LayoutStride>& exterior) const;
 
   /// ERRORs if the fix to the atmosphere failed in the last `reconstruct()`.
   /// Only valid after the device finished it.

@@ -177,8 +177,8 @@ struct ScaledBoundaryTerms {
   }
 };
 
-// A `VolumeView` of `count` entries of a batch starting at `first`, with the
-// points of each entry laid out with `extents`
+// A strided `VolumeView` of `count` entries of a batch starting at `first`,
+// with the points of each entry laid out with `extents`
 template <typename View>
 View entries_as_volume_view(const auto& storage, const size_t first,
                             const size_t count, const Index<3>& extents) {
@@ -187,12 +187,13 @@ View entries_as_volume_view(const auto& storage, const size_t first,
   ASSERT(
       points == extents.product(),
       "The batch has " << points << " points but the extents are " << extents);
-  // The entries are contiguous since the storage is `LayoutLeft`
-  return View(
-      Kokkos::subview(storage, Kokkos::ALL(), Kokkos::ALL(),
-                      Kokkos::pair<size_t, size_t>(first, first + count))
-          .data(),
-      count, components, extents[2], extents[1], extents[0]);
+  ASSERT(storage.stride(0) == 1,
+         "The grid points of a component of an entry must be contiguous");
+  return View(storage.data() + first * storage.stride(2),
+              Kokkos::LayoutStride(count, storage.stride(2), components,
+                                   storage.stride(1), extents[2],
+                                   extents[1] * extents[0], extents[1],
+                                   extents[0], extents[0], 1));
 }
 
 template <typename... Tags>
@@ -279,13 +280,9 @@ void TimeDerivativeOnDevice<Correction>::apply(
         equation_of_state, fix_to_atmosphere,
         &normalization_inverse_spatial_metric, &use_hydro_speeds_scratch_);
   }
-  packaged_data_from_dg.apply(
-      exec,
-      Kokkos::View<double*>(lower_packaged_data_.view().data(),
-                            lower_packaged_data_.view().span()),
-      Kokkos::View<double*>(upper_packaged_data_.view().data(),
-                            upper_packaged_data_.view().span()),
-      received_mortar_data);
+  packaged_data_from_dg.apply(exec, lower_packaged_data_.span_view(),
+                              upper_packaged_data_.span_view(),
+                              received_mortar_data);
 
   // 3. Boundary corrections, with the upper side as the interior, scaled by
   // the normalization of the normal and the inverse Jacobian, in one kernel
@@ -349,13 +346,13 @@ void TimeDerivativeOnDevice<Correction>::apply(
       },
       div_mesh_velocity);
 
-  std::array<::fd::device::ConstVolumeView, 3> corrections{};
+  std::array<::fd::device::ConstStridedVolumeView, 3> corrections{};
   for (size_t d = 0; d < 3; ++d) {
     Index<3> face_extents = subcell_extents_;
     ++face_extents[d];
     gsl::at(corrections, d) =
         TimeDerivativeOnDevice_detail::entries_as_volume_view<
-            ::fd::device::ConstVolumeView>(boundary_corrections_.view(),
+            ::fd::device::ConstStridedVolumeView>(boundary_corrections_.view(),
                                            d * number_of_elements_,
                                            number_of_elements_, face_extents);
   }
@@ -365,7 +362,8 @@ void TimeDerivativeOnDevice<Correction>::apply(
                                                      dt_tags_on_device>();
   const ::fd::device::StridedVolumeView dt_volume = Kokkos::subview(
       TimeDerivativeOnDevice_detail::entries_as_volume_view<
-          ::fd::device::VolumeView>(dt_vars->view(), 0, number_of_elements_,
+          ::fd::device::StridedVolumeView>(dt_vars->view(), 0,
+                                           number_of_elements_,
                                     subcell_extents_),
       Kokkos::ALL(),
       Kokkos::make_pair(
@@ -376,7 +374,7 @@ void TimeDerivativeOnDevice<Correction>::apply(
   ::fd::device::add_cartesian_flux_divergence<3>(
       exec, dt_volume, corrections,
       TimeDerivativeOnDevice_detail::entries_as_volume_view<
-          ::fd::device::ConstVolumeView>(cell_geometry.view(), 0,
+          ::fd::device::ConstStridedVolumeView>(cell_geometry.view(), 0,
                                          number_of_elements_, subcell_extents_),
       one_over_delta_xi_, subcell_extents_);
 }

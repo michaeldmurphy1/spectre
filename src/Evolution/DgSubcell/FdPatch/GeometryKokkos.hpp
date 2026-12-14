@@ -167,7 +167,9 @@ struct LogicalToGrid {
   PatchVariables<::domain::logical_to_grid_geometry_tags<3>> dg_points{};
   /// The same geometry at the cell centers on the host, as the subcell compute
   /// tags of an element compute it, so the DataBoxes of the elements for
-  /// events don't have to compute it again (see `make_element_box`)
+  /// events don't have to compute it again (see `make_element_box`). It has
+  /// the `PatchLayout::ElementMajor` layout, so that host `Variables` can refer
+  /// to the data of each element.
   PatchVariables<host_logical_to_grid_cell_tags, Kokkos::HostSpace>
       host_cells{};
   /// The grid coordinates of the corners of all elements on the host, e.g. to

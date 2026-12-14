@@ -83,7 +83,7 @@ using HostBatchView =
  */
 void scatter_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
     const HostBatchView& source, const Kokkos::View<const size_t*>& slots);
 
 /// @{
@@ -93,13 +93,13 @@ void scatter_elements(
 /// the scatter adds the `source` to the `destination`.
 void gather_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots);
 void scatter_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots, bool add = false);
 /// @}
 
@@ -107,7 +107,7 @@ void scatter_device_elements(
 /// element) to zero, enqueued on `exec`
 void zero_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& batch,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& batch,
     const Kokkos::View<const size_t*>& slots);
 
 /*!

@@ -34,7 +34,7 @@ void test(const gsl::not_null<std::mt19937*> generator, const bool enable) {
   std::uniform_real_distribution<> velocity(-0.5, 0.5);
   std::vector<Variables<primitive_tags>> elements{};
   PatchVariables<primitive_tags, Kokkos::HostSpace> host_batch{
-      number_of_points, number_of_elements};
+      number_of_points, number_of_elements, PatchLayout::ElementMajor};
   for (size_t e = 0; e < number_of_elements; ++e) {
     Variables<primitive_tags> element{number_of_points};
     fill_with_random_values(make_not_null(&element), generator,

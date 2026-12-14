@@ -109,7 +109,8 @@ void test_inertial_geometry() {
   using ResultTags = domain::inertial_geometry_tags<3, WithMeshVelocity>;
   const Kokkos::DefaultExecutionSpace exec{};
   PatchVariables<InputTags, Kokkos::HostSpace> host_input{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 2};
+      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 2,
+      PatchLayout::ElementMajor};
   for (size_t e = 0; e < 2; ++e) {
     Variables<InputTags> element{};
     set_data_ref_to_element(make_not_null(&element), host_input, e);
@@ -131,7 +132,8 @@ void test_inertial_geometry() {
   domain::inertial_geometry_on_device<WithMeshVelocity>(
       exec, make_not_null(&result), input, maps);
   PatchVariables<ResultTags, Kokkos::HostSpace> host_result{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 2};
+      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 2,
+      PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_result), result);
   exec.fence();
 

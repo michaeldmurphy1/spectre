@@ -511,7 +511,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
   }
   const PatchVariables<patches::initial_data_tags, Kokkos::HostSpace>
       host_batch{Kokkos::DefaultHostExecutionSpace{}, number_of_points,
-                 number_of_elements};
+                 number_of_elements, PatchLayout::ElementMajor};
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<patches::initial_data_tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, slot);
@@ -910,7 +910,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   fixing_.reset_statuses(exec);
   const auto record = history->insert(exec, time_step_id, true);
   dt_variables_ = TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-      record, number_of_grid_points());
+      record, *evolved_variables);
   auto& dt_variables = dt_variables_;
   deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
 
@@ -1144,8 +1144,10 @@ TimeSteppers::DeviceHistory<>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_history(
     const TimeStepper& time_stepper) const {
   return patch_elements_.initial_history(
-      time_stepper, number_of_grid_points() *
-                        EvolvedVariables::number_of_independent_components);
+      time_stepper,
+      TimeSteppers::history_values_of_batches<
+          typename EvolvedVariables::tags_list>(
+          number_of_grid_points(), patch_elements_.number_of_elements()));
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

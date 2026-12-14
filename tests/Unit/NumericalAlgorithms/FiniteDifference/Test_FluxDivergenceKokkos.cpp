@@ -84,7 +84,7 @@ void test(const gsl::not_null<std::mt19937*> generator) {
 
   const VolumeView device_dt_vars =
       to_device(dt_vars, number_of_variables, extents);
-  std::array<::fd::device::ConstVolumeView, Dim> device_corrections{};
+  std::array<::fd::device::ConstStridedVolumeView, Dim> device_corrections{};
   for (size_t d = 0; d < Dim; ++d) {
     gsl::at(device_corrections, d) = to_device(
         gsl::at(corrections, d), number_of_variables, gsl::at(face_extents, d));

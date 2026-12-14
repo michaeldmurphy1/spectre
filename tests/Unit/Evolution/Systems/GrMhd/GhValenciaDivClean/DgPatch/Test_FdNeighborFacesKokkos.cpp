@@ -92,7 +92,7 @@ template <typename Tags>
 PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                const Variables<Tags>& vars) {
   const PatchVariables<Tags, Kokkos::HostSpace> host{
-      vars.number_of_grid_points(), 1};
+      vars.number_of_grid_points(), 1, PatchLayout::ElementMajor};
   Variables<Tags> element{};
   set_data_ref_to_element(make_not_null(&element), host, 0);
   element = vars;
@@ -106,7 +106,8 @@ template <typename Tags>
 Variables<Tags> to_host(const Kokkos::DefaultExecutionSpace& exec,
                         const PatchVariables<Tags>& batch) {
   PatchVariables<Tags, Kokkos::HostSpace> host{batch.number_of_grid_points(),
-                                               batch.number_of_elements()};
+                                               batch.number_of_elements(),
+                                               PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host), batch);
   exec.fence();
   Variables<Tags> element{};

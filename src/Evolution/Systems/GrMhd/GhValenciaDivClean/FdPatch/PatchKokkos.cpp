@@ -232,7 +232,7 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
   }
   const PatchVariables<patches::initial_data_tags, Kokkos::HostSpace>
       host_batch{Kokkos::DefaultHostExecutionSpace{}, number_of_cells,
-                 number_of_elements};
+                 number_of_elements, PatchLayout::ElementMajor};
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<patches::initial_data_tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, slot);
@@ -462,7 +462,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   const auto& elements = this->patch_elements();
   const auto record = history->insert(exec, time_step_id, true);
   dt_variables_ = TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-      record, elements.subcell_mesh().number_of_grid_points());
+      record, *evolved_variables);
   using MeshVelocity = gh::TimeDerivativeOnDevice::MeshVelocity;
   std::optional<typename ::Tags::PatchView<MeshVelocity>::type> mesh_velocity{};
   if (elements.mesh_is_moving()) {

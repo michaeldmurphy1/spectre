@@ -442,10 +442,18 @@ and `update_variables()` (a substep, with dense output in between),
 ## Batching
 
 The data of a patch stays on the device and is *batched*: each quantity of all
-elements of the patch is one allocation, laid out element by element (see
-`PatchVariables`). Every operation on the elements is one kernel over the
-whole batch, e.g. `apply_pointwise_on_device`, instead of one kernel per
-element. Ghost zones between the elements of a patch are filled on the device
+elements of the patch is one allocation (see `PatchVariables`), laid out element
+by element (`PatchLayout::ElementMajor`). Kernels index the data by grid point,
+tensor component and element, so they don't depend on the layout. Only host
+code that works on one element at a time through a `Variables` that refers to
+the element's data, e.g. the DataBoxes of the elements for events, needs the
+data of each element contiguous; it reads or writes host buffers with the
+`PatchLayout::ElementMajor` layout, which `deep_copy` reorders on the device if
+needed. The environment variable `SPECTRE_PATCH_LAYOUT=Flat` lays out the
+device data like a `Variables` whose grid points are those of all elements,
+e.g. to compare the performance of the layouts. Every operation on the
+elements is one kernel over the whole batch, e.g. `apply_pointwise_on_device`,
+instead of one kernel per element. Ghost zones between the elements of a patch are filled on the device
 without leaving it. Patches exchange the data of the faces between their
 elements in device memory too: each patch writes it into *outboxes*
 (`evolution::patches::DeviceOutbox`), two buffers that it alternates between

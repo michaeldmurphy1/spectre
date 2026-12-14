@@ -220,8 +220,7 @@ TimeSteppers::DeviceHistory<> PatchElements::initial_history(
           },
           time_stepper.order()) -
       time_stepper.number_of_past_steps();
-  return TimeSteppers::DeviceHistory<>{starting_order, number_of_values,
-                                       number_of_elements()};
+  return TimeSteppers::DeviceHistory<>{starting_order, number_of_values, 1};
 }
 }  // namespace evolution::patches
 #endif  // SPECTRE_KOKKOS

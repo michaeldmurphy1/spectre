@@ -50,8 +50,8 @@ void test_gammas(const gsl::not_null<std::mt19937*> generator,
                  const std::array<const DampingFunction*, 3>& damping_functions,
                  const double time, const FunctionsOfTime& functions_of_time) {
   std::uniform_real_distribution<> coordinate_distribution(-20.0, 20.0);
-  PatchVariables<tags, Kokkos::HostSpace> host_batch{number_of_points,
-                                                     number_of_elements};
+  PatchVariables<tags, Kokkos::HostSpace> host_batch{
+      number_of_points, number_of_elements, PatchLayout::ElementMajor};
   std::vector<tnsr::I<DataVector, 3, Frame::Grid>> coordinates{};
   for (size_t e = 0; e < number_of_elements; ++e) {
     coordinates.push_back(

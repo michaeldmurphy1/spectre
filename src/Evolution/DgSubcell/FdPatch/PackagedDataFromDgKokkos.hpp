@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "NumericalAlgorithms/FiniteDifference/TransfersKokkos.hpp"
@@ -36,7 +37,8 @@ namespace evolution::dg::subcell::fd_patch {
  *
  * The packaged data of each side is a batch of `3 * number_of_elements` (in
  * 3d) face sets, ordered by direction and then element, as computed by
- * `grmhd::ValenciaDivClean::BoundaryCorrections::package_data_on_device`.
+ * `grmhd::ValenciaDivClean::BoundaryCorrections::package_data_on_device`, in
+ * the `PatchLayout` given to the constructor.
  *
  * The received data of all faces is in one buffer, laid out as described by
  * `Face`. The DG neighbor may send more components than the subcells use (e.g.
@@ -74,14 +76,16 @@ class PackagedDataFromDg {
   PackagedDataFromDg() = default;
 
   /// `elements` are the elements of the `patch` in slot order. The DG
-  /// neighbors send `number_of_dg_components` components. The transfers are
-  /// copied to the device on `exec`.
+  /// neighbors send `number_of_dg_components` components. The packaged data
+  /// batches have the `packaged_data_layout`. The transfers are copied to the
+  /// device on `exec`.
   PackagedDataFromDg(const Kokkos::DefaultExecutionSpace& exec,
                      const std::vector<Element<Dim>>& elements,
                      const evolution::patches::PatchTable<Dim>& patch_table,
                      size_t patch, size_t number_of_packaged_components,
                      size_t number_of_dg_components,
-                     size_t variables_to_offset_in_dg_grid);
+                     size_t variables_to_offset_in_dg_grid,
+                     PatchLayout packaged_data_layout = default_patch_layout());
 
   /// The faces that border DG elements, ordered by slot and then direction
   const std::vector<Face>& faces() const { return faces_; }
@@ -90,9 +94,10 @@ class PackagedDataFromDg {
   size_t received_data_size() const { return received_data_size_; }
 
   /// Overwrite the packaged data of the `faces()` in the storage of the
-  /// `lower_packaged_data` and `upper_packaged_data` batches with the projected
-  /// `received_data`. Enqueued on `exec`. Does nothing if there are no
-  /// `faces()`, also for a default-constructed object.
+  /// `lower_packaged_data` and `upper_packaged_data` batches (all their data,
+  /// see `PatchVariables::span_view()`) with the projected `received_data`.
+  /// Enqueued on `exec`. Does nothing if there are no `faces()`, also for a
+  /// default-constructed object.
   void apply(const Kokkos::DefaultExecutionSpace& exec,
              const Kokkos::View<double*>& lower_packaged_data,
              const Kokkos::View<double*>& upper_packaged_data,

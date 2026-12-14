@@ -181,7 +181,7 @@ SplitVolumeView variable_range(const SplitVolumeView& volume_vars,
 
 template <size_t Dim>
 StridedVolumeView batch_volume_view(
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& storage,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& storage,
     const size_t first, const size_t count, const Index<Dim>& volume_extents) {
   const size_t number_of_points = storage.extent(0);
   const size_t number_of_components = storage.extent(1);
@@ -193,14 +193,16 @@ StridedVolumeView batch_volume_view(
          "The components [" << first << ", " << first + count
                             << ") aren't in the batch of "
                             << number_of_components << " components");
+  ASSERT(storage.stride(0) == 1,
+         "The grid points of a component of an element must be contiguous");
   const auto extents = extents_3d(volume_extents);
   return StridedVolumeView(
       // The first point of component `first` of element 0
       Kokkos::subview(storage, Kokkos::ALL(), first, Kokkos::ALL()).data(),
-      Kokkos::LayoutStride(
-          storage.extent(2), number_of_components * number_of_points, count,
-          number_of_points, extents[2], extents[1] * extents[0], extents[1],
-          extents[0], extents[0], 1));
+      Kokkos::LayoutStride(storage.extent(2), storage.stride(2), count,
+                           storage.stride(1), extents[2],
+                           extents[1] * extents[0], extents[1], extents[0],
+                           extents[0], 1));
 }
 
 namespace detail {
@@ -248,7 +250,7 @@ BatchPoints::BatchPoints(const size_t number_of_elements,
       const ConstStridedVolumeView& padded_vars,                               \
       const Index<DIM(data)>& volume_extents);                                 \
   template StridedVolumeView batch_volume_view(                                \
-      const Kokkos::View<double***, Kokkos::LayoutLeft>& storage,              \
+      const Kokkos::View<double***, Kokkos::LayoutStride>& storage,            \
       size_t first, size_t count, const Index<DIM(data)>& volume_extents);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))

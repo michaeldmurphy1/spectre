@@ -263,8 +263,12 @@ class DeviceHistory {
     static_assert(
         Kokkos::SpaceAccessibility<ExecutionSpace, MemorySpace>::accessible);
     while (capacity() < number_of_slots) {
-      slots_.emplace_back(Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                                             "DeviceHistory"),
+      // Initialized with zeros, since a record may not write all values of a
+      // slot, e.g. the padding between the components of a `PatchVariables`
+      // whose derivative is computed in place (see
+      // `TimeSteppers::derivative_batch`), which the time stepper still
+      // combines. Slots are only allocated in the first steps.
+      slots_.emplace_back(Kokkos::view_alloc(exec, "DeviceHistory"),
                           slot_size());
     }
   }

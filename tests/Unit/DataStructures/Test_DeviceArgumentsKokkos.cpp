@@ -75,8 +75,7 @@ void test_batch() {
         }
         set_at_index(make_not_null(&result_batch), result_i, i, e);
       });
-  const auto host_results =
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, results.view());
+  const auto host_results = create_host_copy(results).view();
   for (size_t e = 0; e < num_elements; ++e) {
     for (size_t d = 0; d < 3; ++d) {
       for (size_t i = 0; i < num_points; ++i) {

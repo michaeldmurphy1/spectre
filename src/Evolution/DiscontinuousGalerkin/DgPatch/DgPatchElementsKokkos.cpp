@@ -347,7 +347,7 @@ DgPatchElements::DgPatchElements(
 
 void scatter_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
     const HostBatchView& source, const Kokkos::View<const size_t*>& slots) {
   ASSERT(destination.extent(0) == source.extent(0) and
              destination.extent(1) == source.extent(1) and
@@ -470,8 +470,8 @@ void DgPatchElements::gather_exterior(
 
 void gather_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots) {
   ASSERT(destination.extent(0) == source.extent(0) and
              destination.extent(1) == source.extent(1) and
@@ -490,8 +490,8 @@ void gather_device_elements(
 
 void scatter_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& destination,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& source,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots, const bool add) {
   ASSERT(destination.extent(0) == source.extent(0) and
              destination.extent(1) == source.extent(1) and
@@ -513,7 +513,7 @@ void scatter_device_elements(
 
 void zero_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& batch,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& batch,
     const Kokkos::View<const size_t*>& slots) {
   Kokkos::parallel_for(
       "evolution::dg::dg_patch::zero_device_elements",

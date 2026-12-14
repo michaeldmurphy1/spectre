@@ -142,10 +142,11 @@ class PatchElements {
   /// A description of the element in `slot` for error messages
   std::string element_description(size_t slot) const;
 
-  /// The time stepper history of the elements for `number_of_values` evolved
-  /// values per element, empty and at the starting order of the
-  /// `time_stepper`, as `Initialization::TimeStepperHistory` sets it up for an
-  /// element
+  /// The time stepper history of the elements for batches of evolved
+  /// variables of `number_of_values` values (see
+  /// `TimeSteppers::history_values_of_batches`), empty and at the starting
+  /// order of the `time_stepper`, as `Initialization::TimeStepperHistory` sets
+  /// it up for an element
   TimeSteppers::DeviceHistory<> initial_history(const TimeStepper& time_stepper,
                                                 size_t number_of_values) const;
 

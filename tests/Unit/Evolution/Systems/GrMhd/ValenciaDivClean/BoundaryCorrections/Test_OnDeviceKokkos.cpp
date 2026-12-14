@@ -102,8 +102,8 @@ Variables<face_tags> random_face(const gsl::not_null<std::mt19937*> generator,
 template <typename TagsList>
 PatchVariables<TagsList> to_device(
     const std::vector<Variables<TagsList>>& elements) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{num_points,
-                                                         elements.size()};
+  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      num_points, elements.size(), PatchLayout::ElementMajor};
   for (size_t e = 0; e < elements.size(); ++e) {
     Variables<TagsList> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -120,7 +120,7 @@ template <typename TagsList>
 std::vector<Variables<TagsList>> to_host(
     const PatchVariables<TagsList>& batch) {
   PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
-      num_points, batch.number_of_elements()};
+      num_points, batch.number_of_elements(), PatchLayout::ElementMajor};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();

@@ -49,11 +49,12 @@ struct PatchView : db::PrefixTag {
  *   then those of the second, and so on, i.e. the layout of a `Variables`
  *   whose grid points are those of all elements. Each component starts at a
  *   multiple of 128 bytes, and the distance between components is never a
- *   large power of two (see `PatchVariables_detail::strides`).
+ *   large power of two (see `PatchVariables_detail::strides`). This is the
+ *   layout of the data that kernels work on.
  * - `ElementMajor`: the data of each element in the layout of a `Variables`,
- *   one element after the other, so that a `Variables` can refer to the data
- *   of an element (see `set_data_ref_to_element`), e.g. in host buffers that
- *   host code reads or writes element by element.
+ *   one element after the other, so that a host `Variables` can refer to the
+ *   data of an element (see `set_data_ref_to_element`). This is the layout
+ *   of host buffers that host code reads or writes element by element.
  */
 enum class PatchLayout { Flat, ElementMajor };
 
@@ -63,18 +64,18 @@ inline std::ostream& operator<<(std::ostream& os, const PatchLayout layout) {
 
 /*!
  * \brief The layout of a `PatchVariables` that is allocated without one:
- * `PatchLayout::ElementMajor`, or the layout in the environment variable
+ * `PatchLayout::Flat`, or the layout in the environment variable
  * `SPECTRE_PATCH_LAYOUT` (`Flat` or `ElementMajor`), e.g. to compare the
  * performance of the layouts.
  */
 inline PatchLayout default_patch_layout() {
   static const PatchLayout layout = []() {
     const char* const value = std::getenv("SPECTRE_PATCH_LAYOUT");
-    if (value == nullptr or std::string{value} == "ElementMajor") {
-      return PatchLayout::ElementMajor;
-    }
-    if (std::string{value} == "Flat") {
+    if (value == nullptr or std::string{value} == "Flat") {
       return PatchLayout::Flat;
+    }
+    if (std::string{value} == "ElementMajor") {
+      return PatchLayout::ElementMajor;
     }
     ERROR("The environment variable SPECTRE_PATCH_LAYOUT is '"
           << value << "', but must be 'Flat' or 'ElementMajor'.");

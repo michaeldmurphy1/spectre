@@ -49,8 +49,8 @@ const auto& batch_view(const Batch& batch) {
 void test(const gsl::not_null<std::mt19937*> generator) {
   const DataVector used_for_size(number_of_points);
   std::vector<tnsr::aa<DataVector, 3>> spacetime_metrics{};
-  PatchVariables<face_tags, Kokkos::HostSpace> host_batch{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<face_tags, Kokkos::HostSpace> host_batch{
+      number_of_points, number_of_elements};
   // The other tags must be left unchanged
   const Variables<face_tags> initial_values{number_of_points, -1.0};
   for (size_t e = 0; e < number_of_elements; ++e) {

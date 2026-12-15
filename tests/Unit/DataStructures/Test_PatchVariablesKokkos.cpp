@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <type_traits>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
@@ -30,7 +31,32 @@ constexpr size_t num_components = 4;
 
 constexpr size_t num_points = 5;
 constexpr size_t num_elements = 3;
-constexpr std::array layouts{PatchLayout::Flat, PatchLayout::ElementMajor};
+template <PatchLayout Layout,
+          typename Space = Kokkos::DefaultExecutionSpace::memory_space>
+using Patch = PatchVariablesWithLayout<tags, Space, Layout>;
+
+// Calls `function` with `std::integral_constant`s of both layouts
+template <typename Function>
+void for_each_layout(const Function& function) {
+  function(std::integral_constant<PatchLayout, PatchLayout::Flat>{});
+  function(std::integral_constant<PatchLayout, PatchLayout::ElementMajor>{});
+}
+
+// The element-by-element accessors only exist for the layouts that support
+// them
+template <typename T>
+concept HasVariables = requires(const T& patch) { patch.variables(); };
+template <typename T>
+concept HasElements = requires(const T& patch) { patch.element(0); };
+static_assert(HasVariables<PatchVariables<tags>>);
+static_assert(not HasElements<PatchVariables<tags>>);
+static_assert(HasElements<ElementMajorPatchVariables<tags>>);
+static_assert(not HasVariables<ElementMajorPatchVariables<tags>>);
+static_assert(std::is_same_v<PatchVariables<tags>,
+                             Patch<PatchLayout::Flat>>);
+static_assert(
+    std::is_same_v<ElementMajorPatchVariables<tags>,
+                   Patch<PatchLayout::ElementMajor, Kokkos::HostSpace>>);
 
 // A unique value for every grid point, tensor component and element
 KOKKOS_INLINE_FUNCTION double value(const size_t i, const size_t component,
@@ -39,7 +65,8 @@ KOKKOS_INLINE_FUNCTION double value(const size_t i, const size_t component,
 }
 
 // Fill the patch on the device through the patch views of the tensors
-void fill_on_device(const PatchVariables<tags>& patch) {
+template <PatchLayout Layout>
+void fill_on_device(const Patch<Layout>& patch) {
   const auto& scalar = get(get<Tags::PatchView<ScalarTag>>(patch));
   const auto& vector = get<Tags::PatchView<VectorTag>>(patch);
   const auto& vector_x = get<0>(vector);
@@ -58,8 +85,8 @@ void fill_on_device(const PatchVariables<tags>& patch) {
   Kokkos::fence();
 }
 
-template <typename Space>
-void check_values(const PatchVariables<tags, Space>& patch) {
+template <typename Space, PatchLayout Layout>
+void check_values(const PatchVariablesWithLayout<tags, Space, Layout>& patch) {
   const auto host = create_host_copy(patch);
   for (size_t e = 0; e < num_elements; ++e) {
     for (size_t component = 0; component < num_components; ++component) {
@@ -73,18 +100,19 @@ void check_values(const PatchVariables<tags, Space>& patch) {
 void test_layouts() {
   CHECK(get_output(PatchLayout::Flat) == "Flat");
   CHECK(get_output(PatchLayout::ElementMajor) == "ElementMajor");
-  for (const PatchLayout layout : layouts) {
+  for_each_layout([](const auto layout_v) {
+    constexpr PatchLayout layout = decltype(layout_v)::value;
     CAPTURE(layout);
-    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    const Patch<layout> patch{num_points, num_elements};
     CHECK(patch.number_of_grid_points() == num_points);
     CHECK(patch.number_of_elements() == num_elements);
-    CHECK(patch.layout() == layout);
+    static_assert(Patch<layout>::layout() == layout);
     const auto strides = patch.strides();
     CHECK(patch.view().stride(0) == 1);
     CHECK(patch.view().stride(1) == strides.component);
     CHECK(patch.view().stride(2) == strides.element);
     CHECK(patch.span_view().extent(0) == patch.span());
-    if (layout == PatchLayout::ElementMajor) {
+    if constexpr (layout == PatchLayout::ElementMajor) {
       CHECK(strides.component == num_points);
       CHECK(strides.element == num_points * num_components);
       CHECK(patch.span() == num_points * num_components * num_elements);
@@ -116,11 +144,11 @@ void test_layouts() {
     }
 
     // A patch that refers to the data of another
-    const PatchVariables<tags> reference{patch.view().data(), num_points,
-                                         num_elements, layout};
+    const Patch<layout> reference{patch.view().data(), num_points,
+                                  num_elements};
     CHECK(reference.view().data() == patch.view().data());
     check_values(reference);
-  }
+  });
   // A large flat patch whose components would be a power of two apart
   const size_t large_points = 4096;
   const auto large_strides = PatchVariables_detail::strides(
@@ -137,11 +165,11 @@ void test_layouts() {
 // NaNs with `SPECTRE_NAN_INIT`, with and without an execution space instance
 void test_initialization() {
   const Kokkos::DefaultExecutionSpace exec{};
-  for (const PatchLayout layout : layouts) {
+  for_each_layout([&exec](const auto layout_v) {
+    constexpr PatchLayout layout = decltype(layout_v)::value;
     CAPTURE(layout);
-    const PatchVariables<tags> with_exec{exec, num_points, num_elements,
-                                         layout};
-    const PatchVariables<tags> without_exec{num_points, num_elements, layout};
+    const Patch<layout> with_exec{exec, num_points, num_elements};
+    const Patch<layout> without_exec{num_points, num_elements};
     exec.fence();
     const ScopedFpeState disable_fpes(false);
     for (const auto* patch : {&with_exec, &without_exec}) {
@@ -163,45 +191,47 @@ void test_initialization() {
 #endif  // SPECTRE_NAN_INIT
       }
     }
-  }
+  });
 }
 
 // Copies between all layouts and memory spaces
 void test_deep_copy() {
   const Kokkos::DefaultExecutionSpace exec{};
-  for (const PatchLayout source_layout : layouts) {
-    for (const PatchLayout destination_layout : layouts) {
+  for_each_layout([&exec](const auto source_layout_v) {
+    for_each_layout([&exec](const auto destination_layout_v) {
+      constexpr PatchLayout source_layout = decltype(source_layout_v)::value;
+      constexpr PatchLayout destination_layout =
+          decltype(destination_layout_v)::value;
       CAPTURE(source_layout);
       CAPTURE(destination_layout);
-      const PatchVariables<tags> source{num_points, num_elements,
-                                        source_layout};
+      const Patch<source_layout> source{num_points, num_elements};
       fill_on_device(source);
-      PatchVariables<tags> device_copy{num_points, num_elements,
-                                       destination_layout};
+      Patch<destination_layout> device_copy{num_points, num_elements};
       deep_copy(exec, make_not_null(&device_copy), source);
       exec.fence();
       check_values(device_copy);
-      PatchVariables<tags, Kokkos::HostSpace> host_copy{
-          num_points, num_elements, destination_layout};
+      Patch<destination_layout, Kokkos::HostSpace> host_copy{num_points,
+                                                             num_elements};
       deep_copy(exec, make_not_null(&host_copy), source);
       exec.fence();
       check_values(host_copy);
-      PatchVariables<tags> back_on_device{num_points, num_elements,
-                                          source_layout};
+      Patch<source_layout> back_on_device{num_points, num_elements};
       deep_copy(exec, make_not_null(&back_on_device), host_copy);
       exec.fence();
       check_values(back_on_device);
-      CHECK(create_host_copy(source, destination_layout).layout() ==
-            destination_layout);
-    }
-  }
+      static_assert(
+          decltype(create_host_copy<destination_layout>(source))::layout() ==
+          destination_layout);
+    });
+  });
 }
 
 // A single grid point of a patch in device memory is copied to the host
 void test_extract_point_to_host() {
-  for (const PatchLayout layout : layouts) {
+  for_each_layout([](const auto layout_v) {
+    constexpr PatchLayout layout = decltype(layout_v)::value;
     CAPTURE(layout);
-    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    const Patch<layout> patch{num_points, num_elements};
     fill_on_device(patch);
     const Kokkos::DefaultExecutionSpace exec{};
     for (size_t e = 0; e < num_elements; ++e) {
@@ -218,13 +248,12 @@ void test_extract_point_to_host() {
         }
       }
     }
-  }
+  });
 }
 
 // Host code fills the elements of an element-major host patch one at a time
 void test_host_elements() {
-  const PatchVariables<tags, Kokkos::HostSpace> host_patch{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  const ElementMajorPatchVariables<tags> host_patch{num_points, num_elements};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<tags> host_element{};
     set_data_ref_to_element(make_not_null(&host_element), host_patch, e);
@@ -246,24 +275,12 @@ void test_host_elements() {
   exec.fence();
   check_values(device_patch);
 
-#ifdef SPECTRE_DEBUG
-  const PatchVariables<tags, Kokkos::HostSpace> flat_host_patch{
-      num_points, num_elements, PatchLayout::Flat};
-  Variables<tags> host_element{};
-  CHECK_THROWS_WITH(
-      set_data_ref_to_element(make_not_null(&host_element), flat_host_patch, 0),
-      Catch::Matchers::ContainsSubstring(
-          "can only refer to an element of a patch with the ElementMajor"));
-  CHECK_THROWS_WITH(flat_host_patch.element(0),
-                    Catch::Matchers::ContainsSubstring(
-                        "Only the elements of a patch with the ElementMajor"));
-#endif  // SPECTRE_DEBUG
 }
 
 // The data of a flat patch as a `Variables` whose grid points are those of all
 // elements, which shares the memory of the patch
 void test_variables() {
-  const PatchVariables<tags> patch{num_points, num_elements, PatchLayout::Flat};
+  const PatchVariables<tags> patch{num_points, num_elements};
   fill_on_device(patch);
   auto vars = patch.variables();
   CHECK(vars.number_of_grid_points() == num_points * num_elements);
@@ -298,31 +315,24 @@ void test_variables() {
     }
   }
   CHECK(PatchVariables<tags>{}.variables().number_of_grid_points() == 0);
-#ifdef SPECTRE_DEBUG
-  CHECK_THROWS_WITH(
-      (PatchVariables<tags>{num_points, num_elements, PatchLayout::ElementMajor}
-           .variables()),
-      Catch::Matchers::ContainsSubstring(
-          "Only the data of a patch with the Flat layout is a Variables"));
-#endif  // SPECTRE_DEBUG
 }
 
 // Serialization copies the data through the host into new memory
 void test_serialization() {
-  for (const PatchLayout layout : layouts) {
+  for_each_layout([](const auto layout_v) {
+    constexpr PatchLayout layout = decltype(layout_v)::value;
     CAPTURE(layout);
-    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    const Patch<layout> patch{num_points, num_elements};
     fill_on_device(patch);
     const auto deserialized = serialize_and_deserialize(patch);
     CHECK(deserialized.number_of_grid_points() == num_points);
     CHECK(deserialized.number_of_elements() == num_elements);
-    CHECK(deserialized.layout() == layout);
     CHECK(deserialized.view().data() != patch.view().data());
     check_values(deserialized);
     // The views of the tensors refer to the new memory
     CHECK(get(get<Tags::PatchView<ScalarTag>>(deserialized)).data() ==
           deserialized.view().data());
-  }
+  });
   const auto empty = serialize_and_deserialize(PatchVariables<tags>{});
   CHECK(empty.number_of_elements() == 0);
 }

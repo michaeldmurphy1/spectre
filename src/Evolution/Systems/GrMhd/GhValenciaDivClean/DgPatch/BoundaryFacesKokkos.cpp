@@ -182,16 +182,13 @@ BoundaryFaces::BoundaryFaces(
     const size_t faces_in_direction = in_direction.faces.size();
     // The host applies the boundary conditions face by face, so the data of
     // each face is contiguous
-    inputs_[face] = PatchVariables<input_tags, PinnedSpace>{
-        exec, number_of_face_points, faces_in_direction,
-        PatchLayout::ElementMajor};
-    exterior_[face] = PatchVariables<packaged_data_tags, PinnedSpace>{
-        exec, number_of_face_points, faces_in_direction,
-        PatchLayout::ElementMajor};
+    inputs_[face] = ElementMajorPatchVariables<input_tags, PinnedSpace>{
+        exec, number_of_face_points, faces_in_direction};
+    exterior_[face] = ElementMajorPatchVariables<packaged_data_tags, PinnedSpace>{
+        exec, number_of_face_points, faces_in_direction};
     dt_corrections_[face] =
-        PatchVariables<subcell::dt_tags_on_device, PinnedSpace>{
-            exec, number_of_face_points, faces_in_direction,
-            PatchLayout::ElementMajor};
+        ElementMajorPatchVariables<subcell::dt_tags_on_device, PinnedSpace>{
+            exec, number_of_face_points, faces_in_direction};
   }
 }
 

@@ -153,8 +153,8 @@ struct DummyEvolutionMetaVars {
 template <typename Tags, typename HostVars>
 PatchVariables<Tags> to_device_batch(const Kokkos::DefaultExecutionSpace& exec,
                                      const HostVars& host_vars) {
-  PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      host_vars.number_of_grid_points(), 1, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<Tags, Kokkos::HostSpace> host_batch{
+      host_vars.number_of_grid_points(), 1};
   Variables<Tags> element{};
   set_data_ref_to_element(make_not_null(&element), host_batch, 0);
   element.assign_subset(host_vars);
@@ -167,9 +167,8 @@ PatchVariables<Tags> to_device_batch(const Kokkos::DefaultExecutionSpace& exec,
 template <typename Tags>
 Variables<Tags> to_host(const Kokkos::DefaultExecutionSpace& exec,
                         const PatchVariables<Tags>& batch) {
-  PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      batch.number_of_grid_points(), batch.number_of_elements(),
-      PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<Tags, Kokkos::HostSpace> host_batch{
+      batch.number_of_grid_points(), batch.number_of_elements()};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();
   Variables<Tags> element{};
@@ -632,13 +631,11 @@ void test(const gsl::not_null<std::mt19937*> generator,
       cell_div_mesh_velocity{exec, number_of_cells, 1};
   if (expansion_velocity.has_value()) {
     // The same mesh velocity on the faces as on the host
-    PatchVariables<fd_patch::inertial_face_tags, Kokkos::HostSpace>
-        host_face_geometry{face_geometry.number_of_grid_points(), 3,
-                           PatchLayout::ElementMajor};
+    ElementMajorPatchVariables<fd_patch::inertial_face_tags, Kokkos::HostSpace>
+        host_face_geometry{face_geometry.number_of_grid_points(), 3};
     deep_copy(exec, make_not_null(&host_face_geometry), face_geometry);
-    PatchVariables<fd_patch::logical_to_grid_face_tags, Kokkos::HostSpace>
-        host_logical_to_grid{face_geometry.number_of_grid_points(), 3,
-                             PatchLayout::ElementMajor};
+    ElementMajorPatchVariables<fd_patch::logical_to_grid_face_tags, Kokkos::HostSpace>
+        host_logical_to_grid{face_geometry.number_of_grid_points(), 3};
     deep_copy(exec, make_not_null(&host_logical_to_grid),
               logical_to_grid.faces);
     exec.fence();
@@ -658,9 +655,9 @@ void test(const gsl::not_null<std::mt19937*> generator,
     deep_copy(exec, make_not_null(&face_geometry), host_face_geometry);
     Kokkos::deep_copy(exec, div_mesh_velocity, 3.0 * *expansion_velocity);
     // At the cells, projected from the DG grid as on the host
-    const PatchVariables<tmpl::list<fd_patch::Tags::CellDivMeshVelocity>,
+    const ElementMajorPatchVariables<tmpl::list<fd_patch::Tags::CellDivMeshVelocity>,
                          Kokkos::HostSpace>
-        host_cell_div{number_of_cells, 1, PatchLayout::ElementMajor};
+        host_cell_div{number_of_cells, 1};
     const DataVector projected_div = evolution::dg::subcell::fd::project(
         get(*div_dg_mesh_velocity), dg_mesh, subcell_mesh.extents(),
         Spectral::Parity::Even);

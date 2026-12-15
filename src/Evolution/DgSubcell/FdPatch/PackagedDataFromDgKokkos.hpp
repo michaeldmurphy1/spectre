@@ -85,7 +85,7 @@ class PackagedDataFromDg {
                      size_t patch, size_t number_of_packaged_components,
                      size_t number_of_dg_components,
                      size_t variables_to_offset_in_dg_grid,
-                     PatchLayout packaged_data_layout = default_patch_layout());
+                     PatchLayout packaged_data_layout = PatchLayout::Flat);
 
   /// The faces that border DG elements, ordered by slot and then direction
   const std::vector<Face>& faces() const { return faces_; }

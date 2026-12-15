@@ -169,8 +169,8 @@ void test_same_as_time_derivative(
   const size_t number_of_points = 20;
   const size_t number_of_elements = 3;
   std::vector<Variables<argument_tags>> element_arguments{};
-  PatchVariables<argument_tags, Kokkos::HostSpace> host_arguments{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<argument_tags, Kokkos::HostSpace> host_arguments{
+      number_of_points, number_of_elements};
   for (size_t e = 0; e < number_of_elements; ++e) {
     element_arguments.push_back(make_arguments(generator, number_of_points));
     Variables<argument_tags> element{};
@@ -188,8 +188,8 @@ void test_same_as_time_derivative(
     apply_on_device(make_not_null(&time_derivative), exec, results, arguments,
                     moving_mesh, gauge);
   }
-  PatchVariables<return_tags, Kokkos::HostSpace> host_results{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<return_tags, Kokkos::HostSpace> host_results{
+      number_of_points, number_of_elements};
   deep_copy(exec, make_not_null(&host_results), results);
   exec.fence();
 
@@ -207,8 +207,8 @@ void test_same_as_time_derivative(
   if (gauge.has_value()) {
     // The gauge source function and its derivative, e.g. for the boundary
     // conditions
-    PatchVariables<Device::gauge_cache_tags, Kokkos::HostSpace> host_gauge{
-        number_of_points, number_of_elements, PatchLayout::ElementMajor};
+    ElementMajorPatchVariables<Device::gauge_cache_tags, Kokkos::HostSpace> host_gauge{
+        number_of_points, number_of_elements};
     deep_copy(exec, make_not_null(&host_gauge), time_derivative.gauge_cache());
     exec.fence();
     for (size_t e = 0; e < number_of_elements; ++e) {
@@ -321,8 +321,8 @@ BenchmarkData make_benchmark_data(const BenchmarkSize& size) {
   MAKE_GENERATOR(generator);
   const auto element_arguments =
       make_arguments(make_not_null(&generator), size.number_of_points);
-  PatchVariables<argument_tags, Kokkos::HostSpace> host_element{
-      size.number_of_points, 1, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<argument_tags, Kokkos::HostSpace> host_element{
+      size.number_of_points, 1};
   Variables<argument_tags> host_view{};
   set_data_ref_to_element(make_not_null(&host_view), host_element, 0);
   host_view = element_arguments;

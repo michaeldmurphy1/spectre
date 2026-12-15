@@ -37,8 +37,8 @@ SPECTRE_TEST_CASE(
       tmpl::append<ComputeFluxes::return_tags, ComputeFluxes::argument_tags,
                    tmpl::list<hydro::Tags::Temperature<DataVector>>>;
   const size_t num_elements = 3;
-  PatchVariables<batch_tags, Kokkos::HostSpace> host_batch{
-      num_pts, num_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<batch_tags, Kokkos::HostSpace> host_batch{
+      num_pts, num_elements};
   std::array<Variables<batch_tags>, num_elements> expected{};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<batch_tags> element{};

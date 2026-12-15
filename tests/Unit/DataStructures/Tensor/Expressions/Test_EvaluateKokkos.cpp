@@ -199,8 +199,8 @@ struct Kernel {
 void test_at_point() {
   MAKE_GENERATOR(gen);
   std::uniform_real_distribution<double> dist{0.5, 1.5};
-  const PatchVariables<input_tags, Kokkos::HostSpace> host_inputs{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  const ElementMajorPatchVariables<input_tags, Kokkos::HostSpace> host_inputs{
+      num_points, num_elements};
   for (size_t c = 0; c < host_inputs.view().extent(1); ++c) {
     for (size_t e = 0; e < num_elements; ++e) {
       for (size_t i = 0; i < num_points; ++i) {
@@ -233,8 +233,8 @@ void test_at_point() {
           .result_spatial_batch = batch_view<ResultSpatialComponents>(results),
           .result_iaa_batch = batch_view<ResultIaa>(results),
           .result_ij_batch = batch_view<ResultiJ>(results)});
-  PatchVariables<result_tags, Kokkos::HostSpace> host_results_batch{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<result_tags, Kokkos::HostSpace> host_results_batch{
+      num_points, num_elements};
   deep_copy(exec, make_not_null(&host_results_batch), results);
   exec.fence();
 
@@ -269,8 +269,8 @@ void test_at_point() {
 
 #ifdef SPECTRE_DEBUG
 void test_out_of_bounds() {
-  const PatchVariables<tmpl::list<Lapse>, Kokkos::HostSpace> batch{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  const ElementMajorPatchVariables<tmpl::list<Lapse>, Kokkos::HostSpace> batch{
+      num_points, num_elements};
   CHECK_THROWS_WITH(tenex::at_point(batch_view<Lapse>(batch), num_points, 0),
                     Catch::Matchers::ContainsSubstring("is out of bounds"));
 }

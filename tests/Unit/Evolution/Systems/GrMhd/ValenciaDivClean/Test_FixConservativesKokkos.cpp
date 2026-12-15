@@ -44,10 +44,10 @@ struct DeviceBatch {
 DeviceBatch to_device(const std::vector<Variables<conservative_tags>>& cons,
                       const std::vector<Variables<metric_tags>>& metric) {
   const size_t num_points = cons.front().number_of_grid_points();
-  PatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
-      num_points, cons.size(), PatchLayout::ElementMajor};
-  PatchVariables<metric_tags, Kokkos::HostSpace> host_metric{
-      num_points, cons.size(), PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
+      num_points, cons.size()};
+  ElementMajorPatchVariables<metric_tags, Kokkos::HostSpace> host_metric{
+      num_points, cons.size()};
   for (size_t e = 0; e < cons.size(); ++e) {
     Variables<conservative_tags> element_cons{};
     set_data_ref_to_element(make_not_null(&element_cons), host_cons, e);
@@ -66,9 +66,8 @@ DeviceBatch to_device(const std::vector<Variables<conservative_tags>>& cons,
 
 Variables<conservative_tags> element_to_host(
     const PatchVariables<conservative_tags>& conservatives, const size_t e) {
-  PatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
-      conservatives.number_of_grid_points(), conservatives.number_of_elements(),
-      PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
+      conservatives.number_of_grid_points(), conservatives.number_of_elements()};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_cons), conservatives);
   exec.fence();

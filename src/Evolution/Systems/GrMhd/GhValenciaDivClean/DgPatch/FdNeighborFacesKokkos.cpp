@@ -579,7 +579,7 @@ FdNeighborFaces::FdNeighborFaces(
     // From the batch of the packaged data on the faces in the direction, one
     // block per component, into the outbox, where the face is contiguous
     const auto packaged_strides = PatchVariables_detail::strides(
-        default_patch_layout(), number_of_face_points,
+        PatchLayout::Flat, number_of_face_points,
         number_of_packaged_components, elements_.size());
     for (size_t component = 0; component < number_of_packaged_components;
          ++component) {
@@ -771,11 +771,6 @@ void FdNeighborFaces::gather(
     for (size_t face = 0; face < face_directions_.size(); ++face) {
       const auto& writes = in_direction_[face].packaged_writes;
       if (not writes.empty()) {
-        // The blocks are those of a batch with the default layout
-        ASSERT(packaged_data[face].layout() == default_patch_layout(),
-               "The packaged data has the layout "
-                   << packaged_data[face].layout() << " instead of "
-                   << default_patch_layout());
         writes.apply(exec, gsl::at(packaged_outbox_, buffer),
                      packaged_data[face].span_view());
       }

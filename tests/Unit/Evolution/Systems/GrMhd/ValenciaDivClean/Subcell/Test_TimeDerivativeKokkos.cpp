@@ -115,9 +115,8 @@ struct DummyEvolutionMetaVars {
 template <typename Tags, typename HostVars>
 PatchVariables<Tags> to_device_batch(const Kokkos::DefaultExecutionSpace& exec,
                                      const std::vector<HostVars>& host_vars) {
-  PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      host_vars.front().number_of_grid_points(), host_vars.size(),
-      PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<Tags, Kokkos::HostSpace> host_batch{
+      host_vars.front().number_of_grid_points(), host_vars.size()};
   for (size_t e = 0; e < host_vars.size(); ++e) {
     Variables<Tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -413,8 +412,8 @@ void test(const Correction& correction, const Reconstructor& recons) {
   face_status.copy_to_host(exec);
   exec.fence();
   CHECK_FALSE(face_status.failed());
-  PatchVariables<subcell::dt_tags_on_device, Kokkos::HostSpace> host_dt{
-      number_of_cells, 1, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<subcell::dt_tags_on_device, Kokkos::HostSpace> host_dt{
+      number_of_cells, 1};
   deep_copy(exec, make_not_null(&host_dt), dt_vars);
   exec.fence();
   Variables<subcell::dt_tags_on_device> dt_on_device{};
@@ -438,8 +437,8 @@ void test(const Correction& correction, const Reconstructor& recons) {
                         cell_geometry, true, div_mesh_velocity, correction,
                         *eos, &fixer, 1.0, fd_patch::PackagedDataFromDg<3>{},
                         Kokkos::View<const double*>{});
-  PatchVariables<subcell::dt_tags_on_device, Kokkos::HostSpace> host_moving_dt{
-      number_of_cells, 1, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<subcell::dt_tags_on_device, Kokkos::HostSpace> host_moving_dt{
+      number_of_cells, 1};
   deep_copy(exec, make_not_null(&host_moving_dt), moving_dt_vars);
   exec.fence();
   Variables<subcell::dt_tags_on_device> moving_dt_on_device{};

@@ -101,8 +101,8 @@ Variables<face_tags> random_face(const gsl::not_null<std::mt19937*> generator) {
 
 PatchVariables<face_tags> to_device(
     const std::vector<Variables<face_tags>>& faces) {
-  PatchVariables<face_tags, Kokkos::HostSpace> host_batch{
-      num_points, faces.size(), PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<face_tags, Kokkos::HostSpace> host_batch{
+      num_points, faces.size()};
   for (size_t e = 0; e < faces.size(); ++e) {
     Variables<face_tags> face{};
     set_data_ref_to_element(make_not_null(&face), host_batch, e);
@@ -117,8 +117,8 @@ PatchVariables<face_tags> to_device(
 
 std::vector<Variables<face_tags>> to_host(
     const PatchVariables<face_tags>& batch) {
-  PatchVariables<face_tags, Kokkos::HostSpace> host_batch{
-      num_points, batch.number_of_elements(), PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<face_tags, Kokkos::HostSpace> host_batch{
+      num_points, batch.number_of_elements()};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();
@@ -134,8 +134,8 @@ std::vector<Variables<face_tags>> to_host(
 template <typename TagsList, typename SourceTagsList>
 PatchVariables<TagsList> subset_to_device(
     const std::vector<Variables<SourceTagsList>>& elements) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
-      num_points, elements.size(), PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      num_points, elements.size()};
   for (size_t e = 0; e < elements.size(); ++e) {
     Variables<TagsList> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -255,8 +255,8 @@ void check_package_data_from_reconstruction(
         CHECK_FALSE(use_hydro_speeds.is_allocated());
       }
       const auto to_host_vars = [](const PatchVariables<packaged_tags>& batch) {
-        PatchVariables<packaged_tags, Kokkos::HostSpace> host_batch{
-            num_points, num_face_sets, PatchLayout::ElementMajor};
+        ElementMajorPatchVariables<packaged_tags, Kokkos::HostSpace> host_batch{
+            num_points, num_face_sets};
         const Kokkos::DefaultExecutionSpace host_exec{};
         deep_copy(host_exec, make_not_null(&host_batch), batch);
         host_exec.fence();

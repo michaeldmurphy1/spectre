@@ -181,10 +181,10 @@ DeviceBatch to_device(const std::vector<Conservatives>& cons,
                       const Variables<primitive_tags>& primitives) {
   const size_t num_points = get(cons.front().tilde_d).size();
   const size_t num_elements = cons.size();
-  PatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
-      num_points, num_elements, PatchLayout::ElementMajor};
-  PatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<conservative_tags, Kokkos::HostSpace> host_cons{
+      num_points, num_elements};
+  ElementMajorPatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
+      num_points, num_elements};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<conservative_tags> element_cons{};
     set_data_ref_to_element(make_not_null(&element_cons), host_cons, e);
@@ -220,9 +220,9 @@ DeviceBatch to_device(const std::vector<Conservatives>& cons,
 
 std::vector<Variables<primitive_tags>> primitives_to_host(
     const DeviceBatch& batch) {
-  PatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
+  ElementMajorPatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
       batch.primitives.number_of_grid_points(),
-      batch.primitives.number_of_elements(), PatchLayout::ElementMajor};
+      batch.primitives.number_of_elements()};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_prims), batch.primitives);
   exec.fence();

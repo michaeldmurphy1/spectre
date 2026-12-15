@@ -323,7 +323,8 @@ class FdPatchElements : public evolution::patches::PatchElements {
   PatchVariables<cell_mesh_velocity_tags> cell_mesh_velocity_{};
   // The inertial geometry at the cell centers for the host, if the mesh moves
   PatchVariables<cell_geometry_tags> observation_cells_{};
-  PatchVariables<host_inertial_cell_tags, Kokkos::SharedHostPinnedSpace>
+  ElementMajorPatchVariables<host_inertial_cell_tags,
+                             Kokkos::SharedHostPinnedSpace>
       host_observation_cells_{};
 
   // Communication

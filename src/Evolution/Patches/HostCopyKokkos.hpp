@@ -21,14 +21,14 @@ namespace evolution::patches {
  * \details The host memory is allocated at the first copy and kept for later
  * copies, so a patch whose events never read its variables doesn't hold it,
  * and the copies of later observations don't allocate. It is pinned, so that
- * the copy from the device is asynchronous. The host copy has the
- * `PatchLayout::ElementMajor` layout, so that host `Variables` can refer to
- * the data of each element (see `set_data_ref_to_element`). The source batch
- * may have another layout (it usually has the `PatchLayout::Flat` one), or
- * hold more variables than `TagsList`, e.g. all spacetime variables at the
- * cell centers of which the element boxes only hold some. Then kernels on the
- * device reorder or gather the data directly into the pinned host memory, so
- * no device memory is needed for the copy. This relies on fast device access
+ * the copy from the device is asynchronous. The host copy is an
+ * `ElementMajorPatchVariables`, so that host `Variables` can refer to the data
+ * of each element (see `set_data_ref_to_element`), while the source batch is
+ * a (flat) `PatchVariables` and may hold more variables than
+ * `TagsList`, e.g. all spacetime variables at the cell centers of which the
+ * element boxes only hold some. Kernels on the device reorder (and gather) the
+ * data directly into the pinned host memory, so no device memory is needed for
+ * the copy. This relies on fast device access
  * to pinned host memory, as on the GH200's NVLink-C2C; over PCIe a device
  * buffer and a single transfer could be faster.
  *
@@ -42,7 +42,8 @@ namespace evolution::patches {
 template <typename TagsList>
 class HostCopy {
  public:
-  using HostBatch = PatchVariables<TagsList, Kokkos::SharedHostPinnedSpace>;
+  using HostBatch =
+      ElementMajorPatchVariables<TagsList, Kokkos::SharedHostPinnedSpace>;
 
   /*!
    * \brief Enqueue the copy of the `TagsList` of `source` to the host on
@@ -65,8 +66,7 @@ class HostCopy {
     const size_t number_of_elements = source.number_of_elements();
     if (host_.number_of_grid_points() != number_of_grid_points or
         host_.number_of_elements() != number_of_elements) {
-      host_ = HostBatch{exec, number_of_grid_points, number_of_elements,
-                        PatchLayout::ElementMajor};
+      host_ = HostBatch{exec, number_of_grid_points, number_of_elements};
     }
     if constexpr (std::is_same_v<TagsList, SourceTagsList>) {
       deep_copy(exec, make_not_null(&host_), source);

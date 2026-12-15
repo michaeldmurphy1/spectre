@@ -139,8 +139,8 @@ template <typename TagsList>
 PatchVariables<TagsList> to_device(
     const std::vector<Variables<TagsList>>& elements) {
   const size_t number_of_points = elements[0].number_of_grid_points();
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      number_of_points, number_of_elements};
   for (size_t e = 0; e < number_of_elements; ++e) {
     const Kokkos::View<const double**, Kokkos::LayoutLeft, Kokkos::HostSpace,
                        Kokkos::MemoryUnmanaged>

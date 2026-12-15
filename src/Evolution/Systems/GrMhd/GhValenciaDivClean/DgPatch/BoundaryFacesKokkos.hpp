@@ -150,11 +150,11 @@ class BoundaryFaces {
   /// `face_directions()[face]`, in pinned host memory: the exterior packaged
   /// data and the corrections of the time derivatives at the face points, of
   /// the elements at `DgPatchElements::boundary_faces_in_direction(face)`
-  const PatchVariables<packaged_data_tags, PinnedSpace>& exterior(
+  const ElementMajorPatchVariables<packaged_data_tags, PinnedSpace>& exterior(
       const size_t face) const {
     return exterior_[face];
   }
-  const PatchVariables<subcell::dt_tags_on_device, PinnedSpace>& dt_corrections(
+  const ElementMajorPatchVariables<subcell::dt_tags_on_device, PinnedSpace>& dt_corrections(
       const size_t face) const {
     return dt_corrections_[face];
   }
@@ -170,9 +170,9 @@ class BoundaryFaces {
   std::vector<std::vector<const BoundaryCondition*>> conditions_in_direction_{};
   std::vector<std::vector<ElementId<3>>> element_ids_{};
   std::vector<std::unique_ptr<BoundaryCondition>> conditions_{};
-  std::vector<PatchVariables<input_tags, PinnedSpace>> inputs_{};
-  std::vector<PatchVariables<packaged_data_tags, PinnedSpace>> exterior_{};
-  std::vector<PatchVariables<subcell::dt_tags_on_device, PinnedSpace>>
+  std::vector<ElementMajorPatchVariables<input_tags, PinnedSpace>> inputs_{};
+  std::vector<ElementMajorPatchVariables<packaged_data_tags, PinnedSpace>> exterior_{};
+  std::vector<ElementMajorPatchVariables<subcell::dt_tags_on_device, PinnedSpace>>
       dt_corrections_{};
   // Whether the last `gather()` gathered the gauge source function and its
   // derivative, i.e. the gauge isn't the harmonic gauge

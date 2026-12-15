@@ -248,8 +248,8 @@ void test_batch() {
   const Kokkos::DefaultExecutionSpace exec{};
 
   // The vectors of all elements, set on the host
-  PatchVariables<tmpl::list<Vector>, Kokkos::HostSpace> host_vectors{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<tmpl::list<Vector>, Kokkos::HostSpace> host_vectors{
+      num_points, num_elements};
   std::vector<tnsr::I<DataVector, 3>> vectors{};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<tmpl::list<Vector>> host_element{};
@@ -331,8 +331,8 @@ void test_reduction() {
   // The first failure in a batch is in the element with the smallest index
   const size_t num_points = 3;
   const size_t num_elements = 4;
-  const PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  const ElementMajorPatchVariables<tmpl::list<Value>> host_values{num_points,
+                                                         num_elements};
   for (size_t e = 0; e < num_elements; ++e) {
     for (size_t i = 0; i < num_points; ++i) {
       // Negative at grid point 0 of element 3 and grid point 2 of element 1
@@ -344,22 +344,25 @@ void test_reduction() {
   // With the flat layout the kernel indexes all grid points as one element,
   // with the element-major layout it splits the index into grid point and
   // element; both report the failures by grid point and element
-  for (const PatchLayout layout :
-       {PatchLayout::Flat, PatchLayout::ElementMajor}) {
-    CAPTURE(layout);
-    PatchVariables<tmpl::list<Value>> device_values{exec, num_points,
-                                                    num_elements, layout};
+  const auto check_layout = [&]<PatchLayout Layout>() {
+    CAPTURE(Layout);
+    PatchVariablesWithLayout<tmpl::list<Value>,
+                             Kokkos::DefaultExecutionSpace::memory_space,
+                             Layout>
+        device_values{exec, num_points, num_elements};
     deep_copy(exec, make_not_null(&device_values), host_values);
     // With another tensor, the components aren't contiguous over the elements
     // in the element-major layout
-    PatchVariables<tmpl::list<Clamped, Untouched>> batch_results{
-        exec, num_points, num_elements, layout};
+    PatchVariablesWithLayout<tmpl::list<Clamped, Untouched>,
+                             Kokkos::DefaultExecutionSpace::memory_space,
+                             Layout>
+        batch_results{exec, num_points, num_elements};
     const auto args = make_device_arguments<Value>(
         exec, get<Tags::PatchView<Value>>(device_values));
     CHECK(ApplyPointwiseOnDevice_detail::can_index_as_one_element(
               tuples::TaggedTuple<Tags::PatchView<Clamped>>{
                   get<Tags::PatchView<Clamped>>(batch_results)},
-              tmpl::list<Value>{}, args) == (layout == PatchLayout::Flat));
+              tmpl::list<Value>{}, args) == (Layout == PatchLayout::Flat));
     const auto batch_summary = apply_pointwise_on_device<SquareRoot>(
         exec, make_not_null(&batch_results), SquareRoot::return_tags{},
         SquareRoot::argument_tags{}, args);
@@ -374,18 +377,22 @@ void test_reduction() {
               ((e == 3 and i == 0) or (e == 1 and i == 2) ? 0.0 : 2.0));
       }
     }
-  }
+  };
+  check_layout.template operator()<PatchLayout::Flat>();
+  check_layout.template operator()<PatchLayout::ElementMajor>();
 }
 
 // A `DeferredPointwiseStatus` accumulates the failures of several kernels
 // without waiting for them, and saves the arguments at one failed grid point
-void test_deferred_status(const PatchLayout layout) {
-  CAPTURE(layout);
+template <PatchLayout Layout>
+void test_deferred_status() {
+  CAPTURE(Layout);
+  using Space = Kokkos::DefaultExecutionSpace::memory_space;
   const size_t num_points = 3;
   const size_t num_elements = 4;
   const Kokkos::DefaultExecutionSpace exec{};
-  const PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
-      num_points, num_elements, PatchLayout::ElementMajor};
+  const ElementMajorPatchVariables<tmpl::list<Value>> host_values{num_points,
+                                                         num_elements};
   const auto value_at = [](const size_t i, const size_t e) {
     // Negative at grid point 0 of element 3 and grid point 2 of element 1, and
     // 1 (flagged) at grid point 1 of element 2
@@ -400,13 +407,13 @@ void test_deferred_status(const PatchLayout layout) {
           value_at(i, e);
     }
   }
-  PatchVariables<tmpl::list<Value>> device_values{exec, num_points,
-                                                  num_elements, layout};
+  PatchVariablesWithLayout<tmpl::list<Value>, Space, Layout> device_values{
+      exec, num_points, num_elements};
   deep_copy(exec, make_not_null(&device_values), host_values);
   // With another tensor, the components aren't contiguous over the elements
   // in the element-major layout
-  PatchVariables<tmpl::list<Clamped, Untouched>> results{
-      exec, num_points, num_elements, layout};
+  PatchVariablesWithLayout<tmpl::list<Clamped, Untouched>, Space, Layout>
+      results{exec, num_points, num_elements};
   const auto args = make_device_arguments<Value>(
       exec, get<Tags::PatchView<Value>>(device_values));
 
@@ -431,8 +438,8 @@ void test_deferred_status(const PatchLayout layout) {
   CHECK(((e == 3 and i == 0) or (e == 1 and i == 2)));
   CHECK(get(get<Tags::AtIndex<Value>>(status.snapshot())) == value_at(i, e));
   // The results are those of the function
-  PatchVariables<tmpl::list<Clamped, Untouched>, Kokkos::HostSpace>
-      host_results{num_points, num_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<tmpl::list<Clamped, Untouched>> host_results{
+      num_points, num_elements};
   deep_copy(exec, make_not_null(&host_results), results);
   exec.fence();
   for (size_t elem = 0; elem < num_elements; ++elem) {
@@ -455,8 +462,8 @@ void test_deferred_status(const PatchLayout layout) {
 // function updates it in place and overwrites it where it fails
 void test_deferred_status_in_place() {
   const Kokkos::DefaultExecutionSpace exec{};
-  PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
-      2, 1, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
+      2, 1};
   get(get<Tags::PatchView<Value, Kokkos::HostSpace>>(host_values))(0, 0) = 4.0;
   get(get<Tags::PatchView<Value, Kokkos::HostSpace>>(host_values))(1, 0) = -3.0;
   PatchVariables<tmpl::list<Value>> values{exec, 2, 1};
@@ -486,7 +493,7 @@ SPECTRE_TEST_CASE("Unit.DataStructures.ApplyPointwiseOnDevice",
   test_device_data();
   test_batch();
   test_reduction();
-  test_deferred_status(PatchLayout::Flat);
-  test_deferred_status(PatchLayout::ElementMajor);
+  test_deferred_status<PatchLayout::Flat>();
+  test_deferred_status<PatchLayout::ElementMajor>();
   test_deferred_status_in_place();
 }

@@ -30,8 +30,8 @@ double value(const size_t i, const size_t component, const size_t e,
 template <typename TagsList>
 PatchVariables<TagsList> make_batch(const size_t number_of_elements,
                                     const double offset) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<TagsList, Kokkos::HostSpace> host{
+      number_of_points, number_of_elements};
   const auto& view = host.view();
   for (size_t e = 0; e < view.extent(2); ++e) {
     for (size_t c = 0; c < view.extent(1); ++c) {

@@ -29,8 +29,8 @@ void test(const gsl::not_null<std::mt19937*> generator) {
   constexpr size_t number_of_elements = 3;
   std::uniform_real_distribution<double> dist(0.1, 1.0);
   std::vector<Variables<primitive_tags>> prims{};
-  PatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<primitive_tags, Kokkos::HostSpace> host_prims{
+      number_of_points, number_of_elements};
   for (size_t e = 0; e < number_of_elements; ++e) {
     prims.push_back(make_with_random_values<Variables<primitive_tags>>(
         generator, make_not_null(&dist), number_of_points));
@@ -46,8 +46,8 @@ void test(const gsl::not_null<std::mt19937*> generator) {
                                              number_of_elements};
   grmhd::ValenciaDivClean::subcell::primitive_ghost_variables_on_device(
       exec, make_not_null(&ghost_variables), device_prims);
-  PatchVariables<ghost_tags, Kokkos::HostSpace> host_ghost_variables{
-      number_of_points, number_of_elements, PatchLayout::ElementMajor};
+  ElementMajorPatchVariables<ghost_tags, Kokkos::HostSpace> host_ghost_variables{
+      number_of_points, number_of_elements};
   deep_copy(exec, make_not_null(&host_ghost_variables), ghost_variables);
   exec.fence();
 

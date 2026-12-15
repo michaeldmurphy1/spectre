@@ -240,9 +240,8 @@ void import_element_states(
     const size_t size = number_of_grid_points * components;
     *batch = Batch{exec, number_of_grid_points, ids.size()};
     // The data of each element is contiguous in the host buffer
-    PatchVariables<typename Batch::tags_list, Kokkos::HostSpace> host{
-        Kokkos::DefaultHostExecutionSpace{}, number_of_grid_points, ids.size(),
-        PatchLayout::ElementMajor};
+    ElementMajorPatchVariables<typename Batch::tags_list, Kokkos::HostSpace> host{
+        Kokkos::DefaultHostExecutionSpace{}, number_of_grid_points, ids.size()};
     for (size_t slot = 0; slot < ids.size(); ++slot) {
       const auto& values = ordered[slot]->state.at(batch_index);
       if (values.size() != size) {

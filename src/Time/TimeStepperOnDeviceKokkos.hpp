@@ -52,20 +52,19 @@ void check_sizes(const DeviceHistory<>& history,
  * \ingroup TimeSteppersGroup
  * \brief The number of values of a `DeviceHistory` of the batches of
  * `number_of_elements` elements with `number_of_grid_points` grid points each
- * and the components of `TagsList`, in the `layout`.
+ * and the components of `TagsList` (`PatchVariables`).
  *
- * \details The history holds all data of each batch (its `span()`) as the
- * data of a single element (see `DeviceHistory`), so it doesn't depend on the
- * layout of the batches. All batches whose data the history records or
- * updates must have the same shape and layout. With a single element, the
+ * \details The history holds all data of each batch (its `span()`, including
+ * the padding between components) as the data of a single element (see
+ * `DeviceHistory`). All batches whose data the history records or updates
+ * must have the same shape. With a single element, the
  * error estimates of `update_u_on_device` are those of the whole batch.
  */
 template <typename TagsList>
-size_t history_values_of_batches(
-    const size_t number_of_grid_points, const size_t number_of_elements,
-    const PatchLayout layout = default_patch_layout()) {
+size_t history_values_of_batches(const size_t number_of_grid_points,
+                                 const size_t number_of_elements) {
   return PatchVariables_detail::strides(
-             layout, number_of_grid_points,
+             PatchLayout::Flat, number_of_grid_points,
              PatchVariables<TagsList>::number_of_independent_components,
              number_of_elements)
       .span;
@@ -99,7 +98,7 @@ void record_on_device(const Kokkos::DefaultExecutionSpace& exec,
  * \ingroup TimeSteppersGroup
  * \brief The derivative of a `record` of a `DeviceHistory` (see
  * `DeviceHistory::insert`) as a batch of the variables `DtVarsTags` with the
- * shape and layout of the batch `vars`, so that the time derivative can be
+ * shape of the batch `vars`, so that the time derivative can be
  * computed in place.
  *
  * \details This avoids the copy of the derivative in `record_on_device`: insert
@@ -124,7 +123,7 @@ PatchVariables<DtVarsTags> derivative_batch(
              << " values.");
   return PatchVariables<DtVarsTags>{derivative.data(),
                                     vars.number_of_grid_points(),
-                                    vars.number_of_elements(), vars.layout()};
+                                    vars.number_of_elements()};
 }
 
 /*!

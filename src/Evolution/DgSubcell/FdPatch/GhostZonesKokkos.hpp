@@ -60,7 +60,7 @@ struct GhostVariablesPart {
   size_t variables_per_element;
   size_t first_variable = 0;
   bool fill_interior = true;
-  PatchLayout layout = default_patch_layout();
+  PatchLayout layout = PatchLayout::Flat;
 };
 
 /*!
@@ -168,7 +168,7 @@ class GhostZones {
                  fd_to_neighbor_fd_interpolants,
              const evolution::patches::PatchTable<Dim>& patch_table,
              size_t patch, size_t ghost_width, size_t number_of_variables,
-             PatchLayout layout = default_patch_layout());
+             PatchLayout layout = PatchLayout::Flat);
   /// @}
 
   /// The number of cells of each element in each dimension

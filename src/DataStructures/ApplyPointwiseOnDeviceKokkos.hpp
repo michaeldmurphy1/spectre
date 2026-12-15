@@ -459,11 +459,14 @@ void copy_result_to_host(
  * needed on the host, this waits for the kernel to complete in both cases.
  */
 template <typename Function, typename ExecSpace, typename BatchTags,
-          typename... ResultTags, typename... ArgsTags>
+          PatchLayout Layout, typename... ResultTags, typename... ArgsTags>
   requires Kokkos::is_execution_space_v<ExecSpace>
 auto apply_pointwise_on_device(
     const ExecSpace& exec,
-    const gsl::not_null<PatchVariables<BatchTags>*> results,
+    const gsl::not_null<PatchVariablesWithLayout<
+        BatchTags, typename Kokkos::DefaultExecutionSpace::memory_space,
+        Layout>*>
+        results,
     tmpl::list<ResultTags...> /*meta*/, tmpl::list<ArgsTags...> args_tags,
     const DeviceArguments<ArgsTags...>& args) {
   return ApplyPointwiseOnDevice_detail::apply_on_batch<Function>(
@@ -502,11 +505,15 @@ auto apply_pointwise_on_device(
  * `PointwiseStatusSummary` on the host, so the kernel is only enqueued.
  */
 template <typename Function, typename ExecSpace, typename BatchTags,
-          typename SnapshotTags, typename... ResultTags, typename... ArgsTags>
+          PatchLayout Layout, typename SnapshotTags, typename... ResultTags,
+          typename... ArgsTags>
   requires Kokkos::is_execution_space_v<ExecSpace>
 void apply_pointwise_on_device(
     const ExecSpace& exec,
-    const gsl::not_null<PatchVariables<BatchTags>*> results,
+    const gsl::not_null<PatchVariablesWithLayout<
+        BatchTags, typename Kokkos::DefaultExecutionSpace::memory_space,
+        Layout>*>
+        results,
     const gsl::not_null<DeferredPointwiseStatus<SnapshotTags>*> status,
     tmpl::list<ResultTags...> /*meta*/, tmpl::list<ArgsTags...> args_tags,
     const DeviceArguments<ArgsTags...>& args) {

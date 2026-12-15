@@ -11,6 +11,7 @@
 #include "DataStructures/Tags/MirrorView.hpp"
 #include "DataStructures/Tensor/AtIndex.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -18,6 +19,37 @@
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
+
+namespace VariablesKokkos_detail {
+// Copy the data of the 2D (grid point, component) view `source` into
+// `destination`, which have the same extents, on `exec`: as one block if the
+// components are the same distance apart in both, which includes the padding
+// between them, otherwise one block per component. Kokkos can't copy padded
+// (non-contiguous) data between memory spaces as one view.
+template <typename ExecSpace, typename Destination, typename Source>
+void copy_storage(const ExecSpace& exec, const Destination& destination,
+                  const Source& source) {
+  using value_type = typename Destination::non_const_value_type;
+  if (destination.extent(0) == 0 or destination.extent(1) == 0) {
+    return;
+  }
+  if (destination.stride(1) == source.stride(1)) {
+    Kokkos::deep_copy(
+        exec,
+        Kokkos::View<value_type*, typename Destination::memory_space,
+                     Kokkos::MemoryUnmanaged>{destination.data(),
+                                              destination.span()},
+        Kokkos::View<const value_type*, typename Source::memory_space,
+                     Kokkos::MemoryUnmanaged>{source.data(), source.span()});
+    return;
+  }
+  for (size_t component = 0; component < destination.extent(1); ++component) {
+    Kokkos::deep_copy(exec,
+                      Kokkos::subview(destination, Kokkos::ALL(), component),
+                      Kokkos::subview(source, Kokkos::ALL(), component));
+  }
+}
+}  // namespace VariablesKokkos_detail
 
 /*!
  * \brief Variables specialization that is backed by a Kokkos::View, meaning
@@ -30,6 +62,12 @@
  * documentation for details). Individual tensors can be accessed with reference
  * semantics, meaning the `Kokkos::View` returned by `get` are subviews that
  * point into the large memory allocation.
+ *
+ * The grid points of each tensor component are contiguous. Consecutive
+ * components are `component_stride()` apart, which is the number of grid
+ * points unless the `Variables` refers to padded data, e.g. all grid points of
+ * a `PatchVariables` (see `make_variables_view` and
+ * `PatchVariables::variables()`).
  *
  * This class doesn't support all the arithmetic operations that the `Variables`
  * class backed by a `DataVector` supports. This is because arithmetic
@@ -117,6 +155,10 @@ class Variables<tmpl::list<Tags...>> {
   storage_type& view() { return storage_; }
   const storage_type& view() const { return storage_; }
 
+  /// The distance in memory between the first grid points of consecutive
+  /// tensor components
+  size_t component_stride() const { return storage_.stride(1); }
+
   template <typename Tag, typename TagList>
   friend constexpr typename Tag::type& get(  // NOLINT
       Variables<TagList>& v);
@@ -132,8 +174,15 @@ class Variables<tmpl::list<Tags...>> {
 
   template <typename Space>
   auto create_mirror_view_and_copy(const Space& space) const {
-    return Variables<tmpl::list<::Tags::MirrorView<Tags, Space>...>>(
-        Kokkos::create_mirror_view_and_copy(space, storage_));
+    auto mirror = create_mirror_view(space);
+    if (mirror.view().data() != storage_.data()) {
+      // Kokkos only copies between memory spaces that the copy can't access
+      // both of if the data is contiguous, which padded data isn't
+      const Kokkos::DefaultExecutionSpace exec{};
+      VariablesKokkos_detail::copy_storage(exec, mirror.view(), storage_);
+      exec.fence("Variables::create_mirror_view_and_copy");
+    }
+    return mirror;
   }
 
  private:
@@ -297,7 +346,8 @@ void copy_to_device(const ExecSpace& exec,
     const VariablesKokkos_detail::ConstHostUnmanaged<
         Variables<tmpl::list<Tags...>>>
         unmanaged_host_view(vars_host.data(), num_points);
-    Kokkos::deep_copy(exec, vars_device->view(), unmanaged_host_view);
+    VariablesKokkos_detail::copy_storage(exec, vars_device->view(),
+                                         unmanaged_host_view);
   }
 }
 
@@ -361,7 +411,8 @@ void copy_to_host(const ExecSpace& exec,
     }
     const VariablesKokkos_detail::HostUnmanaged<HostVars> unmanaged_host_view(
         vars_host->data(), num_points);
-    Kokkos::deep_copy(exec, unmanaged_host_view, vars_device.view());
+    VariablesKokkos_detail::copy_storage(exec, unmanaged_host_view,
+                                         vars_device.view());
     exec.fence("copy_to_host");
   }
 }
@@ -372,5 +423,33 @@ void copy_to_host(const gsl::not_null<Variables<HostTags>*> vars_host,
   copy_to_host(Parallel::device_execution_space(), vars_host, vars_device);
 }
 /// @}
+
+/*!
+ * \brief A `Variables` (backed by Kokkos views) that refers to `data` without
+ * owning it: `number_of_grid_points` grid points of each tensor component, the
+ * components `component_stride` values apart.
+ *
+ * \details The `component_stride` is at least the number of grid points, and
+ * more if the data is padded, e.g. all grid points of a `PatchVariables` (see
+ * `PatchVariables::variables()`). The data must stay alive as long as the
+ * `Variables` is used.
+ */
+template <typename VariablesType>
+VariablesType make_variables_view(
+    typename VariablesType::value_type* const data,
+    const size_t number_of_grid_points, const size_t component_stride) {
+  ASSERT(component_stride >= number_of_grid_points,
+         "The components are " << component_stride
+                               << " values apart, which is less than the "
+                               << number_of_grid_points << " grid points.");
+  typename VariablesType::storage_type::array_layout layout(
+      number_of_grid_points);
+  if (number_of_grid_points > 0) {
+    // Kokkos uses the stride of a `LayoutLeft` for padding, but has no
+    // constructor argument for it
+    layout.stride = component_stride;
+  }
+  return VariablesType{typename VariablesType::storage_type{data, layout}};
+}
 
 #endif  // SPECTRE_KOKKOS

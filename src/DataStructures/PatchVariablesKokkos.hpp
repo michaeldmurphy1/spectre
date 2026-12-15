@@ -114,6 +114,9 @@ class PatchVariables;
  *   e.g. for kernels that loop over the grid points of all elements.
  * - `view()` is all data, indexed by grid point, tensor component and element,
  *   `(i, c, e)`.
+ * - `variables()` is all data of a patch with the `PatchLayout::Flat` layout
+ *   as a `Variables` whose grid points are those of all elements, for code
+ *   that doesn't depend on the elements.
  * - `deep_copy` copies between patches of any layouts, and
  *   `copy_element_to_host` copies the data of one element into a `Variables`.
  *
@@ -147,9 +150,11 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
   using storage_type = Kokkos::View<double***, Kokkos::LayoutStride, Space>;
   /// All data of the allocation, including the padding of the layout
   using span_type = Kokkos::View<double*, Space, Kokkos::MemoryUnmanaged>;
-  /// The `Variables` of one element (see `element()`)
-  using element_type =
+  /// The `Variables` of all grid points of the patch (see `variables()`) or
+  /// of one element (see `element()`)
+  using variables_type =
       Variables<tmpl::list<::Tags::MirrorView<Tags, Space>...>>;
+  using element_type = variables_type;
 
   PatchVariables() = default;
 
@@ -279,6 +284,27 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
           Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, data);
       PUParray(p, host_data.data(), host_data.size());
     }
+  }
+
+  /*!
+   * \brief The data of all elements of a patch with the `PatchLayout::Flat`
+   * layout as a `Variables` whose grid points are those of all elements, e.g.
+   * for code that doesn't depend on the elements, like pointwise functions
+   * (see `apply_pointwise_on_device`). It refers to the memory of the patch
+   * without owning it.
+   *
+   * \details Grid point `i` of element `e` is grid point
+   * `i + e * number_of_grid_points()` of the `Variables`. Its tensor components
+   * are padded like those of the patch (see `Variables::component_stride()`).
+   */
+  variables_type variables() const {
+    ASSERT(layout_ == PatchLayout::Flat,
+           "Only the data of a patch with the Flat layout is a Variables, but "
+           "the layout is "
+               << layout_);
+    return make_variables_view<variables_type>(
+        storage_.data(), number_of_grid_points() * number_of_elements(),
+        strides().component);
   }
 
   /// The data of the element `e` of a patch with the

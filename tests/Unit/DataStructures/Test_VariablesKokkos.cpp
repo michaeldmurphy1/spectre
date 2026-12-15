@@ -10,6 +10,7 @@
 #include "DataStructures/Tags/MirrorView.hpp"
 #include "DataStructures/VariablesKokkos.hpp"
 #include "Helpers/DataStructures/TestTags.hpp"
+#include "Utilities/Gsl.hpp"
 
 #ifdef SPECTRE_KOKKOS
 
@@ -82,6 +83,45 @@ SPECTRE_TEST_CASE("Unit.DataStructures.VariablesKokkos",
   copy_to_device(exec, make_not_null(&reused_device), vars_host);
   copy_to_host(exec, make_not_null(&vars_host_exec), reused_device);
   CHECK(vars_host_exec == vars_host);
+
+  // A `Variables` that refers to padded data (e.g. all grid points of a
+  // `PatchVariables`), whose components are `stride` values apart
+  {
+    const size_t stride = 16;
+    using DeviceVars =
+        Variables<tmpl::list<Tags::MirrorView<VectorTag>, DeviceScalarTag>>;
+    // Zero-initialized
+    const Kokkos::View<double*> padded_data{"padded", 3 * stride + num_points};
+    auto padded =
+        make_variables_view<DeviceVars>(padded_data.data(), num_points, stride);
+    CHECK(padded.number_of_grid_points() == num_points);
+    CHECK(padded.component_stride() == stride);
+    CHECK(get(get<DeviceScalarTag>(padded)).data() ==
+          &padded_data(3 * stride));
+    // Copied into the padded data, which isn't reallocated
+    copy_to_device(exec, make_not_null(&padded), vars_host);
+    CHECK(padded.view().data() == padded_data.data());
+    Variables<tmpl::list<VectorTag, ScalarTag>> padded_host{};
+    copy_to_host(exec, make_not_null(&padded_host), padded);
+    CHECK(padded_host == vars_host);
+    // The padding isn't written
+    const auto host_data =
+        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, padded_data);
+    for (size_t component = 0; component < 3; ++component) {
+      for (size_t k = num_points; k < stride; ++k) {
+        CHECK(host_data(component * stride + k) == 0.0);
+      }
+    }
+    // A host mirror of the padded data
+    const auto mirror = padded.create_mirror_view_and_copy(Kokkos::HostSpace{});
+    for (size_t component = 0; component < 4; ++component) {
+      for (size_t i = 0; i < num_points; ++i) {
+        CHECK(mirror.view()(i, component) ==
+              gsl::make_span(vars_host.data(),
+                             vars_host.size())[component * num_points + i]);
+      }
+    }
+  }
 
 #ifdef SPECTRE_NAN_INIT
   // Newly allocated memory is filled with signaling NaNs

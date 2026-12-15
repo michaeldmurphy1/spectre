@@ -260,6 +260,53 @@ void test_host_elements() {
 #endif  // SPECTRE_DEBUG
 }
 
+// The data of a flat patch as a `Variables` whose grid points are those of all
+// elements, which shares the memory of the patch
+void test_variables() {
+  const PatchVariables<tags> patch{num_points, num_elements, PatchLayout::Flat};
+  fill_on_device(patch);
+  auto vars = patch.variables();
+  CHECK(vars.number_of_grid_points() == num_points * num_elements);
+  CHECK(vars.component_stride() == patch.strides().component);
+  CHECK(vars.view().data() == patch.view().data());
+  const Kokkos::DefaultExecutionSpace exec{};
+  Variables<tags> host_vars{};
+  copy_to_host(exec, make_not_null(&host_vars), vars);
+  for (size_t e = 0; e < num_elements; ++e) {
+    for (size_t i = 0; i < num_points; ++i) {
+      CHECK(get(get<ScalarTag>(host_vars))[i + e * num_points] ==
+            value(i, 0, e));
+      for (size_t d = 0; d < 3; ++d) {
+        CHECK(get<VectorTag>(host_vars).get(d)[i + e * num_points] ==
+              value(i, d + 1, e));
+      }
+    }
+  }
+  // Written through the `Variables`, read through the patch
+  const auto& scalar = get(get<Tags::MirrorView<ScalarTag>>(vars));
+  Kokkos::parallel_for(
+      "negate_scalar",
+      Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+          exec, 0, num_points * num_elements),
+      KOKKOS_LAMBDA(const size_t k) { scalar(k) = -scalar(k); });
+  exec.fence();
+  const auto host = create_host_copy(patch);
+  for (size_t e = 0; e < num_elements; ++e) {
+    for (size_t i = 0; i < num_points; ++i) {
+      CHECK(host.view()(i, 0, e) == -value(i, 0, e));
+      CHECK(host.view()(i, 1, e) == value(i, 1, e));
+    }
+  }
+  CHECK(PatchVariables<tags>{}.variables().number_of_grid_points() == 0);
+#ifdef SPECTRE_DEBUG
+  CHECK_THROWS_WITH(
+      (PatchVariables<tags>{num_points, num_elements, PatchLayout::ElementMajor}
+           .variables()),
+      Catch::Matchers::ContainsSubstring(
+          "Only the data of a patch with the Flat layout is a Variables"));
+#endif  // SPECTRE_DEBUG
+}
+
 // Serialization copies the data through the host into new memory
 void test_serialization() {
   for (const PatchLayout layout : layouts) {
@@ -288,5 +335,6 @@ SPECTRE_TEST_CASE("Unit.DataStructures.PatchVariables",
   test_deep_copy();
   test_extract_point_to_host();
   test_host_elements();
+  test_variables();
   test_serialization();
 }

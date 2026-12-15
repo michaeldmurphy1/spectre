@@ -21,8 +21,9 @@ if (SPECTRE_KOKKOS)
     Test_RemoteOutboxesKokkos.cpp
     Test_SavedBatchesKokkos.cpp
     )
-  # A separate executable, so that the benchmark builds quickly
+  # Separate executables, so that the benchmarks build quickly
   add_subdirectory(BatchLayout)
+  add_subdirectory(PatchExecution)
 endif()
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")

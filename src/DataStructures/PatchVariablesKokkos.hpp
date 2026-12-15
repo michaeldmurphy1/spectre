@@ -94,6 +94,10 @@ inline Strides strides(const PatchLayout layout,
 /// \cond
 template <typename TagsList, typename Space, PatchLayout Layout>
 class PatchVariablesWithLayout;
+template <PatchLayout Layout = PatchLayout::ElementMajor, typename TagsList,
+          typename Space, PatchLayout SourceLayout>
+PatchVariablesWithLayout<TagsList, Kokkos::HostSpace, Layout> create_host_copy(
+    const PatchVariablesWithLayout<TagsList, Space, SourceLayout>& patch);
 /// \endcond
 
 /// The data of a patch with the `PatchLayout::Flat` layout, which kernels
@@ -138,6 +142,17 @@ using ElementMajorPatchVariables =
  * so that code that works on all data of the allocation without knowing the
  * layout (e.g. the time stepper, see `TimeSteppers::DeviceHistory`) doesn't
  * produce NaNs or floating-point exceptions from it.
+ *
+ * A patch with the `PatchLayout::Flat` layout can also refer to a segment of
+ * a larger allocation with that layout, e.g. the data of several patches
+ * with the same tags in one allocation, as a range of its grid points: its
+ * components are then as far apart as those of the whole allocation (see the
+ * constructor with a component stride). Then `is_block()` is false and the
+ * `span()` includes data between the components that isn't the patch's.
+ * Code that works on the patch through its views doesn't see the difference,
+ * but code that copies the whole span of the data (`deep_copy` between
+ * patches of the same layout, serialization) copies a segment through its
+ * views or a block copy of it instead.
  *
  * `Tags` hold `Tensor<DataVector>`s, like the tags of a host `Variables`. With
  * `SPECTRE_NAN_INIT`, newly allocated values are set to signaling NaNs, like
@@ -235,6 +250,36 @@ class PatchVariablesWithLayout<tmpl::list<Tags...>, Space, Layout> {
     set_patch_views();
   }
 
+  /*!
+   * \brief A patch that refers to a segment of a larger allocation with the
+   * `PatchLayout::Flat` layout, without owning it: the `number_of_elements`
+   * elements whose first grid point is at `data`, with tensor components
+   * `component_stride` doubles apart (that of the allocation, see
+   * `strides()`), e.g. the data of one of several patches in an allocation.
+   *
+   * The `component_stride` must hold the grid points of all elements. Only
+   * the values of the patch are its data: `is_block()` is false unless the
+   * patch is the whole allocation.
+   */
+  PatchVariablesWithLayout(double* const data,
+                           const size_t number_of_grid_points,
+                           const size_t number_of_elements,
+                           const size_t component_stride)
+    requires(Layout == PatchLayout::Flat)
+      : storage_(data, Kokkos::LayoutStride(
+                           number_of_grid_points, 1,
+                           number_of_independent_components, component_stride,
+                           number_of_elements, number_of_grid_points)) {
+    ASSERT(component_stride >= number_of_grid_points * number_of_elements,
+           "The tensor components of a patch of "
+               << number_of_elements << " elements with "
+               << number_of_grid_points
+               << " grid points must be at least that many values ("
+               << number_of_grid_points * number_of_elements << ") apart, not "
+               << component_stride);
+    set_patch_views();
+  }
+
   size_t number_of_grid_points() const { return storage_.extent(0); }
   size_t number_of_elements() const { return storage_.extent(2); }
   static constexpr PatchLayout layout() { return Layout; }
@@ -242,19 +287,53 @@ class PatchVariablesWithLayout<tmpl::list<Tags...>, Space, Layout> {
   /// The storage, indexed by grid point, tensor component and element
   const storage_type& view() const { return storage_; }
 
-  /// The number of doubles from the first to the last value in memory
+  /// The number of doubles from the first to the last value in memory. For a
+  /// patch that refers to a segment of a larger allocation (see `is_block()`)
+  /// this includes values of the allocation that aren't the patch's.
   size_t span() const { return strides().span; }
 
-  /// All data of the allocation, including the padding of the layout, e.g.
-  /// to copy it to another patch with the same layout
-  span_type span_view() const { return span_type{storage_.data(), span()}; }
+  /// All data from the first to the last value, including the padding of the
+  /// layout, e.g. to copy it to another patch with the same layout or to
+  /// combine whole patches point by point. Only for patches that are blocks
+  /// (see `is_block()`): the span of a segment of a larger allocation holds
+  /// data of other patches, which code that works on the span must not
+  /// touch.
+  span_type span_view() const {
+    ASSERT(is_block(),
+           "The span of a patch that refers to a segment of a larger "
+           "allocation holds data of other patches (component stride "
+               << strides().component << " for " << number_of_elements()
+               << " elements of " << number_of_grid_points()
+               << " grid points).");
+    return span_type{storage_.data(), span()};
+  }
 
   /// The distances in memory between the tensor components and between the
-  /// elements
+  /// elements of this patch: those of its `Layout` for a patch with its own
+  /// allocation, or those of the allocation it refers to a segment of
   PatchVariables_detail::Strides strides() const {
-    return PatchVariables_detail::strides(Layout, number_of_grid_points(),
-                                          number_of_independent_components,
-                                          number_of_elements());
+    if (number_of_grid_points() == 0 or number_of_elements() == 0) {
+      return {};
+    }
+    const size_t component_stride = storage_.stride(1);
+    const size_t element_stride = storage_.stride(2);
+    return {component_stride, element_stride,
+            number_of_grid_points() +
+                (number_of_independent_components - 1) * component_stride +
+                (number_of_elements() - 1) * element_stride};
+  }
+
+  /// Whether the data of the patch is one block in memory, i.e. its `span()`
+  /// holds nothing but its values and the padding of its `Layout`, and not,
+  /// e.g., the values of other patches in the allocation it refers to a
+  /// segment of
+  bool is_block() const {
+    const auto layout_strides = strides();
+    const auto block_strides = PatchVariables_detail::strides(
+        Layout, number_of_grid_points(), number_of_independent_components,
+        number_of_elements());
+    return layout_strides.component == block_strides.component and
+           layout_strides.element == block_strides.element;
   }
 
   /// Serialization copies the data through the host. A deserialized patch
@@ -274,19 +353,26 @@ class PatchVariablesWithLayout<tmpl::list<Tags...>, Space, Layout> {
     if (span() == 0) {
       return;
     }
-    const auto data = span_view();
     if (p.isUnpacking()) {
+      const auto data = span_view();
       const auto host_data = Kokkos::create_mirror_view(data);
       PUParray(p, host_data.data(), host_data.size());
       Kokkos::deep_copy(data, host_data);
     } else if (p.isSizing()) {
-      // The sizer doesn't read the data, so it doesn't need to be copied
-      const auto host_data = Kokkos::create_mirror_view(data);
+      // The sizer doesn't read the data, so it doesn't need to be copied. The
+      // size is that of a block of the layout, which unpacking allocates.
+      const Kokkos::View<double*, Kokkos::HostSpace> host_data{
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "pup"),
+          PatchVariables_detail::strides(Layout, number_of_grid_points,
+                                         number_of_independent_components,
+                                         number_of_elements)
+              .span};
       PUParray(p, host_data.data(), host_data.size());
     } else {
-      const auto host_data =
-          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, data);
-      PUParray(p, host_data.data(), host_data.size());
+      // A block of the layout in host memory, which a patch that refers to a
+      // segment of a larger allocation isn't
+      const auto host_data = create_host_copy<Layout>(*this);
+      PUParray(p, host_data.span_view().data(), host_data.span());
     }
   }
 
@@ -393,10 +479,13 @@ void set_data_ref_to_element(
  * Both must have the same number of grid points and elements, and may have
  * different layouts and memory spaces.
  *
- * \details Patches with the same layout are copied as one block. Otherwise
- * the data is reordered by a kernel on `exec`, in a temporary buffer in the
- * memory space of `exec` if `exec` can't access both patches, e.g. between
- * host and device memory. A copy with a temporary buffer waits for `exec`.
+ * \details Patches with the same layout that are blocks (see
+ * `PatchVariablesWithLayout::is_block()`) are copied as one block. Otherwise
+ * the data is copied (and reordered) by a kernel on `exec`, through a
+ * temporary block in the memory space of `exec` if `exec` can't access both
+ * patches, e.g. between host and device memory, in which case the patch that
+ * `exec` can't access must be a block. A copy with a temporary block waits
+ * for `exec`.
  */
 template <typename ExecSpace, typename TagsList, typename DestinationSpace,
           PatchLayout DestinationLayout, typename SourceSpace,
@@ -422,10 +511,18 @@ void deep_copy(
   constexpr bool can_access_source =
       Kokkos::SpaceAccessibility<ExecSpace, SourceSpace>::accessible;
   if constexpr (DestinationLayout == SourceLayout) {
-    Kokkos::deep_copy(exec, destination->span_view(), source.span_view());
-  } else if constexpr (can_access_destination and can_access_source) {
+    if (destination->is_block() and source.is_block()) {
+      Kokkos::deep_copy(exec, destination->span_view(), source.span_view());
+      return;
+    }
+  }
+  if constexpr (can_access_destination and can_access_source) {
     Kokkos::deep_copy(exec, destination->view(), source.view());
   } else if constexpr (can_access_source) {
+    ASSERT(destination->is_block(),
+           "Can't copy into a patch that refers to a segment of a larger "
+           "allocation in a memory space that the execution space can't "
+           "access.");
     PatchVariablesWithLayout<TagsList, SourceSpace, DestinationLayout>
         reordered{exec, source.number_of_grid_points(),
                   source.number_of_elements()};
@@ -436,6 +533,10 @@ void deep_copy(
     static_assert(can_access_destination,
                   "The execution space must be able to access the memory "
                   "space of the source or of the destination.");
+    ASSERT(source.is_block(),
+           "Can't copy from a patch that refers to a segment of a larger "
+           "allocation in a memory space that the execution space can't "
+           "access.");
     PatchVariablesWithLayout<TagsList, DestinationSpace, SourceLayout> copy{
         exec, source.number_of_grid_points(), source.number_of_elements()};
     Kokkos::deep_copy(exec, copy.span_view(), source.span_view());
@@ -502,8 +603,8 @@ void copy_tensors(
  * copy the views of a patch between host and device memory unless the data is
  * contiguous.
  */
-template <PatchLayout Layout = PatchLayout::ElementMajor, typename TagsList,
-          typename Space, PatchLayout SourceLayout>
+template <PatchLayout Layout, typename TagsList, typename Space,
+          PatchLayout SourceLayout>
 PatchVariablesWithLayout<TagsList, Kokkos::HostSpace, Layout> create_host_copy(
     const PatchVariablesWithLayout<TagsList, Space, SourceLayout>& patch) {
   PatchVariablesWithLayout<TagsList, Kokkos::HostSpace, Layout> result{

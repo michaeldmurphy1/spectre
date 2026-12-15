@@ -23,6 +23,7 @@
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
+#include "Time/TimeStepperOnDeviceKokkos.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
@@ -184,21 +185,17 @@ class PatchBase {
     return patch_elements_.remote_data();
   }
 
-  /// The number of evolved values of each element, i.e., the number of
-  /// cells times the number of independent components of the evolved
-  /// variables
-  size_t number_of_evolved_values_per_element() const {
-    return patch_elements_.subcell_mesh().number_of_grid_points() *
-           System::variables_tag::type::number_of_independent_components;
-  }
-
   /// The time stepper history of the elements, empty and at the starting
   /// order of the `time_stepper`, as `Initialization::TimeStepperHistory`
   /// sets it up for an element
   TimeSteppers::DeviceHistory<> initial_history(
       const TimeStepper& time_stepper) const {
     return patch_elements_.initial_history(
-        time_stepper, number_of_evolved_values_per_element());
+        time_stepper,
+        TimeSteppers::history_values_of_batches<
+            typename System::variables_tag::type::tags_list>(
+            patch_elements_.subcell_mesh().number_of_grid_points(),
+            patch_elements_.number_of_elements()));
   }
 
  protected:

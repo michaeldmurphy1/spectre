@@ -46,7 +46,8 @@ double value(const size_t kind, const size_t element, const size_t index) {
 
 template <typename B>
 void fill(const gsl::not_null<B*> batch, const size_t kind) {
-  const auto host = Kokkos::create_mirror_view(batch->view());
+  const auto host_batch = create_host_copy(*batch);
+  const auto& host = host_batch.view();
   for (size_t e = 0; e < host.extent(2); ++e) {
     for (size_t c = 0; c < host.extent(1); ++c) {
       for (size_t p = 0; p < host.extent(0); ++p) {
@@ -54,7 +55,9 @@ void fill(const gsl::not_null<B*> batch, const size_t kind) {
       }
     }
   }
-  Kokkos::deep_copy(batch->view(), host);
+  const Kokkos::DefaultExecutionSpace exec{};
+  deep_copy(exec, batch, host_batch);
+  exec.fence();
 }
 
 // The batch's element `slot` holds the data of the element `original` filled
@@ -62,8 +65,7 @@ void fill(const gsl::not_null<B*> batch, const size_t kind) {
 template <typename B>
 void check_element(const B& batch, const size_t kind, const size_t slot,
                    const size_t original) {
-  const auto host =
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch.view());
+  const auto host = create_host_copy(batch).view();
   for (size_t c = 0; c < host.extent(1); ++c) {
     for (size_t p = 0; p < host.extent(0); ++p) {
       CHECK(host(p, c, slot) == value(kind, original, p + host.extent(0) * c));
@@ -82,9 +84,15 @@ void test_element_states() {
   fill(make_not_null(&batch), 1);
   fill(make_not_null(&small_batch), 2);
 
-  // Two records, the first with a value
-  const size_t values = points * Batch::number_of_independent_components;
-  TimeSteppers::DeviceHistory<> history{2, values, elements};
+  // Two records, the first with a value. The history holds the data of the
+  // whole batch, in its layout.
+  constexpr size_t components = Batch::number_of_independent_components;
+  const size_t values = points * components;
+  const auto offset = [](const auto& strides, const size_t i, const size_t c,
+                         const size_t e) {
+    return i + c * strides.component + e * strides.element;
+  };
+  TimeSteppers::DeviceHistory<> history{2, batch.span(), 1};
   const Slab slab(0.0, 1.0);
   size_t kind = 3;
   for (const auto& [time, store_value] :
@@ -98,8 +106,11 @@ void test_element_states() {
       }
       const auto host = Kokkos::create_mirror_view(view);
       for (size_t e = 0; e < elements; ++e) {
-        for (size_t i = 0; i < values; ++i) {
-          host(i, e) = value(kind, e, i);
+        for (size_t c = 0; c < components; ++c) {
+          for (size_t i = 0; i < points; ++i) {
+            host(offset(batch.strides(), i, c, e), 0) =
+                value(kind, e, i + points * c);
+          }
         }
       }
       Kokkos::deep_copy(view, host);
@@ -153,16 +164,18 @@ void test_element_states() {
     check_element(new_small_batch, 2, slot, order[slot]);
   }
   CHECK(new_history.bookkeeping() == history.bookkeeping());
-  CHECK(new_history.number_of_values() == values);
-  CHECK(new_history.number_of_elements() == elements);
+  CHECK(new_history.number_of_values() == new_batch.span());
+  CHECK(new_history.number_of_elements() == 1);
   const auto old_slots = history.host_slots();
   const auto new_slots = new_history.host_slots();
   REQUIRE(new_slots.size() == old_slots.size());
   for (size_t h = 0; h < old_slots.size(); ++h) {
     for (size_t slot = 0; slot < elements; ++slot) {
-      for (size_t i = 0; i < values; ++i) {
-        CHECK(new_slots[h][slot * values + i] ==
-              old_slots[h][order[slot] * values + i]);
+      for (size_t c = 0; c < components; ++c) {
+        for (size_t i = 0; i < points; ++i) {
+          CHECK(new_slots[h][offset(new_batch.strides(), i, c, slot)] ==
+                old_slots[h][offset(batch.strides(), i, c, order[slot])]);
+        }
       }
     }
   }
@@ -171,7 +184,8 @@ void test_element_states() {
   const auto host_value =
       Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, record.value);
   for (size_t slot = 0; slot < elements; ++slot) {
-    CHECK(host_value(1, slot) == value(3, order[slot], 1));
+    CHECK(host_value(offset(new_batch.strides(), 1, 0, slot), 0) ==
+          value(3, order[slot], 1));
   }
 
   // A patch without elements keeps the bookkeeping of its history
@@ -182,8 +196,8 @@ void test_element_states() {
   CHECK(new_batch.number_of_elements() == 0);
   CHECK(new_batch.number_of_grid_points() == points);
   CHECK(new_small_batch.number_of_elements() == 0);
-  CHECK(new_history.number_of_elements() == 0);
-  CHECK(new_history.number_of_values() == values);
+  CHECK(new_history.number_of_elements() == 1);
+  CHECK(new_history.number_of_values() == 0);
   CHECK(new_history.bookkeeping() == history.bookkeeping());
   CHECK(new_history.capacity() == history.capacity());
 

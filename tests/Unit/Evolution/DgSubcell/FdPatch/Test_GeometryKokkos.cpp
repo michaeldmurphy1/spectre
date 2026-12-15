@@ -191,10 +191,10 @@ void check_inertial_geometry(
                                         maps);
   PatchVariables<fd_patch::inertial_face_tags, Kokkos::HostSpace> host_faces{
       Kokkos::DefaultHostExecutionSpace{}, faces.number_of_grid_points(),
-      faces.number_of_elements()};
+      faces.number_of_elements(), PatchLayout::ElementMajor};
   PatchVariables<fd_patch::inertial_cell_tags, Kokkos::HostSpace> host_cells{
       Kokkos::DefaultHostExecutionSpace{}, cells.number_of_grid_points(),
-      cells.number_of_elements()};
+      cells.number_of_elements(), PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_faces), faces);
   deep_copy(exec, make_not_null(&host_cells), cells);
   exec.fence();
@@ -320,19 +320,19 @@ void check_inertial_geometry(
   PatchVariables<fd_patch::inertial_face_tags, Kokkos::HostSpace>
       host_mixed_faces{Kokkos::DefaultHostExecutionSpace{},
                        faces.number_of_grid_points(),
-                       faces.number_of_elements()};
+                       faces.number_of_elements(), PatchLayout::ElementMajor};
   PatchVariables<fd_patch::inertial_cell_tags, Kokkos::HostSpace>
       host_mixed_cells{Kokkos::DefaultHostExecutionSpace{},
                        cells.number_of_grid_points(),
-                       cells.number_of_elements()};
+                       cells.number_of_elements(), PatchLayout::ElementMajor};
   PatchVariables<fd_patch::logical_to_grid_face_tags, Kokkos::HostSpace>
       host_grid_faces{Kokkos::DefaultHostExecutionSpace{},
-                      faces.number_of_grid_points(),
-                      faces.number_of_elements()};
+                      faces.number_of_grid_points(), faces.number_of_elements(),
+                      PatchLayout::ElementMajor};
   PatchVariables<fd_patch::logical_to_grid_cell_tags, Kokkos::HostSpace>
       host_grid_cells{Kokkos::DefaultHostExecutionSpace{},
-                      cells.number_of_grid_points(),
-                      cells.number_of_elements()};
+                      cells.number_of_grid_points(), cells.number_of_elements(),
+                      PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_mixed_faces), mixed_faces);
   deep_copy(exec, make_not_null(&host_mixed_cells), mixed_cells);
   deep_copy(exec, make_not_null(&host_grid_faces), logical_to_grid.faces);
@@ -441,13 +441,15 @@ void check_time_dependent_geometry(
     geometry.compute_faces(exec, make_not_null(&faces));
   }
   PatchVariables<fd_patch::cell_geometry_tags, Kokkos::HostSpace> host_cells{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_cells, number_of_elements};
+      Kokkos::DefaultHostExecutionSpace{}, number_of_cells, number_of_elements,
+      PatchLayout::ElementMajor};
   PatchVariables<fd_patch::cell_mesh_velocity_tags, Kokkos::HostSpace>
       host_cell_mesh_velocity{Kokkos::DefaultHostExecutionSpace{},
-                              number_of_cells, number_of_elements};
+                              number_of_cells, number_of_elements,
+                              PatchLayout::ElementMajor};
   PatchVariables<fd_patch::inertial_face_tags, Kokkos::HostSpace> host_faces{
       Kokkos::DefaultHostExecutionSpace{}, faces.number_of_grid_points(),
-      faces.number_of_elements()};
+      faces.number_of_elements(), PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_cells), cells);
   deep_copy(exec, make_not_null(&host_cell_mesh_velocity), cell_mesh_velocity);
   deep_copy(exec, make_not_null(&host_faces), faces);

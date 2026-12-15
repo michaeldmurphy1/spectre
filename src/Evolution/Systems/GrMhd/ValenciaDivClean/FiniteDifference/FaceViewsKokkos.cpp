@@ -26,8 +26,6 @@ std::array<::fd::device::StridedVolumeView, 3> reconstructed_face_views(
       std::is_same_v<tmpl::front<FaceTags>,
                      tmpl::front<reconstructed_face_tags>>,
       "The face variables must start with the reconstructed variables.");
-  constexpr size_t number_of_components =
-      PatchVariables<FaceTags>::number_of_independent_components;
   constexpr size_t number_of_reconstructed_components =
       Variables<reconstructed_face_tags>::number_of_independent_components;
   const size_t points_per_face_set = faces.number_of_grid_points();
@@ -47,14 +45,14 @@ std::array<::fd::device::StridedVolumeView, 3> reconstructed_face_views(
                << face_extents.product() << ". The extents must be isotropic.");
     // The reconstructed variables are the first components of each face set,
     // and the points of a component are ordered with x varying fastest
+    const auto& storage = faces.view();
     gsl::at(result, d) = ::fd::device::StridedVolumeView(
-        faces.view().data() +
-            d * number_of_elements * number_of_components * points_per_face_set,
-        Kokkos::LayoutStride(
-            number_of_elements, number_of_components * points_per_face_set,
-            number_of_reconstructed_components, points_per_face_set,
-            face_extents[2], face_extents[1] * face_extents[0], face_extents[1],
-            face_extents[0], face_extents[0], 1));
+        storage.data() + d * number_of_elements * storage.stride(2),
+        Kokkos::LayoutStride(number_of_elements, storage.stride(2),
+                             number_of_reconstructed_components,
+                             storage.stride(1), face_extents[2],
+                             face_extents[1] * face_extents[0], face_extents[1],
+                             face_extents[0], face_extents[0], 1));
   }
   return result;
 }

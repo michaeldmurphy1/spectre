@@ -85,8 +85,7 @@ void test_reconstruct_into_face_batch(
 
   for (const auto& [batch, expected] : {std::pair{&upper, &expected_upper},
                                         std::pair{&lower, &expected_lower}}) {
-    const auto host_batch =
-        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch->view());
+    const auto host_batch = create_host_copy(*batch).view();
     for (size_t d = 0; d < 3; ++d) {
       CAPTURE(d);
       const auto host_expected = Kokkos::create_mirror_view_and_copy(

@@ -46,8 +46,8 @@ namespace fd::device {
 template <size_t Dim>
 void add_cartesian_flux_divergence(
     const Kokkos::DefaultExecutionSpace& exec, const StridedVolumeView& dt_vars,
-    const std::array<ConstVolumeView, Dim>& boundary_corrections,
-    const ConstVolumeView& det_inverse_jacobian,
+    const std::array<ConstStridedVolumeView, Dim>& boundary_corrections,
+    const ConstStridedVolumeView& det_inverse_jacobian,
     const std::array<double, Dim>& one_over_delta,
     const Index<Dim>& volume_extents);
 }  // namespace fd::device

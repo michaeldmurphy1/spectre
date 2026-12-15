@@ -161,8 +161,8 @@ void fill_lines(
     const Kokkos::DefaultExecutionSpace& exec,
     const ::fd::device::VolumeView& padded_lines,
     const ::fd::device::VolumeView& line_cells,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& slab_spacetime,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& slab_primitives,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& slab_spacetime,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& slab_primitives,
     const Kokkos::View<const double*>& ghost_cells,
     const FacePoints& slab_points, const size_t face_points,
     const size_t ghost_zone_size, const bool upper) {
@@ -232,8 +232,8 @@ void fill_lines(
 void write_ghost_variables(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double*>& outbox,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& evolved,
-    const Kokkos::View<const double***, Kokkos::LayoutLeft>& primitives,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& evolved,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& primitives,
     const Kokkos::View<const size_t*>& slots) {
   const size_t number_of_points = evolved.extent(0);
   Kokkos::parallel_for(
@@ -270,8 +270,9 @@ void write_ghost_variables(
 // lines into the batches on the subcell faces
 void extract_neighbor_side(
     const Kokkos::DefaultExecutionSpace& exec,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& reconstructed,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& reconstructed_spacetime,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& reconstructed,
+    const Kokkos::View<double***, Kokkos::LayoutStride>&
+        reconstructed_spacetime,
     const ::fd::device::VolumeView& upper_side_of_line_faces,
     const ::fd::device::VolumeView& lower_side_of_line_faces,
     const size_t face_points, const bool upper) {
@@ -566,18 +567,28 @@ FdNeighborFaces::FdNeighborFaces(
     ghost_variables_outbox.faces.emplace(
         key, std::pair{*index_of_device_slot[face.slot] * ghost_variables_size,
                        ghost_variables_size});
-    const size_t packaged_size =
-        number_of_packaged_components *
+    const size_t number_of_face_points =
         dg_mesh_.slice_away(face_directions_[face.face].dimension())
             .number_of_grid_points();
+    const size_t packaged_size =
+        number_of_packaged_components * number_of_face_points;
     const size_t packaged_offset = packaged_total;
     packaged_total += packaged_size;
     packaged_outbox.faces.emplace(key,
                                   std::pair{packaged_offset, packaged_size});
-    // From the batch of the packaged data on the faces in the direction
-    packaged_writes[face.face].push_back({.source = face.slot * packaged_size,
-                                          .destination = packaged_offset,
-                                          .size = packaged_size});
+    // From the batch of the packaged data on the faces in the direction, one
+    // block per component, into the outbox, where the face is contiguous
+    const auto packaged_strides = PatchVariables_detail::strides(
+        default_patch_layout(), number_of_face_points,
+        number_of_packaged_components, elements_.size());
+    for (size_t component = 0; component < number_of_packaged_components;
+         ++component) {
+      packaged_writes[face.face].push_back(
+          {.source = face.slot * packaged_strides.element +
+                     component * packaged_strides.component,
+           .destination = packaged_offset + component * number_of_face_points,
+           .size = number_of_face_points});
+    }
   }
   if (not device_slots.empty()) {
     device_slots_ = to_device(exec, device_slots, "DG patch FD neighbor slots");
@@ -760,9 +771,13 @@ void FdNeighborFaces::gather(
     for (size_t face = 0; face < face_directions_.size(); ++face) {
       const auto& writes = in_direction_[face].packaged_writes;
       if (not writes.empty()) {
-        const auto& source = packaged_data[face].view();
+        // The blocks are those of a batch with the default layout
+        ASSERT(packaged_data[face].layout() == default_patch_layout(),
+               "The packaged data has the layout "
+                   << packaged_data[face].layout() << " instead of "
+                   << default_patch_layout());
         writes.apply(exec, gsl::at(packaged_outbox_, buffer),
-                     Kokkos::View<const double*>{source.data(), source.span()});
+                     packaged_data[face].span_view());
       }
     }
   }
@@ -995,7 +1010,7 @@ void FdNeighborFaces::reconstruct_in_direction(
 
 void FdNeighborFaces::scatter_exterior(
     const Kokkos::DefaultExecutionSpace& exec, const size_t face,
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& exterior) const {
+    const Kokkos::View<double***, Kokkos::LayoutStride>& exterior) const {
   if (face >= in_direction_.size() or in_direction_[face].faces.empty()) {
     return;
   }

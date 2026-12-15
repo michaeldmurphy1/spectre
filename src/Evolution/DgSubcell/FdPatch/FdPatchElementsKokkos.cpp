@@ -162,7 +162,8 @@ FdPatchElements::FdPatchElements(
         exec, subcell_mesh_.number_of_grid_points(), number_of_elements};
     host_observation_cells_ =
         PatchVariables<host_inertial_cell_tags, Kokkos::SharedHostPinnedSpace>{
-            exec, subcell_mesh_.number_of_grid_points(), number_of_elements};
+            exec, subcell_mesh_.number_of_grid_points(), number_of_elements,
+            PatchLayout::ElementMajor};
   }
   update_geometry(exec, time, functions_of_time);
 }
@@ -190,8 +191,17 @@ void FdPatchElements::prepare_host_inertial_cell_geometry(
   ::domain::inertial_geometry_on_device<false>(
       exec, make_not_null(&cells), logical_to_grid_.cell_points,
       device_maps_at(exec, time, functions_of_time));
-  // The tags differ, but the layouts are the same
-  Kokkos::deep_copy(exec, host_observation_cells_.view(), cells.view());
+  // The tags differ, but the components are the same
+  static_assert(
+      PatchVariables<cell_geometry_tags>::number_of_independent_components ==
+      PatchVariables<
+          host_inertial_cell_tags>::number_of_independent_components);
+  PatchVariables<cell_geometry_tags, Kokkos::SharedHostPinnedSpace> host_cells{
+      host_observation_cells_.view().data(),
+      host_observation_cells_.number_of_grid_points(),
+      host_observation_cells_.number_of_elements(),
+      host_observation_cells_.layout()};
+  deep_copy(exec, make_not_null(&host_cells), cells);
   exec.fence("fd_patch::FdPatchElements::prepare_host_inertial_cell_geometry");
 }
 
@@ -228,8 +238,15 @@ Variables<host_inertial_cell_tags> FdPatchElements::host_inertial_cell_geometry(
   } else {
     // The grid coordinates and the logical to grid Jacobians, since the grid
     // to inertial map is the identity
+    const auto& grid_cells = logical_to_grid_.host_cells;
+    static_assert(
+        PatchVariables<
+            host_logical_to_grid_cell_tags>::number_of_independent_components ==
+        PatchVariables<
+            host_inertial_cell_tags>::number_of_independent_components);
     const PatchVariables<host_inertial_cell_tags, Kokkos::HostSpace> host_cells{
-        logical_to_grid_.host_cells.view()};
+        grid_cells.view().data(), grid_cells.number_of_grid_points(),
+        grid_cells.number_of_elements(), grid_cells.layout()};
     set_data_ref_to_element(make_not_null(&result), host_cells, slot);
   }
   return result;

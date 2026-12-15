@@ -114,27 +114,29 @@ LogicalToGrid logical_to_grid(
   face_extents[0] += 1;
   const size_t number_of_face_points = face_extents.product();
 
+  // The host buffers that the elements fill one at a time
   PatchVariables<logical_to_grid_face_tags, Kokkos::HostSpace> host_faces{
       Kokkos::DefaultHostExecutionSpace{}, number_of_face_points,
-      3 * number_of_elements};
+      3 * number_of_elements, PatchLayout::ElementMajor};
   PatchVariables<logical_to_grid_cell_tags, Kokkos::HostSpace> host_cells{
       Kokkos::DefaultHostExecutionSpace{}, subcell_mesh.number_of_grid_points(),
-      number_of_elements};
+      number_of_elements, PatchLayout::ElementMajor};
   using PointTags = ::domain::logical_to_grid_geometry_tags<3>;
   const size_t number_of_point_elements =
       with_evaluation_points ? number_of_elements : 0;
   PatchVariables<PointTags, Kokkos::HostSpace> host_cell_points{
       Kokkos::DefaultHostExecutionSpace{}, subcell_mesh.number_of_grid_points(),
-      number_of_point_elements};
+      number_of_point_elements, PatchLayout::ElementMajor};
   PatchVariables<PointTags, Kokkos::HostSpace> host_dg_points{
       Kokkos::DefaultHostExecutionSpace{}, dg_mesh.number_of_grid_points(),
-      number_of_point_elements};
+      number_of_point_elements, PatchLayout::ElementMajor};
   LogicalToGrid result{};
   result.corners = tnsr::I<DataVector, 3, Frame::Grid>{8 * number_of_elements};
   result.host_cells =
       PatchVariables<host_logical_to_grid_cell_tags, Kokkos::HostSpace>{
           Kokkos::DefaultHostExecutionSpace{},
-          subcell_mesh.number_of_grid_points(), number_of_elements};
+          subcell_mesh.number_of_grid_points(), number_of_elements,
+          PatchLayout::ElementMajor};
 
   const auto dg_logical_coords = logical_coordinates(dg_mesh);
   const auto cell_logical_coords = logical_coordinates(subcell_mesh);

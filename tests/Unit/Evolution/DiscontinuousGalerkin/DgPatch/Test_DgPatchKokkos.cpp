@@ -649,7 +649,7 @@ void test_host_geometry() {
   using tags = domain::inertial_geometry_tags<3, true>;
   PatchVariables<tags, Kokkos::HostSpace> device_geometry{
       Kokkos::DefaultHostExecutionSpace{},
-      elements.dg_mesh().number_of_grid_points(), 4};
+      elements.dg_mesh().number_of_grid_points(), 4, PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&device_geometry),
             elements.geometry().inertial());
   exec.fence();

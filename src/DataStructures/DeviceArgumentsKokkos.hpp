@@ -19,6 +19,7 @@
 
 #ifdef SPECTRE_KOKKOS
 #include "DataStructures/PatchVariablesKokkos.hpp"
+#include "DataStructures/Tags/MirrorView.hpp"
 
 namespace Tags {
 /*!

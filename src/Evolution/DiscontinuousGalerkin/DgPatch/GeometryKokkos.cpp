@@ -46,7 +46,8 @@ Geometry::Geometry(const Kokkos::DefaultExecutionSpace& exec,
   const size_t number_of_elements = element_maps.size();
   // As the compute tags of an element on the host
   PatchVariables<::domain::logical_to_grid_geometry_tags<3>, Kokkos::HostSpace>
-      host_logical_to_grid{number_of_points, number_of_elements};
+      host_logical_to_grid{number_of_points, number_of_elements,
+                           PatchLayout::ElementMajor};
   const auto logical_coordinates = ::logical_coordinates(mesh);
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     Variables<::domain::logical_to_grid_geometry_tags<3>> element{};

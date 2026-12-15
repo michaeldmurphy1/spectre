@@ -18,8 +18,8 @@ namespace fd::device {
 template <size_t Dim>
 void add_cartesian_flux_divergence(
     const Kokkos::DefaultExecutionSpace& exec, const StridedVolumeView& dt_vars,
-    const std::array<ConstVolumeView, Dim>& boundary_corrections,
-    const ConstVolumeView& det_inverse_jacobian,
+    const std::array<ConstStridedVolumeView, Dim>& boundary_corrections,
+    const ConstStridedVolumeView& det_inverse_jacobian,
     const std::array<double, Dim>& one_over_delta,
     const Index<Dim>& volume_extents) {
   ASSERT(detail::ghost_width(dt_vars, volume_extents) == 0,
@@ -30,7 +30,7 @@ void add_cartesian_flux_divergence(
          "The determinant of the inverse Jacobian must have the extents of "
          "the volume data and one variable");
   Kokkos::Array<int, 3> extents{1, 1, 1};
-  Kokkos::Array<ConstVolumeView, Dim> corrections{};
+  Kokkos::Array<ConstStridedVolumeView, Dim> corrections{};
   Kokkos::Array<double, Dim> inverse_spacings{};
   for (size_t d = 0; d < Dim; ++d) {
     extents[d] = static_cast<int>(volume_extents[d]);
@@ -82,13 +82,14 @@ void add_cartesian_flux_divergence(
 
 #define DIM(data) BOOST_PP_TUPLE_ELEM(0, data)
 
-#define INSTANTIATION(r, data)                                            \
-  template void add_cartesian_flux_divergence(                            \
-      const Kokkos::DefaultExecutionSpace& exec,                          \
-      const StridedVolumeView& dt_vars,                                   \
-      const std::array<ConstVolumeView, DIM(data)>& boundary_corrections, \
-      const ConstVolumeView& det_inverse_jacobian,                        \
-      const std::array<double, DIM(data)>& one_over_delta,                \
+#define INSTANTIATION(r, data)                             \
+  template void add_cartesian_flux_divergence(             \
+      const Kokkos::DefaultExecutionSpace& exec,           \
+      const StridedVolumeView& dt_vars,                    \
+      const std::array<ConstStridedVolumeView, DIM(data)>& \
+          boundary_corrections,                            \
+      const ConstStridedVolumeView& det_inverse_jacobian,  \
+      const std::array<double, DIM(data)>& one_over_delta, \
       const Index<DIM(data)>& volume_extents);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))

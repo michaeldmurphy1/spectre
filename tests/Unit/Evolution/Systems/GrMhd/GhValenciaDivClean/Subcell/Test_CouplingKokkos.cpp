@@ -76,8 +76,8 @@ auto batch_view(const Batch& batch) {
 template <typename TagsList>
 PatchVariables<TagsList> to_device(
     const std::vector<Variables<TagsList>>& elements) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{number_of_points,
-                                                         number_of_elements};
+  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      number_of_points, number_of_elements, PatchLayout::ElementMajor};
   for (size_t e = 0; e < number_of_elements; ++e) {
     Variables<TagsList> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -93,8 +93,8 @@ PatchVariables<TagsList> to_device(
 template <typename TagsList>
 std::vector<Variables<TagsList>> to_host(
     const PatchVariables<TagsList>& batch) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{number_of_points,
-                                                         number_of_elements};
+  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      number_of_points, number_of_elements, PatchLayout::ElementMajor};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();

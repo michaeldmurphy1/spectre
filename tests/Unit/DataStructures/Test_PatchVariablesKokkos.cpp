@@ -3,8 +3,10 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <string>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
@@ -15,6 +17,7 @@
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/TestTags.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
+#include "Utilities/GetOutput.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
@@ -23,9 +26,11 @@ namespace {
 using ScalarTag = TestHelpers::Tags::Scalar<DataVector>;
 using VectorTag = TestHelpers::Tags::Vector<DataVector>;
 using tags = tmpl::list<ScalarTag, VectorTag>;
+constexpr size_t num_components = 4;
 
 constexpr size_t num_points = 5;
 constexpr size_t num_elements = 3;
+constexpr std::array layouts{PatchLayout::Flat, PatchLayout::ElementMajor};
 
 // A unique value for every grid point, tensor component and element
 KOKKOS_INLINE_FUNCTION double value(const size_t i, const size_t component,
@@ -50,57 +55,176 @@ void fill_on_device(const PatchVariables<tags>& patch) {
         vector_y(i, e) = value(i, 2, e);
         vector_z(i, e) = value(i, 3, e);
       });
+  Kokkos::fence();
 }
 
-void test_layout_and_elements() {
-  const PatchVariables<tags> patch{num_points, num_elements};
-  CHECK(patch.number_of_grid_points() == num_points);
-  CHECK(patch.number_of_elements() == num_elements);
-  fill_on_device(patch);
-
+template <typename Space>
+void check_values(const PatchVariables<tags, Space>& patch) {
+  const auto host = create_host_copy(patch);
   for (size_t e = 0; e < num_elements; ++e) {
-    CAPTURE(e);
-    const auto element = patch.element(e);
-    // The element shares the memory of the patch
-    CHECK(element.view().data() ==
-          Kokkos::subview(patch.view(), 0, 0, e).data());
-    CHECK(element.number_of_grid_points() == num_points);
-    Variables<tags> host_element{};
-    copy_to_host(make_not_null(&host_element), element);
-    // Each element has the layout of a `Variables`
-    for (size_t i = 0; i < num_points; ++i) {
-      CHECK(get(get<ScalarTag>(host_element))[i] == value(i, 0, e));
-      for (size_t d = 0; d < 3; ++d) {
-        CHECK(get<VectorTag>(host_element).get(d)[i] == value(i, d + 1, e));
+    for (size_t component = 0; component < num_components; ++component) {
+      for (size_t i = 0; i < num_points; ++i) {
+        CHECK(host.view()(i, component, e) == value(i, component, e));
       }
+    }
+  }
+}
+
+void test_layouts() {
+  CHECK(get_output(PatchLayout::Flat) == "Flat");
+  CHECK(get_output(PatchLayout::ElementMajor) == "ElementMajor");
+  for (const PatchLayout layout : layouts) {
+    CAPTURE(layout);
+    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    CHECK(patch.number_of_grid_points() == num_points);
+    CHECK(patch.number_of_elements() == num_elements);
+    CHECK(patch.layout() == layout);
+    const auto strides = patch.strides();
+    CHECK(patch.view().stride(0) == 1);
+    CHECK(patch.view().stride(1) == strides.component);
+    CHECK(patch.view().stride(2) == strides.element);
+    CHECK(patch.span_view().extent(0) == patch.span());
+    if (layout == PatchLayout::ElementMajor) {
+      CHECK(strides.component == num_points);
+      CHECK(strides.element == num_points * num_components);
+      CHECK(patch.span() == num_points * num_components * num_elements);
+    } else {
+      // Each component starts at a multiple of 128 bytes, after all values of
+      // the previous one
+      CHECK(strides.element == num_points);
+      CHECK(strides.component % 16 == 0);
+      CHECK(strides.component >= num_points * num_elements);
+      CHECK(patch.span() == (num_components - 1) * strides.component +
+                                num_points * num_elements);
+    }
+    fill_on_device(patch);
+    check_values(patch);
+
+    // Each component of each element is contiguous in every layout
+    for (size_t e = 0; e < num_elements; ++e) {
+      CAPTURE(e);
+      Variables<tags> host_element{};
+      copy_element_to_host(Kokkos::DefaultExecutionSpace{},
+                           make_not_null(&host_element), patch, e);
+      CHECK(host_element.number_of_grid_points() == num_points);
+      for (size_t i = 0; i < num_points; ++i) {
+        CHECK(get(get<ScalarTag>(host_element))[i] == value(i, 0, e));
+        for (size_t d = 0; d < 3; ++d) {
+          CHECK(get<VectorTag>(host_element).get(d)[i] == value(i, d + 1, e));
+        }
+      }
+    }
+
+    // A patch that refers to the data of another
+    const PatchVariables<tags> reference{patch.view().data(), num_points,
+                                         num_elements, layout};
+    CHECK(reference.view().data() == patch.view().data());
+    check_values(reference);
+  }
+  // A large flat patch whose components would be a power of two apart
+  const size_t large_points = 4096;
+  const auto large_strides = PatchVariables_detail::strides(
+      PatchLayout::Flat, large_points, num_components, 16);
+  CHECK(large_strides.component % 16 == 0);
+  CHECK(large_strides.component > large_points * 16);
+  CHECK((large_strides.component & (large_strides.component - 1)) != 0);
+  CHECK(PatchVariables_detail::strides(PatchLayout::Flat, num_points,
+                                       num_components, 0)
+            .span == 0);
+}
+
+// The padding of the flat layout holds zeros, and the values are signaling
+// NaNs with `SPECTRE_NAN_INIT`, with and without an execution space instance
+void test_initialization() {
+  const Kokkos::DefaultExecutionSpace exec{};
+  for (const PatchLayout layout : layouts) {
+    CAPTURE(layout);
+    const PatchVariables<tags> with_exec{exec, num_points, num_elements,
+                                         layout};
+    const PatchVariables<tags> without_exec{num_points, num_elements, layout};
+    exec.fence();
+    const ScopedFpeState disable_fpes(false);
+    for (const auto* patch : {&with_exec, &without_exec}) {
+      const auto all_data = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace{}, patch->span_view());
+      const auto strides = patch->strides();
+      for (size_t k = 0; k < patch->span(); ++k) {
+        const size_t component = k / strides.component;
+        const bool is_value =
+            layout == PatchLayout::ElementMajor or
+            k - component * strides.component < num_points * num_elements;
+        if (not is_value) {
+          CHECK(all_data(k) == 0.0);
+        }
+#ifdef SPECTRE_NAN_INIT
+        if (is_value) {
+          CHECK(std::isnan(all_data(k)));
+        }
+#endif  // SPECTRE_NAN_INIT
+      }
+    }
+  }
+}
+
+// Copies between all layouts and memory spaces
+void test_deep_copy() {
+  const Kokkos::DefaultExecutionSpace exec{};
+  for (const PatchLayout source_layout : layouts) {
+    for (const PatchLayout destination_layout : layouts) {
+      CAPTURE(source_layout);
+      CAPTURE(destination_layout);
+      const PatchVariables<tags> source{num_points, num_elements,
+                                        source_layout};
+      fill_on_device(source);
+      PatchVariables<tags> device_copy{num_points, num_elements,
+                                       destination_layout};
+      deep_copy(exec, make_not_null(&device_copy), source);
+      exec.fence();
+      check_values(device_copy);
+      PatchVariables<tags, Kokkos::HostSpace> host_copy{
+          num_points, num_elements, destination_layout};
+      deep_copy(exec, make_not_null(&host_copy), source);
+      exec.fence();
+      check_values(host_copy);
+      PatchVariables<tags> back_on_device{num_points, num_elements,
+                                          source_layout};
+      deep_copy(exec, make_not_null(&back_on_device), host_copy);
+      exec.fence();
+      check_values(back_on_device);
+      CHECK(create_host_copy(source, destination_layout).layout() ==
+            destination_layout);
     }
   }
 }
 
 // A single grid point of a patch in device memory is copied to the host
 void test_extract_point_to_host() {
-  const PatchVariables<tags> patch{num_points, num_elements};
-  fill_on_device(patch);
-  const Kokkos::DefaultExecutionSpace exec{};
-  for (size_t e = 0; e < num_elements; ++e) {
-    for (size_t i = 0; i < num_points; ++i) {
-      CAPTURE(e);
-      CAPTURE(i);
-      const Scalar<double> scalar = extract_point_to_host(
-          exec, get<Tags::PatchView<ScalarTag>>(patch), i, e);
-      CHECK(get(scalar) == value(i, 0, e));
-      const tnsr::I<double, 3> vector = extract_point_to_host(
-          exec, get<Tags::PatchView<VectorTag>>(patch), i, e);
-      for (size_t d = 0; d < 3; ++d) {
-        CHECK(vector.get(d) == value(i, d + 1, e));
+  for (const PatchLayout layout : layouts) {
+    CAPTURE(layout);
+    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    fill_on_device(patch);
+    const Kokkos::DefaultExecutionSpace exec{};
+    for (size_t e = 0; e < num_elements; ++e) {
+      for (size_t i = 0; i < num_points; ++i) {
+        CAPTURE(e);
+        CAPTURE(i);
+        const Scalar<double> scalar = extract_point_to_host(
+            exec, get<Tags::PatchView<ScalarTag>>(patch), i, e);
+        CHECK(get(scalar) == value(i, 0, e));
+        const tnsr::I<double, 3> vector = extract_point_to_host(
+            exec, get<Tags::PatchView<VectorTag>>(patch), i, e);
+        for (size_t d = 0; d < 3; ++d) {
+          CHECK(vector.get(d) == value(i, d + 1, e));
+        }
       }
     }
   }
 }
 
-void test_host_patch() {
-  const PatchVariables<tags, Kokkos::HostSpace> host_patch{num_points,
-                                                           num_elements};
+// Host code fills the elements of an element-major host patch one at a time
+void test_host_elements() {
+  const PatchVariables<tags, Kokkos::HostSpace> host_patch{
+      num_points, num_elements, PatchLayout::ElementMajor};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<tags> host_element{};
     set_data_ref_to_element(make_not_null(&host_element), host_patch, e);
@@ -115,70 +239,43 @@ void test_host_patch() {
       }
     }
   }
-
+  check_values(host_patch);
   PatchVariables<tags> device_patch{num_points, num_elements};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&device_patch), host_patch);
+  exec.fence();
+  check_values(device_patch);
 
-  const PatchVariables<tags> expected{num_points, num_elements};
-  fill_on_device(expected);
-  const auto device_values = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace{}, device_patch.view());
-  const auto expected_values =
-      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, expected.view());
-  for (size_t e = 0; e < num_elements; ++e) {
-    for (size_t component = 0; component < 4; ++component) {
-      for (size_t i = 0; i < num_points; ++i) {
-        CHECK(device_values(i, component, e) ==
-              expected_values(i, component, e));
-      }
-    }
-  }
-}
-
-// Newly allocated data is filled with signaling NaNs, with and without an
-// execution space instance
-void test_nan_init() {
-#ifdef SPECTRE_NAN_INIT
-  const Kokkos::DefaultExecutionSpace exec{};
-  const PatchVariables<tags> with_exec{exec, num_points, num_elements};
-  const PatchVariables<tags> without_exec{num_points, num_elements};
-  const ScopedFpeState disable_fpes(false);
-  for (const auto* patch : {&with_exec, &without_exec}) {
-    const auto values =
-        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, patch->view());
-    for (size_t e = 0; e < num_elements; ++e) {
-      for (size_t component = 0; component < 4; ++component) {
-        for (size_t i = 0; i < num_points; ++i) {
-          CHECK(std::isnan(values(i, component, e)));
-        }
-      }
-    }
-  }
-#endif  // SPECTRE_NAN_INIT
+#ifdef SPECTRE_DEBUG
+  const PatchVariables<tags, Kokkos::HostSpace> flat_host_patch{
+      num_points, num_elements, PatchLayout::Flat};
+  Variables<tags> host_element{};
+  CHECK_THROWS_WITH(
+      set_data_ref_to_element(make_not_null(&host_element), flat_host_patch, 0),
+      Catch::Matchers::ContainsSubstring(
+          "can only refer to an element of a patch with the ElementMajor"));
+  CHECK_THROWS_WITH(flat_host_patch.element(0),
+                    Catch::Matchers::ContainsSubstring(
+                        "Only the elements of a patch with the ElementMajor"));
+#endif  // SPECTRE_DEBUG
 }
 
 // Serialization copies the data through the host into new memory
 void test_serialization() {
-  const PatchVariables<tags> patch{num_points, num_elements};
-  fill_on_device(patch);
-  const auto deserialized = serialize_and_deserialize(patch);
-  CHECK(deserialized.number_of_grid_points() == num_points);
-  CHECK(deserialized.number_of_elements() == num_elements);
-  CHECK(deserialized.view().data() != patch.view().data());
-  for (size_t e = 0; e < num_elements; ++e) {
-    Variables<tags> host_element{};
-    copy_to_host(make_not_null(&host_element), deserialized.element(e));
-    for (size_t i = 0; i < num_points; ++i) {
-      CHECK(get(get<ScalarTag>(host_element))[i] == value(i, 0, e));
-      for (size_t d = 0; d < 3; ++d) {
-        CHECK(get<VectorTag>(host_element).get(d)[i] == value(i, d + 1, e));
-      }
-    }
+  for (const PatchLayout layout : layouts) {
+    CAPTURE(layout);
+    const PatchVariables<tags> patch{num_points, num_elements, layout};
+    fill_on_device(patch);
+    const auto deserialized = serialize_and_deserialize(patch);
+    CHECK(deserialized.number_of_grid_points() == num_points);
+    CHECK(deserialized.number_of_elements() == num_elements);
+    CHECK(deserialized.layout() == layout);
+    CHECK(deserialized.view().data() != patch.view().data());
+    check_values(deserialized);
+    // The views of the tensors refer to the new memory
+    CHECK(get(get<Tags::PatchView<ScalarTag>>(deserialized)).data() ==
+          deserialized.view().data());
   }
-  // The views of the tensors refer to the new memory
-  CHECK(get(get<Tags::PatchView<ScalarTag>>(deserialized)).data() ==
-        deserialized.view().data());
   const auto empty = serialize_and_deserialize(PatchVariables<tags>{});
   CHECK(empty.number_of_elements() == 0);
 }
@@ -186,9 +283,10 @@ void test_serialization() {
 
 SPECTRE_TEST_CASE("Unit.DataStructures.PatchVariables",
                   "[DataStructures][Unit][Kokkos]") {
-  test_layout_and_elements();
+  test_layouts();
+  test_initialization();
+  test_deep_copy();
   test_extract_point_to_host();
-  test_host_patch();
-  test_nan_init();
+  test_host_elements();
   test_serialization();
 }

@@ -4,8 +4,8 @@
 #pragma once
 
 #include <cstddef>
+#include <ostream>
 #include <pup.h>
-#include <utility>
 
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/TaggedTuple.hpp"
@@ -39,6 +39,62 @@ struct PatchView : db::PrefixTag {
 };
 }  // namespace Tags
 
+/*!
+ * \brief The order of the data of a `PatchVariables` in memory.
+ *
+ * - `Flat`: all grid points of all elements of the first tensor component,
+ *   then those of the second, and so on, i.e. the layout of a `Variables`
+ *   whose grid points are those of all elements. Each component starts at a
+ *   multiple of 128 bytes, and the distance between components is never a
+ *   large power of two (see `PatchVariables_detail::strides`).
+ * - `ElementMajor`: the data of each element in the layout of a `Variables`,
+ *   one element after the other, so that a `Variables` can refer to the data
+ *   of an element (see `set_data_ref_to_element`), e.g. in host buffers that
+ *   host code reads or writes element by element.
+ */
+enum class PatchLayout { Flat, ElementMajor };
+
+inline std::ostream& operator<<(std::ostream& os, const PatchLayout layout) {
+  return os << (layout == PatchLayout::Flat ? "Flat" : "ElementMajor");
+}
+
+/// The layout of a `PatchVariables` that is allocated without one
+constexpr PatchLayout default_patch_layout() {
+  return PatchLayout::ElementMajor;
+}
+
+namespace PatchVariables_detail {
+/// The distances in memory between the tensor components and between the
+/// elements of a `PatchVariables`, and the number of doubles its data spans
+struct Strides {
+  size_t component = 0;
+  size_t element = 0;
+  size_t span = 0;
+};
+
+inline Strides strides(const PatchLayout layout,
+                       const size_t number_of_grid_points,
+                       const size_t number_of_components,
+                       const size_t number_of_elements) {
+  const size_t values_per_component =
+      number_of_grid_points * number_of_elements;
+  if (values_per_component == 0 or number_of_components == 0) {
+    return {};
+  }
+  if (layout == PatchLayout::ElementMajor) {
+    return {number_of_grid_points, number_of_grid_points * number_of_components,
+            values_per_component * number_of_components};
+  }
+  // Each component starts at a multiple of 16 doubles (128 bytes), and the 48
+  // doubles more keep the distance between components from being a large
+  // power of two, which would map the components that a thread reads to the
+  // same cache sets.
+  const size_t component_stride = (values_per_component + 15) / 16 * 16 + 48;
+  return {component_stride, number_of_grid_points,
+          (number_of_components - 1) * component_stride + values_per_component};
+}
+}  // namespace PatchVariables_detail
+
 /// \cond
 template <typename TagsList,
           typename Space = typename Kokkos::DefaultExecutionSpace::memory_space>
@@ -49,21 +105,32 @@ class PatchVariables;
  * \brief The variables `Tags` of a patch of elements in one allocation in the
  * Kokkos memory space `Space`.
  *
- * The data of each element has the same layout as a `Variables<Tags>`: all
- * grid points of the first tensor component, then all grid points of the
- * second, and so on. The elements follow each other in memory. All elements
- * have the same number of grid points.
- *
- * The data can be accessed in two ways, both without copying:
+ * All elements have the same number of grid points. The order of the data in
+ * memory is the `PatchLayout` of the patch (see `layout()`), which is
+ * `default_patch_layout()` unless the constructor is given another. Code that
+ * works on the data doesn't depend on the layout:
  * - `get<Tags::PatchView<Tag>>(patch)` is the tensor `Tag` of all elements.
  *   Each component is a view indexed by grid point and element, `(i, e)`,
  *   e.g. for kernels that loop over the grid points of all elements.
- * - `patch.element(e)` is a `Variables` of the `Tags::MirrorView<Tags>` of the
- *   element `e`, e.g. for code that works on one element at a time.
+ * - `view()` is all data, indexed by grid point, tensor component and element,
+ *   `(i, c, e)`.
+ * - `deep_copy` copies between patches of any layouts, and
+ *   `copy_element_to_host` copies the data of one element into a `Variables`.
+ *
+ * Only code that works on one element at a time through a `Variables` that
+ * refers to the data of the element (see `set_data_ref_to_element` and
+ * `element()`) needs the `PatchLayout::ElementMajor` layout, which such
+ * buffers, e.g. on the host, ask for.
+ *
+ * The data `span()` may be larger than the values, e.g. the padding between
+ * the components of the `PatchLayout::Flat` layout. The padding holds zeros,
+ * so that code that works on all data of the allocation without knowing the
+ * layout (e.g. the time stepper, see `TimeSteppers::DeviceHistory`) doesn't
+ * produce NaNs or floating-point exceptions from it.
  *
  * `Tags` hold `Tensor<DataVector>`s, like the tags of a host `Variables`. With
- * `SPECTRE_NAN_INIT`, newly allocated data is set to signaling NaNs, like for
- * `Variables`.
+ * `SPECTRE_NAN_INIT`, newly allocated values are set to signaling NaNs, like
+ * for `Variables`.
  *
  * Unlike a `Variables`, a `PatchVariables` behaves like a `Kokkos::View`:
  * copies share the data, and a `const` patch still gives write access to its
@@ -77,8 +144,10 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
   static constexpr size_t number_of_independent_components =
       (... + Tags::type::size());
   /// The storage, indexed by grid point, tensor component and element
-  using storage_type = Kokkos::View<double***, Kokkos::LayoutLeft, Space>;
-  /// The `Variables` of one element
+  using storage_type = Kokkos::View<double***, Kokkos::LayoutStride, Space>;
+  /// All data of the allocation, including the padding of the layout
+  using span_type = Kokkos::View<double*, Space, Kokkos::MemoryUnmanaged>;
+  /// The `Variables` of one element (see `element()`)
   using element_type =
       Variables<tmpl::list<::Tags::MirrorView<Tags, Space>...>>;
 
@@ -87,8 +156,9 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
   /// @{
   /*!
    * \brief Allocate the data of `number_of_elements` elements with
-   * `number_of_grid_points` grid points each. The data is only initialized
-   * with `SPECTRE_NAN_INIT`.
+   * `number_of_grid_points` grid points each, in the `layout`. The values are
+   * only initialized with `SPECTRE_NAN_INIT`, the padding of the layout is
+   * set to zero.
    *
    * The allocation and initialization are enqueued on the execution space
    * instance `exec`, so work that uses the data must run on the same instance
@@ -99,15 +169,32 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
   template <typename ExecSpace>
     requires Kokkos::is_execution_space_v<ExecSpace>
   PatchVariables(const ExecSpace& exec, const size_t number_of_grid_points,
-                 const size_t number_of_elements)
-      : PatchVariables(storage_type{
-            Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                               "PatchVariables"),
-            number_of_grid_points, number_of_independent_components,
-            number_of_elements}) {
+                 const size_t number_of_elements,
+                 const PatchLayout layout = default_patch_layout())
+      : layout_(layout) {
     static_assert(Kokkos::SpaceAccessibility<ExecSpace, Space>::accessible,
                   "The execution space must be able to access the memory space "
                   "of the PatchVariables.");
+    storage_ = storage_type{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "PatchVariables"),
+        make_layout(layout, number_of_grid_points, number_of_elements)};
+    const auto layout_strides = strides();
+    if (layout_strides.span > number_of_grid_points *
+                                  number_of_independent_components *
+                                  number_of_elements) {
+      // The padding between the components
+      Kokkos::deep_copy(
+          exec,
+          Kokkos::View<double**, Kokkos::LayoutStride, Space,
+                       Kokkos::MemoryUnmanaged>{
+              storage_.data() + number_of_grid_points * number_of_elements,
+              Kokkos::LayoutStride(
+                  layout_strides.component -
+                      number_of_grid_points * number_of_elements,
+                  1, number_of_independent_components - 1,
+                  layout_strides.component)},
+          0.0);
+    }
 #ifdef SPECTRE_NAN_INIT
     // Like `Variables`, so that reading uninitialized data is caught. Kokkos
     // compares the fill value to zero to decide whether it can memset, which
@@ -115,38 +202,50 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
     const ScopedFpeState disable_fpes(false);
     Kokkos::deep_copy(exec, storage_, make_signaling_NaN<double>());
 #endif  // SPECTRE_NAN_INIT
+    set_patch_views();
   }
 
   PatchVariables(const size_t number_of_grid_points,
-                 const size_t number_of_elements)
+                 const size_t number_of_elements,
+                 const PatchLayout layout = default_patch_layout())
       : PatchVariables(typename Space::execution_space{}, number_of_grid_points,
-                       number_of_elements) {
+                       number_of_elements, layout) {
     typename Space::execution_space{}.fence("PatchVariables");
   }
   /// @}
 
-  explicit PatchVariables(storage_type storage) : storage_(std::move(storage)) {
-    ASSERT(storage_.extent(1) == number_of_independent_components,
-           "The storage has " << storage_.extent(1)
-                              << " tensor components, but the tags have "
-                              << number_of_independent_components);
-    size_t component_offset = 0;
-    tmpl::for_each<tags_list>(
-        [this, &component_offset]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-          auto& tensor = get<::Tags::PatchView<Tag, Space>>(patch_views_);
-          for (size_t i = 0; i < tensor.size(); ++i) {
-            tensor[i] = Kokkos::subview(storage_, Kokkos::ALL(),
-                                        component_offset, Kokkos::ALL());
-            ++component_offset;
-          }
-        });
+  /// A patch that refers to the data at `data` in the `layout`, without
+  /// owning it, e.g. a slot of a `TimeSteppers::DeviceHistory` (see
+  /// `TimeSteppers::derivative_batch`)
+  PatchVariables(double* const data, const size_t number_of_grid_points,
+                 const size_t number_of_elements, const PatchLayout layout)
+      : storage_(data, make_layout(layout, number_of_grid_points,
+                                   number_of_elements)),
+        layout_(layout) {
+    set_patch_views();
   }
 
   size_t number_of_grid_points() const { return storage_.extent(0); }
   size_t number_of_elements() const { return storage_.extent(2); }
+  PatchLayout layout() const { return layout_; }
 
   /// The storage, indexed by grid point, tensor component and element
   const storage_type& view() const { return storage_; }
+
+  /// The number of doubles from the first to the last value in memory
+  size_t span() const { return strides().span; }
+
+  /// All data of the allocation, including the padding of the layout, e.g.
+  /// to copy it to another patch with the same layout
+  span_type span_view() const { return span_type{storage_.data(), span()}; }
+
+  /// The distances in memory between the tensor components and between the
+  /// elements
+  PatchVariables_detail::Strides strides() const {
+    return PatchVariables_detail::strides(layout_, number_of_grid_points(),
+                                          number_of_independent_components,
+                                          number_of_elements());
+  }
 
   /// Serialization copies the data through the host. A deserialized patch
   /// owns new memory, so views of the original data don't refer to it.
@@ -156,36 +255,45 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
     size_t number_of_elements = this->number_of_elements();
     p | number_of_grid_points;
     p | number_of_elements;
+    p | layout_;
     if (p.isUnpacking()) {
       *this = number_of_grid_points * number_of_elements == 0
                   ? PatchVariables{}
-                  : PatchVariables{number_of_grid_points, number_of_elements};
+                  : PatchVariables{number_of_grid_points, number_of_elements,
+                                   layout_};
     }
-    if (storage_.size() == 0) {
+    if (span() == 0) {
       return;
     }
+    const auto data = span_view();
     if (p.isUnpacking()) {
-      const auto host_storage = Kokkos::create_mirror_view(storage_);
-      PUParray(p, host_storage.data(), host_storage.size());
-      Kokkos::deep_copy(storage_, host_storage);
+      const auto host_data = Kokkos::create_mirror_view(data);
+      PUParray(p, host_data.data(), host_data.size());
+      Kokkos::deep_copy(data, host_data);
     } else if (p.isSizing()) {
       // The sizer doesn't read the data, so it doesn't need to be copied
-      const auto host_storage = Kokkos::create_mirror_view(storage_);
-      PUParray(p, host_storage.data(), host_storage.size());
+      const auto host_data = Kokkos::create_mirror_view(data);
+      PUParray(p, host_data.data(), host_data.size());
     } else {
-      const auto host_storage =
-          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, storage_);
-      PUParray(p, host_storage.data(), host_storage.size());
+      const auto host_data =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, data);
+      PUParray(p, host_data.data(), host_data.size());
     }
   }
 
-  /// The data of the element `e`, which shares the memory of the patch
+  /// The data of the element `e` of a patch with the
+  /// `PatchLayout::ElementMajor` layout, which refers to the memory of the
+  /// patch without owning it
   element_type element(const size_t e) const {
+    ASSERT(layout_ == PatchLayout::ElementMajor,
+           "Only the elements of a patch with the ElementMajor layout are "
+           "Variables, but the layout is "
+               << layout_);
     ASSERT(e < number_of_elements(),
            "Element " << e << " is not in the patch of " << number_of_elements()
                       << " elements");
     return element_type{typename element_type::storage_type{
-        Kokkos::subview(storage_, Kokkos::ALL(), Kokkos::ALL(), e)}};
+        storage_.data() + e * strides().element, number_of_grid_points()}};
   }
 
   template <typename Tag>
@@ -201,7 +309,32 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
   }
 
  private:
+  static Kokkos::LayoutStride make_layout(const PatchLayout layout,
+                                          const size_t number_of_grid_points,
+                                          const size_t number_of_elements) {
+    const auto layout_strides = PatchVariables_detail::strides(
+        layout, number_of_grid_points, number_of_independent_components,
+        number_of_elements);
+    return Kokkos::LayoutStride(
+        number_of_grid_points, 1, number_of_independent_components,
+        layout_strides.component, number_of_elements, layout_strides.element);
+  }
+
+  void set_patch_views() {
+    size_t component_offset = 0;
+    tmpl::for_each<tags_list>(
+        [this, &component_offset]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+          auto& tensor = get<::Tags::PatchView<Tag, Space>>(patch_views_);
+          for (size_t i = 0; i < tensor.size(); ++i) {
+            tensor[i] = Kokkos::subview(storage_, Kokkos::ALL(),
+                                        component_offset, Kokkos::ALL());
+            ++component_offset;
+          }
+        });
+  }
+
   storage_type storage_{};
+  PatchLayout layout_ = PatchLayout::Flat;
   tuples::TaggedTuple<::Tags::PatchView<Tags, Space>...> patch_views_{};
 };
 
@@ -212,7 +345,8 @@ class PatchVariables<tmpl::list<Tags...>, Space> {
  * This lets host code that works on `Variables<Tags>` (with `DataVector`s)
  * write directly into a patch that is then copied to the device in one go, or
  * read a patch that was copied from the device. The patch can be in any memory
- * space the host can access, e.g. pinned host memory.
+ * space the host can access, e.g. pinned host memory, and must have the
+ * `PatchLayout::ElementMajor` layout.
  */
 template <typename... Tags, typename Space>
   requires(static_cast<bool>(
@@ -221,6 +355,10 @@ void set_data_ref_to_element(
     const gsl::not_null<Variables<tmpl::list<Tags...>>*> host_element,
     const PatchVariables<tmpl::list<Tags...>, Space>& host_patch,
     const size_t e) {
+  ASSERT(host_patch.layout() == PatchLayout::ElementMajor,
+         "A Variables can only refer to an element of a patch with the "
+         "ElementMajor layout, but the layout is "
+             << host_patch.layout());
   ASSERT(e < host_patch.number_of_elements(),
          "Element " << e << " is not in the patch of "
                     << host_patch.number_of_elements() << " elements");
@@ -232,8 +370,16 @@ void set_data_ref_to_element(
       host_patch.number_of_grid_points() * number_of_components);
 }
 
-/// Enqueue the copy of the patch `source` into `destination` on `exec`. Both
-/// must have the same number of grid points and elements.
+/*!
+ * \brief Enqueue the copy of the patch `source` into `destination` on `exec`.
+ * Both must have the same number of grid points and elements, and may have
+ * different layouts and memory spaces.
+ *
+ * \details Patches with the same layout are copied as one block. Otherwise
+ * the data is reordered by a kernel on `exec`, in a temporary buffer in the
+ * memory space of `exec` if `exec` can't access both patches, e.g. between
+ * host and device memory. A copy with a temporary buffer waits for `exec`.
+ */
 template <typename ExecSpace, typename TagsList, typename DestinationSpace,
           typename SourceSpace>
   requires Kokkos::is_execution_space_v<ExecSpace>
@@ -241,7 +387,97 @@ void deep_copy(const ExecSpace& exec,
                const gsl::not_null<PatchVariables<TagsList, DestinationSpace>*>
                    destination,
                const PatchVariables<TagsList, SourceSpace>& source) {
-  Kokkos::deep_copy(exec, destination->view(), source.view());
+  ASSERT(
+      destination->number_of_grid_points() == source.number_of_grid_points() and
+          destination->number_of_elements() == source.number_of_elements(),
+      "Can't copy a patch of "
+          << source.number_of_elements() << " elements with "
+          << source.number_of_grid_points() << " grid points into one of "
+          << destination->number_of_elements() << " elements with "
+          << destination->number_of_grid_points());
+  if (destination->layout() == source.layout()) {
+    Kokkos::deep_copy(exec, destination->span_view(), source.span_view());
+    return;
+  }
+  constexpr bool can_access_destination =
+      Kokkos::SpaceAccessibility<ExecSpace, DestinationSpace>::accessible;
+  constexpr bool can_access_source =
+      Kokkos::SpaceAccessibility<ExecSpace, SourceSpace>::accessible;
+  if constexpr (can_access_destination and can_access_source) {
+    Kokkos::deep_copy(exec, destination->view(), source.view());
+  } else if constexpr (can_access_source) {
+    PatchVariables<TagsList, SourceSpace> reordered{
+        exec, source.number_of_grid_points(), source.number_of_elements(),
+        destination->layout()};
+    Kokkos::deep_copy(exec, reordered.view(), source.view());
+    Kokkos::deep_copy(exec, destination->span_view(), reordered.span_view());
+    exec.fence("deep_copy of PatchVariables");
+  } else {
+    static_assert(can_access_destination,
+                  "The execution space must be able to access the memory "
+                  "space of the source or of the destination.");
+    PatchVariables<TagsList, DestinationSpace> copy{
+        exec, source.number_of_grid_points(), source.number_of_elements(),
+        source.layout()};
+    Kokkos::deep_copy(exec, copy.span_view(), source.span_view());
+    Kokkos::deep_copy(exec, destination->view(), copy.view());
+    exec.fence("deep_copy of PatchVariables");
+  }
+}
+
+/*!
+ * \brief A copy of `patch` in host memory with the `layout`, e.g. to check its
+ * values through `view()`. Waits for the device.
+ *
+ * \details Use this instead of a Kokkos mirror of `patch.view()`: Kokkos can't
+ * copy the views of a patch between host and device memory unless the data is
+ * contiguous.
+ */
+template <typename TagsList, typename Space>
+PatchVariables<TagsList, Kokkos::HostSpace> create_host_copy(
+    const PatchVariables<TagsList, Space>& patch,
+    const PatchLayout layout = PatchLayout::ElementMajor) {
+  PatchVariables<TagsList, Kokkos::HostSpace> result{
+      Kokkos::DefaultHostExecutionSpace{}, patch.number_of_grid_points(),
+      patch.number_of_elements(), layout};
+  const typename Space::execution_space exec{};
+  deep_copy(exec, make_not_null(&result), patch);
+  exec.fence("create_host_copy");
+  return result;
+}
+
+/*!
+ * \brief Copy the data of the element `e` of `patch` into `host_element`,
+ * which is resized if needed. Waits for `exec`.
+ *
+ * \details Each tensor component of an element is contiguous in every
+ * `PatchLayout`, so this copies one block per component.
+ */
+template <typename ExecSpace, typename... Tags, typename Space>
+  requires Kokkos::is_execution_space_v<ExecSpace>
+void copy_element_to_host(
+    const ExecSpace& exec,
+    const gsl::not_null<Variables<tmpl::list<Tags...>>*> host_element,
+    const PatchVariables<tmpl::list<Tags...>, Space>& patch, const size_t e) {
+  ASSERT(e < patch.number_of_elements(),
+         "Element " << e << " is not in the patch of "
+                    << patch.number_of_elements() << " elements");
+  const size_t number_of_grid_points = patch.number_of_grid_points();
+  if (host_element->number_of_grid_points() != number_of_grid_points) {
+    host_element->initialize(number_of_grid_points);
+  }
+  for (size_t component = 0;
+       component < PatchVariables<tmpl::list<Tags...>,
+                                  Space>::number_of_independent_components;
+       ++component) {
+    Kokkos::deep_copy(
+        exec,
+        Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>{
+            host_element->data() + component * number_of_grid_points,
+            number_of_grid_points},
+        Kokkos::subview(patch.view(), Kokkos::ALL(), component, e));
+  }
+  exec.fence("copy_element_to_host");
 }
 
 /*!

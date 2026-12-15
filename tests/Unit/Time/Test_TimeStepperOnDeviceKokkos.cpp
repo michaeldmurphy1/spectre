@@ -3,6 +3,7 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -54,8 +55,8 @@ constexpr size_t number_of_elements = 3;
 template <typename TagsList>
 void to_device(const gsl::not_null<PatchVariables<TagsList>*> batch,
                const std::vector<Variables<TagsList>>& elements) {
-  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{number_of_points,
-                                                         elements.size()};
+  PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
+      number_of_points, elements.size(), PatchLayout::ElementMajor};
   for (size_t e = 0; e < elements.size(); ++e) {
     Variables<TagsList> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -70,7 +71,7 @@ template <typename TagsList>
 std::vector<Variables<TagsList>> to_host(
     const PatchVariables<TagsList>& batch) {
   PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
-      number_of_points, batch.number_of_elements()};
+      number_of_points, batch.number_of_elements(), PatchLayout::ElementMajor};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();
@@ -85,7 +86,9 @@ std::vector<Variables<TagsList>> to_host(
 
 // Evolves y' = a y pointwise for several elements, each with the host
 // mutators, and all as a batch with the device functions, and compares the
-// variables, the error estimates of each element, and dense output.
+// variables, the error estimates, and dense output. The device history holds
+// the batch as a single element, so the error estimate of each element is that
+// of the batch, i.e. the largest of the elements.
 void test_stepper(const TimeStepper& stepper,
                   const gsl::not_null<std::mt19937*> generator) {
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -115,8 +118,11 @@ void test_stepper(const TimeStepper& stepper,
                        stepper.number_of_past_steps();
   std::vector<TimeSteppers::History<Vars>> histories(
       number_of_elements, TimeSteppers::History<Vars>{order});
-  TimeSteppers::DeviceHistory<> device_history{order, number_of_points,
-                                               number_of_elements};
+  TimeSteppers::DeviceHistory<> device_history{
+      order,
+      TimeSteppers::history_values_of_batches<tmpl::list<Var>>(
+          number_of_points, number_of_elements),
+      1};
 
   const Slab slab(0.0, 1.0);
   const TimeDelta time_step = slab.duration() / 16;
@@ -149,7 +155,7 @@ void test_stepper(const TimeStepper& stepper,
       const auto record = device_history.insert(exec, time_step_id, true);
       auto derivative =
           TimeSteppers::derivative_batch<tmpl::list<::Tags::dt<Var>>>(
-              record, number_of_points);
+              record, device_vars);
       to_device(make_not_null(&derivative), dt_vars);
       TimeSteppers::record_value_on_device(exec, record, device_vars);
     } else {
@@ -210,12 +216,17 @@ void test_stepper(const TimeStepper& stepper,
         if (gsl::at(errors[e], i).has_value()) {
           CHECK(gsl::at(device_errors[e], i)->step_time ==
                 gsl::at(errors[e], i)->step_time);
+          double largest_error = 0.0;
+          for (const auto& element_errors : errors) {
+            largest_error = std::max(largest_error,
+                                     gsl::at(element_errors, i)->step_error());
+          }
           // The error estimate is a difference of nearly equal values,
           // so it amplifies the roundoff differences between the host
           // and device evolutions.
-          CHECK(gsl::at(device_errors[e], i)->step_error() ==
-                Approx::custom().epsilon(1.0e-10).margin(1.0e-6)(
-                    gsl::at(errors[e], i)->step_error()));
+          CHECK(
+              gsl::at(device_errors[e], i)->step_error() ==
+              Approx::custom().epsilon(1.0e-10).margin(1.0e-6)(largest_error));
         }
       }
     }

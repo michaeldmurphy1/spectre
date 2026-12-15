@@ -337,9 +337,14 @@ void test_periodic_block() {
     for (const size_t ghost_width : {1_st, 2_st}) {
       CAPTURE(ghost_width);
       const GhostZones<Dim> ghost_zones{
-          exec,    elements, std::vector<Interpolants<Dim>>(elements.size()),
-          patches, 0,        ghost_width,
-          2};
+          exec,
+          elements,
+          std::vector<Interpolants<Dim>>(elements.size()),
+          patches,
+          0,
+          ghost_width,
+          2,
+          PatchLayout::ElementMajor};
       CHECK(ghost_zones.subcell_extents() == Index<Dim>{7});
       CHECK(ghost_zones.external_faces().empty());
       const auto cells_in_block =
@@ -378,8 +383,14 @@ void test_external_faces(const gsl::not_null<std::mt19937*> generator) {
           tnsr::I<DataVector, 1, Frame::ElementLogical>{
               make_with_random_values<DataVector>(
                   generator, make_not_null(&dist), DataVector(2))}};
-  const GhostZones<1> ghost_zones{exec, elements, interpolants, patches, 1,
-                                  2,    3};
+  const GhostZones<1> ghost_zones{exec,
+                                  elements,
+                                  interpolants,
+                                  patches,
+                                  1,
+                                  2,
+                                  3,
+                                  PatchLayout::ElementMajor};
   const auto& external_faces = ghost_zones.external_faces();
   REQUIRE(external_faces.size() == 2);
   CHECK(external_faces[0].slot == 0);
@@ -430,8 +441,14 @@ void test_parts(const gsl::not_null<std::mt19937*> generator) {
   const size_t ghost_width = 2;
   // 3 variables: the first two from a batch of 2 variables, the last one from
   // the third variable of a batch of 4 variables
-  const GhostZones<1> whole{exec,        elements, interpolants, patches, 1,
-                            ghost_width, 3};
+  const GhostZones<1> whole{exec,
+                            elements,
+                            interpolants,
+                            patches,
+                            1,
+                            ghost_width,
+                            3,
+                            PatchLayout::ElementMajor};
   const GhostZones<1> in_parts{
       exec,
       elements,
@@ -439,10 +456,13 @@ void test_parts(const gsl::not_null<std::mt19937*> generator) {
       patches,
       1,
       ghost_width,
-      {GhostVariablesPart{.number_of_variables = 2, .variables_per_element = 2},
+      {GhostVariablesPart{.number_of_variables = 2,
+                          .variables_per_element = 2,
+                          .layout = PatchLayout::ElementMajor},
        GhostVariablesPart{.number_of_variables = 1,
                           .variables_per_element = 4,
-                          .first_variable = 2}}};
+                          .first_variable = 2,
+                          .layout = PatchLayout::ElementMajor}}};
   CHECK(in_parts.number_of_variables() == 3);
   CHECK(in_parts.parts().size() == 2);
   CHECK(in_parts.send_data_size() == whole.send_data_size());
@@ -511,10 +531,12 @@ void test_parts(const gsl::not_null<std::mt19937*> generator) {
       ghost_width,
       {GhostVariablesPart{.number_of_variables = 2,
                           .variables_per_element = 2,
-                          .fill_interior = false},
+                          .fill_interior = false,
+                          .layout = PatchLayout::ElementMajor},
        GhostVariablesPart{.number_of_variables = 1,
                           .variables_per_element = 4,
-                          .first_variable = 2}}};
+                          .first_variable = 2,
+                          .layout = PatchLayout::ElementMajor}}};
   const auto padded_without_interior = padded(without_interior, device_parts);
   for (size_t e = 0; e < number_of_elements; ++e) {
     for (size_t v = 0; v < 3; ++v) {
@@ -573,8 +595,14 @@ void test_dg_neighbors(const gsl::not_null<std::mt19937*> generator) {
   for (const size_t ghost_width : {2_st, 3_st}) {
     CAPTURE(ghost_width);
     const std::vector<Interpolants<2>> interpolants(elements.size());
-    const GhostZones<2> ghost_zones{
-        exec, elements, interpolants, patches, fd_patch_index, ghost_width, 2};
+    const GhostZones<2> ghost_zones{exec,
+                                    elements,
+                                    interpolants,
+                                    patches,
+                                    fd_patch_index,
+                                    ghost_width,
+                                    2,
+                                    PatchLayout::ElementMajor};
     // Each element has two DG neighbors
     REQUIRE(ghost_zones.external_faces().size() == 8);
     for (const auto& face : ghost_zones.external_faces()) {
@@ -718,9 +746,14 @@ void test_patch_across_blocks() {
     evolution::dg::subcell::fd_patch::check_cells_coincide_across_blocks(
         domain, elements, patches, 0, ghost_width);
     const GhostZones<1> ghost_zones{
-        exec,    elements, std::vector<Interpolants<1>>(elements.size()),
-        patches, 0,        ghost_width,
-        2};
+        exec,
+        elements,
+        std::vector<Interpolants<1>>(elements.size()),
+        patches,
+        0,
+        ghost_width,
+        2,
+        PatchLayout::ElementMajor};
     // 2 elements of 7 cells per block
     check_fill_by_position(ghost_zones, elements, domain, 42, 1.0 / 14.0);
   }
@@ -762,9 +795,14 @@ void test_rotated_blocks() {
     evolution::dg::subcell::fd_patch::check_cells_coincide_across_blocks(
         domain, elements, patches, 0, ghost_width);
     const GhostZones<3> ghost_zones{
-        exec,    elements, std::vector<Interpolants<3>>(elements.size()),
-        patches, 0,        ghost_width,
-        2};
+        exec,
+        elements,
+        std::vector<Interpolants<3>>(elements.size()),
+        patches,
+        0,
+        ghost_width,
+        2,
+        PatchLayout::ElementMajor};
     // 7 cells per block in each dimension
     check_fill_by_position(ghost_zones, elements, domain, 14, 1.0 / 7.0);
   }
@@ -811,7 +849,7 @@ void test_reoriented_send() {
     CAPTURE(element.id());
     const GhostZones<3> ghost_zones{
         exec,        elements, std::vector<Interpolants<3>>(1), patches, patch,
-        ghost_width, 1};
+        ghost_width, 1,        PatchLayout::ElementMajor};
     REQUIRE(ghost_zones.external_faces().size() == 6);
     const ElementMap<3, Frame::Grid> element_map{
         element.id(), domain.blocks()[element.id().block_id()]};

@@ -249,7 +249,7 @@ void test_batch() {
 
   // The vectors of all elements, set on the host
   PatchVariables<tmpl::list<Vector>, Kokkos::HostSpace> host_vectors{
-      num_points, num_elements};
+      num_points, num_elements, PatchLayout::ElementMajor};
   std::vector<tnsr::I<DataVector, 3>> vectors{};
   for (size_t e = 0; e < num_elements; ++e) {
     Variables<tmpl::list<Vector>> host_element{};
@@ -278,7 +278,7 @@ void test_batch() {
     CAPTURE(e);
     Variables<tmpl::list<ScaledVector, Untouched, SquaredMagnitude>>
         batch_results{};
-    copy_to_host(make_not_null(&batch_results), results.element(e));
+    copy_element_to_host(exec, make_not_null(&batch_results), results, e);
     Variables<tmpl::list<ScaledVector, SquaredMagnitude>> expected{num_points};
     copy_and_apply_pointwise_on_device<ScaleAndSquare>(
         make_not_null(&expected), ScaleAndSquare::return_tags{},
@@ -332,7 +332,7 @@ void test_reduction() {
   const size_t num_points = 3;
   const size_t num_elements = 4;
   const PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
-      num_points, num_elements};
+      num_points, num_elements, PatchLayout::ElementMajor};
   for (size_t e = 0; e < num_elements; ++e) {
     for (size_t i = 0; i < num_points; ++i) {
       // Negative at grid point 0 of element 3 and grid point 2 of element 1
@@ -364,7 +364,7 @@ void test_deferred_status() {
   const size_t num_elements = 4;
   const Kokkos::DefaultExecutionSpace exec{};
   const PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
-      num_points, num_elements};
+      num_points, num_elements, PatchLayout::ElementMajor};
   const auto value_at = [](const size_t i, const size_t e) {
     // Negative at grid point 0 of element 3 and grid point 2 of element 1, and
     // 1 (flagged) at grid point 1 of element 2
@@ -408,7 +408,7 @@ void test_deferred_status() {
   CHECK(get(get<Tags::AtIndex<Value>>(status.snapshot())) == value_at(i, e));
   // The results are those of the function
   PatchVariables<tmpl::list<Clamped>, Kokkos::HostSpace> host_results{
-      num_points, num_elements};
+      num_points, num_elements, PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_results), results);
   exec.fence();
   for (size_t elem = 0; elem < num_elements; ++elem) {
@@ -431,7 +431,8 @@ void test_deferred_status() {
 // function updates it in place and overwrites it where it fails
 void test_deferred_status_in_place() {
   const Kokkos::DefaultExecutionSpace exec{};
-  PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{2, 1};
+  PatchVariables<tmpl::list<Value>, Kokkos::HostSpace> host_values{
+      2, 1, PatchLayout::ElementMajor};
   get(get<Tags::PatchView<Value, Kokkos::HostSpace>>(host_values))(0, 0) = 4.0;
   get(get<Tags::PatchView<Value, Kokkos::HostSpace>>(host_values))(1, 0) = -3.0;
   PatchVariables<tmpl::list<Value>> values{exec, 2, 1};

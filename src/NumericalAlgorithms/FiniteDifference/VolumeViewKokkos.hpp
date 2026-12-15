@@ -105,7 +105,7 @@ SplitVolumeView variable_range(const SplitVolumeView& volume_vars, size_t begin,
  */
 template <size_t Dim>
 StridedVolumeView batch_volume_view(
-    const Kokkos::View<double***, Kokkos::LayoutLeft>& storage, size_t first,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& storage, size_t first,
     size_t count, const Index<Dim>& volume_extents);
 
 /*!

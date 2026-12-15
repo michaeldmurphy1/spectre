@@ -96,7 +96,8 @@ PatchVariables<Tags> to_device_batch(
     const Kokkos::DefaultExecutionSpace& exec,
     const std::vector<Variables<HostTags>>& host_vars) {
   PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      host_vars.front().number_of_grid_points(), host_vars.size()};
+      host_vars.front().number_of_grid_points(), host_vars.size(),
+      PatchLayout::ElementMajor};
   for (size_t e = 0; e < host_vars.size(); ++e) {
     Variables<Tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -115,7 +116,8 @@ Variables<Tags> element_on_host(const Kokkos::DefaultExecutionSpace& exec,
                                 const PatchVariables<Tags>& batch,
                                 const size_t e) {
   PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      batch.number_of_grid_points(), batch.number_of_elements()};
+      batch.number_of_grid_points(), batch.number_of_elements(),
+      PatchLayout::ElementMajor};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();
   Variables<Tags> element{};

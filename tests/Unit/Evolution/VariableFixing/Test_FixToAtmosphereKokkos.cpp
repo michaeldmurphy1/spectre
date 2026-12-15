@@ -46,7 +46,8 @@ template <typename TagsList>
 PatchVariables<TagsList> to_device(
     const std::vector<Variables<TagsList>>& elements) {
   PatchVariables<TagsList, Kokkos::HostSpace> host_batch{
-      elements.front().number_of_grid_points(), elements.size()};
+      elements.front().number_of_grid_points(), elements.size(),
+      PatchLayout::ElementMajor};
   for (size_t e = 0; e < elements.size(); ++e) {
     Variables<TagsList> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -63,7 +64,8 @@ PatchVariables<TagsList> to_device(
 std::vector<Variables<primitive_tags>> to_host(
     const PatchVariables<primitive_tags>& batch) {
   PatchVariables<primitive_tags, Kokkos::HostSpace> host_batch{
-      batch.number_of_grid_points(), batch.number_of_elements()};
+      batch.number_of_grid_points(), batch.number_of_elements(),
+      PatchLayout::ElementMajor};
   const Kokkos::DefaultExecutionSpace exec{};
   deep_copy(exec, make_not_null(&host_batch), batch);
   exec.fence();

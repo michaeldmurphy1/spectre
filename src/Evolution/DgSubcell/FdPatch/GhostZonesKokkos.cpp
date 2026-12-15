@@ -92,12 +92,14 @@ GhostZones<Dim>::GhostZones(
         DirectionalIdMap<Dim, std::optional<intrp::Irregular<Dim>>>>&
         fd_to_neighbor_fd_interpolants,
     const evolution::patches::PatchTable<Dim>& patch_table, const size_t patch,
-    const size_t ghost_width, const size_t number_of_variables)
+    const size_t ghost_width, const size_t number_of_variables,
+    const PatchLayout layout)
     : GhostZones(
           exec, elements, fd_to_neighbor_fd_interpolants, patch_table, patch,
           ghost_width,
           {GhostVariablesPart{.number_of_variables = number_of_variables,
-                              .variables_per_element = number_of_variables}}) {}
+                              .variables_per_element = number_of_variables,
+                              .layout = layout}}) {}
 
 template <size_t Dim>
 GhostZones<Dim>::GhostZones(
@@ -175,7 +177,7 @@ GhostZones<Dim>::GhostZones(
     for (size_t part = 0; part < parts_.size(); ++part) {
       if (parts_[part].fill_interior) {
         from_patch_[part].add_copy(
-            source_offset(part, slot), number_of_cells,
+            source_offset(part, slot), source_strides(part).component,
             slot * padded_element_stride +
                 first_variables_[part] * number_of_padded_cells,
             number_of_padded_cells, unpadded_points, padded_points);
@@ -215,7 +217,7 @@ GhostZones<Dim>::GhostZones(
           orientation.inverse_map());
       for (size_t part = 0; part < parts_.size(); ++part) {
         from_patch_[part].add_copy(
-            source_offset(part, location.slot), number_of_cells,
+            source_offset(part, location.slot), source_strides(part).component,
             slot * padded_element_stride +
                 first_variables_[part] * number_of_padded_cells,
             number_of_padded_cells, source_points, ghost_zone_points);
@@ -328,9 +330,18 @@ void GhostZones<Dim>::copy_dg_projections_to_device(
 template <size_t Dim>
 size_t GhostZones<Dim>::source_offset(const size_t part,
                                       const size_t slot) const {
+  const auto strides = source_strides(part);
+  return slot * strides.element +
+         parts_[part].first_variable * strides.component;
+}
+
+template <size_t Dim>
+PatchVariables_detail::Strides GhostZones<Dim>::source_strides(
+    const size_t part) const {
   const GhostVariablesPart& source = parts_[part];
-  return (slot * source.variables_per_element + source.first_variable) *
-         subcell_extents_.product();
+  return PatchVariables_detail::strides(
+      source.layout, subcell_extents_.product(), source.variables_per_element,
+      number_of_elements_);
 }
 
 template <size_t Dim>
@@ -344,14 +355,10 @@ void GhostZones<Dim>::check_ghost_variables(
   }
 #ifdef SPECTRE_DEBUG
   for (size_t part = 0; part < parts_.size(); ++part) {
-    ASSERT(ghost_variables[part].extent(0) ==
-               number_of_elements_ * parts_[part].variables_per_element *
-                   subcell_extents_.product(),
+    ASSERT(ghost_variables[part].extent(0) == source_strides(part).span,
            "The ghost variables of part "
-               << part << " have " << ghost_variables[part].extent(0)
-               << " values but expected "
-               << number_of_elements_ * parts_[part].variables_per_element *
-                      subcell_extents_.product());
+               << part << " span " << ghost_variables[part].extent(0)
+               << " values but expected " << source_strides(part).span);
   }
 #endif  // SPECTRE_DEBUG
 }
@@ -407,7 +414,6 @@ void GhostZones<Dim>::add_external_face(
   external_data_size_ += face.data_size;
 
   // The ghost data to send, as in `slice_data`
-  const size_t number_of_cells = subcell_extents_.product();
   std::vector<size_t> sent_points(number_of_ghost_points);
   std::iota(sent_points.begin(), sent_points.end(), 0_st);
   if (const auto interpolant = fd_to_neighbor_fd_interpolants.find(
@@ -416,7 +422,7 @@ void GhostZones<Dim>::add_external_face(
     if (interpolant->second.has_value()) {
       for (size_t part = 0; part < parts_.size(); ++part) {
         to_external_[part].add_matrix(
-            source_offset(part, slot), number_of_cells,
+            source_offset(part, slot), source_strides(part).component,
             face.send_offset + first_variables_[part] * number_of_ghost_points,
             number_of_ghost_points, interpolant->second->matrix(), sent_points);
       }
@@ -429,7 +435,7 @@ void GhostZones<Dim>::add_external_face(
         element.neighbors().at(direction).orientation(neighbor_id));
     for (size_t part = 0; part < parts_.size(); ++part) {
       to_external_[part].add_copy(
-          source_offset(part, slot), number_of_cells,
+          source_offset(part, slot), source_strides(part).component,
           face.send_offset + first_variables_[part] * number_of_ghost_points,
           number_of_ghost_points, source_points, sent_points);
     }

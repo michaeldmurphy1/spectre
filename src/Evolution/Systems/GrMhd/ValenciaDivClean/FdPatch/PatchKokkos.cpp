@@ -74,7 +74,8 @@ PatchVariables<Tags> to_device(const Kokkos::DefaultExecutionSpace& exec,
                                const std::vector<HostVars>& host_vars,
                                const size_t number_of_points) {
   const PatchVariables<Tags, Kokkos::HostSpace> host_batch{
-      Kokkos::DefaultHostExecutionSpace{}, number_of_points, host_vars.size()};
+      Kokkos::DefaultHostExecutionSpace{}, number_of_points, host_vars.size(),
+      PatchLayout::ElementMajor};
   for (size_t e = 0; e < host_vars.size(); ++e) {
     Variables<Tags> element{};
     set_data_ref_to_element(make_not_null(&element), host_batch, e);
@@ -352,7 +353,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   const auto record = history->insert(exec, time_step_id, true);
   auto dt_variables =
       TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-          record, patch_elements().subcell_mesh().number_of_grid_points());
+          record, *evolved_variables);
   std::visit(
       [&]<typename Correction>(
           subcell::TimeDerivativeOnDevice<Correction>& time_derivative) {

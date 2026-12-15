@@ -105,11 +105,11 @@ std::array<::fd::device::StridedVolumeView, dim> face_views(
             : Kokkos::subview(faces.view(), Kokkos::ALL(), Kokkos::ALL(),
                               d * number_of_elements)
                   .data(),
-        Kokkos::LayoutStride(
-            number_of_elements, number_of_components * points_per_face_set,
-            number_of_components, points_per_face_set, face_extents[2],
-            face_extents[1] * face_extents[0], face_extents[1], face_extents[0],
-            face_extents[0], 1));
+        Kokkos::LayoutStride(number_of_elements, faces.view().stride(2),
+                             number_of_components, faces.view().stride(1),
+                             face_extents[2], face_extents[1] * face_extents[0],
+                             face_extents[1], face_extents[0], face_extents[0],
+                             1));
   }
   return result;
 }

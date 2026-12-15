@@ -88,6 +88,16 @@ size_t number_of_bytes(const ElementState<Dim>& state) {
   return result;
 }
 
+namespace ElementStates_detail {
+// The offset of grid point `i` of component `component` of the element `slot`
+// in the data of a batch with the `strides`
+inline size_t offset(const PatchVariables_detail::Strides& strides,
+                     const size_t i, const size_t component,
+                     const size_t slot) {
+  return i + component * strides.component + slot * strides.element;
+}
+}  // namespace ElementStates_detail
+
 /// The states of the elements `ids` of a patch, in slot order, from the
 /// batches of its state, without the time stepper history (see
 /// `export_element_states()`). Copies the data to the host, so it waits for
@@ -105,10 +115,10 @@ std::vector<ElementState<Dim>> export_element_batches(
                                         << " elements instead of "
                                         << ids.size());
     }
-    const auto host =
-        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch.view());
-    const size_t size = host.extent(0) * host.extent(1);
-    const gsl::span<const double> data{host.data(), host.size()};
+    // The data of each element is contiguous on the host
+    const auto host = create_host_copy(batch);
+    const size_t size = host.strides().element;
+    const gsl::span<const double> data{host.view().data(), host.span()};
     for (size_t slot = 0; slot < ids.size(); ++slot) {
       const auto element = data.subspan(slot * size, size);
       result[slot].state.emplace_back(element.begin(), element.end());
@@ -119,22 +129,40 @@ std::vector<ElementState<Dim>> export_element_batches(
 }
 
 /// The states of the elements `ids` of a patch, in slot order, from the
-/// batches of its state and its time stepper history. Copies the data to the
-/// host, so it waits for the device.
-template <size_t Dim, typename... Batches>
+/// batches of its state and its time stepper history, which holds the
+/// derivatives of the first batch. Copies the data to the host, so it waits
+/// for the device.
+template <size_t Dim, typename FirstBatch, typename... Batches>
 std::vector<ElementState<Dim>> export_element_states(
     const std::vector<ElementId<Dim>>& ids,
-    const TimeSteppers::DeviceHistory<>& history, const Batches&... state) {
+    const TimeSteppers::DeviceHistory<>& history, const FirstBatch& first_state,
+    const Batches&... state) {
   std::vector<ElementState<Dim>> result =
-      export_element_batches<Dim>(ids, state...);
+      export_element_batches<Dim>(ids, first_state, state...);
+  if (history.number_of_values() != first_state.span() or
+      history.number_of_elements() != 1) {
+    ERROR("The time stepper history holds "
+          << history.number_of_values() << " values of "
+          << history.number_of_elements()
+          << " elements, but the first batch of the state spans "
+          << first_state.span() << " values");
+  }
+  // Each slot holds a batch in the layout of the first batch of the state
+  const auto strides = first_state.strides();
+  const size_t number_of_grid_points = first_state.number_of_grid_points();
+  constexpr size_t components = FirstBatch::number_of_independent_components;
   const auto host_slots = history.host_slots();
-  const size_t values = history.number_of_values();
   for (const auto& host_slot : host_slots) {
     for (size_t slot = 0; slot < ids.size(); ++slot) {
-      const auto begin = std::next(host_slot.begin(),
-                                   static_cast<std::ptrdiff_t>(slot * values));
-      result[slot].history.emplace_back(
-          begin, std::next(begin, static_cast<std::ptrdiff_t>(values)));
+      auto& element =
+          result[slot].history.emplace_back(number_of_grid_points * components);
+      for (size_t component = 0; component < components; ++component) {
+        for (size_t i = 0; i < number_of_grid_points; ++i) {
+          element[i + component * number_of_grid_points] =
+              host_slot[ElementStates_detail::offset(strides, i, component,
+                                                     slot)];
+        }
+      }
     }
   }
   return result;
@@ -199,7 +227,7 @@ void import_element_states(
     *first_state = FirstBatch{exec, number_of_grid_points, 0};
     ((*state = Batches{exec, number_of_grid_points, 0}), ...);
     *history = TimeSteppers::DeviceHistory<>{
-        bookkeeping_of_patch.integration_order(), values, 0};
+        bookkeeping_of_patch.integration_order(), first_state->span(), 1};
     history->assign(exec, bookkeeping_of_patch,
                     std::vector<std::vector<double>>(number_of_slots));
     return;
@@ -211,7 +239,10 @@ void import_element_states(
     constexpr size_t components = Batch::number_of_independent_components;
     const size_t size = number_of_grid_points * components;
     *batch = Batch{exec, number_of_grid_points, ids.size()};
-    const auto host = Kokkos::create_mirror_view(batch->view());
+    // The data of each element is contiguous in the host buffer
+    PatchVariables<typename Batch::tags_list, Kokkos::HostSpace> host{
+        Kokkos::DefaultHostExecutionSpace{}, number_of_grid_points, ids.size(),
+        PatchLayout::ElementMajor};
     for (size_t slot = 0; slot < ids.size(); ++slot) {
       const auto& values = ordered[slot]->state.at(batch_index);
       if (values.size() != size) {
@@ -220,20 +251,24 @@ void import_element_states(
               << size);
       }
       std::copy(values.begin(), values.end(),
-                gsl::span<double>{host.data(), host.size()}
+                gsl::span<double>{host.view().data(), host.span()}
                     .subspan(slot * size, size)
                     .begin());
     }
-    Kokkos::deep_copy(exec, batch->view(), host);
+    deep_copy(exec, batch, host);
     // The host data must outlive the copy
     exec.fence();
     ++batch_index;
   };
   import_batch(first_state);
   (import_batch(state), ...);
+  // Each slot holds a batch in the layout of the first batch of the state,
+  // whose padding holds zeros
+  const auto strides = first_state->strides();
+  constexpr size_t components = FirstBatch::number_of_independent_components;
   const size_t number_of_slots = ordered.front()->history.size();
   std::vector<std::vector<double>> host_slots(
-      number_of_slots, std::vector<double>(values * ids.size()));
+      number_of_slots, std::vector<double>(first_state->span(), 0.0));
   for (size_t slot = 0; slot < ids.size(); ++slot) {
     if (ordered[slot]->history.size() != number_of_slots) {
       ERROR("The history of the element "
@@ -247,13 +282,17 @@ void import_element_states(
               << ids[slot] << " has " << data.size() << " values instead of "
               << values);
       }
-      std::copy(data.begin(), data.end(),
-                std::next(host_slots[h].begin(),
-                          static_cast<std::ptrdiff_t>(slot * values)));
+      for (size_t component = 0; component < components; ++component) {
+        for (size_t i = 0; i < number_of_grid_points; ++i) {
+          host_slots[h][ElementStates_detail::offset(strides, i, component,
+                                                     slot)] =
+              data[i + component * number_of_grid_points];
+        }
+      }
     }
   }
   *history = TimeSteppers::DeviceHistory<>{bookkeeping->integration_order(),
-                                           values, ids.size()};
+                                           first_state->span(), 1};
   history->assign(exec, *bookkeeping, host_slots);
 }
 }  // namespace evolution::patches

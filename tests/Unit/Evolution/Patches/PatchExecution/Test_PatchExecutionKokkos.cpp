@@ -71,6 +71,10 @@
 //   the per-segment functors in a table in device memory, and a table from
 //   each chunk of 128 threads to its segment (the threads past the end of a
 //   segment do nothing);
+// - "grouped_shared": the same, but each team of (up to) 128 threads first
+//   copies its segment's functor into shared memory, so that its threads read
+//   the functor's views from there (as a launch reads them from the kernel
+//   parameters) instead of from device memory;
 // - "arena_seq", "arena_streams": as "seq" and "streams" on the data in the
 //   arena (separates the effect of the allocation from that of the launches);
 // - "arena_range": one launch over the whole arena (the colleague's design:
@@ -817,6 +821,48 @@ struct Grouped {
   }
 };
 
+// The same, but each team (one per chunk) first copies its segment's functor
+// into shared memory (team scratch), so that its threads read the views of
+// the functor from there instead of from device memory, as a launch reads them
+// from the kernel parameters
+template <typename SegmentFunctor>
+struct GroupedShared {
+  using Team = Kokkos::TeamPolicy<Exec>::member_type;
+  Kokkos::View<const char*> functors;
+  Kokkos::View<const uint32_t*> chunk_segments;
+  Kokkos::View<const size_t*> first_threads;
+  Kokkos::View<const size_t*> sizes;
+
+  KOKKOS_FUNCTION void operator()(const Team& team) const {
+    const auto chunk = static_cast<size_t>(team.league_rank());
+    const uint32_t s = chunk_segments(chunk);
+    static_assert(sizeof(SegmentFunctor) % sizeof(uint64_t) == 0 and
+                  alignof(SegmentFunctor) <= alignof(uint64_t));
+    constexpr size_t words = sizeof(SegmentFunctor) / sizeof(uint64_t);
+    auto* const shared = static_cast<uint64_t*>(
+        team.team_scratch(0).get_shmem(sizeof(SegmentFunctor)));
+    const Kokkos::View<uint64_t*, Kokkos::MemoryUnmanaged> copy{shared, words};
+    const char* const bytes = &functors(s * sizeof(SegmentFunctor));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    const auto* const data = reinterpret_cast<const uint64_t*>(bytes);
+    const Kokkos::View<const uint64_t*, Kokkos::MemoryUnmanaged> source{data,
+                                                                        words};
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, words),
+                         [&](const size_t word) { copy(word) = source(word); });
+    team.team_barrier();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    const auto& functor = *reinterpret_cast<const SegmentFunctor*>(shared);
+    const size_t first = chunk * chunk_size - first_threads(s);
+    const size_t size = sizes(s);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, chunk_size),
+                         [&](const size_t k) {
+                           if (first + k < size) {
+                             functor(first + k);
+                           }
+                         });
+  }
+};
+
 // A launch of the `functors` (one per segment, `sizes` threads each) in one
 // kernel. The `functors` must stay alive while the launch is used, since the
 // copies in device memory refer to the same data.
@@ -861,8 +907,23 @@ class GroupedLaunch {
     Kokkos::deep_copy(exec, first_threads, host_first_threads);
     Kokkos::deep_copy(exec, device_sizes, host_sizes);
     exec.fence("patch execution grouped launch");
-    functor_ = Grouped<SegmentFunctor>{device_functors, device_chunks,
-                                       first_threads, device_sizes};
+    functor_ = Grouped<SegmentFunctor>{.functors = device_functors,
+                                       .chunk_segments = device_chunks,
+                                       .first_threads = first_threads,
+                                       .sizes = device_sizes};
+    shared_functor_ =
+        GroupedShared<SegmentFunctor>{.functors = device_functors,
+                                      .chunk_segments = device_chunks,
+                                      .first_threads = first_threads,
+                                      .sizes = device_sizes};
+    // A team per chunk, of at most `chunk_size` threads (one on host
+    // backends, where the team's thread loops over the chunk)
+    Kokkos::TeamPolicy<Exec> policy(
+        exec, static_cast<int>(chunk_segments.size()), Kokkos::AUTO);
+    team_size_ = std::min(
+        static_cast<int>(chunk_size),
+        policy.set_scratch_size(0, Kokkos::PerTeam(sizeof(SegmentFunctor)))
+            .team_size_max(shared_functor_, Kokkos::ParallelForTag{}));
   }
 
   void launch(const Exec& exec) const {
@@ -870,10 +931,22 @@ class GroupedLaunch {
                          functor_);
   }
 
+  // The launch with each team's functor in shared memory
+  void launch_shared(const Exec& exec) const {
+    Kokkos::parallel_for(
+        "patch execution grouped shared",
+        Kokkos::TeamPolicy<Exec>(exec, static_cast<int>(threads_ / chunk_size),
+                                 team_size_)
+            .set_scratch_size(0, Kokkos::PerTeam(sizeof(SegmentFunctor))),
+        shared_functor_);
+  }
+
  private:
   std::vector<SegmentFunctor> host_functors_;
   Grouped<SegmentFunctor> functor_{};
+  GroupedShared<SegmentFunctor> shared_functor_{};
   size_t threads_ = 0;
+  int team_size_ = 1;
 };
 
 // ---------------------------------------------------------------------------
@@ -886,8 +959,10 @@ struct LaunchKernel {
   // Enqueue the kernel on the segment `s`, in the arena or not
   std::function<void(const Exec&, size_t, bool)> segment;
   // Enqueue one launch over all segments in their own allocations, if the
-  // kernel has it
+  // kernel has it, reading the functors from device memory or (`shared`)
+  // from shared memory
   std::function<void(const Exec&)> grouped;
+  std::function<void(const Exec&)> grouped_shared;
   // Enqueue one launch over the whole arena
   std::function<void(const Exec&)> arena_range;
   // Set the results to NaN
@@ -1035,6 +1110,9 @@ LaunchKernel time_stepper(const Exec& exec, const Settings& settings,
     kernel.grouped = [grouped](const Exec& local_exec) {
       grouped->launch(local_exec);
     };
+    kernel.grouped_shared = [grouped](const Exec& local_exec) {
+      grouped->launch_shared(local_exec);
+    };
   } else {
     std::vector<TimeStepperSpan> functors{};
     std::vector<size_t> spans{};
@@ -1046,6 +1124,9 @@ LaunchKernel time_stepper(const Exec& exec, const Settings& settings,
         exec, std::move(functors), spans);
     kernel.grouped = [grouped](const Exec& local_exec) {
       grouped->launch(local_exec);
+    };
+    kernel.grouped_shared = [grouped](const Exec& local_exec) {
+      grouped->launch_shared(local_exec);
     };
   }
   kernel.arena_range = [inputs, results](const Exec& local_exec) {
@@ -1257,6 +1338,9 @@ LaunchKernel pointwise(const Exec& exec, const Settings& settings,
   kernel.grouped = [grouped](const Exec& local_exec) {
     grouped->launch(local_exec);
   };
+  kernel.grouped_shared = [grouped](const Exec& local_exec) {
+    grouped->launch_shared(local_exec);
+  };
   kernel.arena_range = [arguments, results](const Exec& local_exec) {
     apply_pointwise<Function>(local_exec, results->arena(), arguments->arena());
   };
@@ -1382,6 +1466,11 @@ void time_launches(const gsl::not_null<Recorder*> recorder,
       variants.push_back({"grouped", [&kernel, &exec]() {
                             const auto start = std::chrono::steady_clock::now();
                             kernel.grouped(exec);
+                            return milliseconds_since(start);
+                          }});
+      variants.push_back({"grouped_shared", [&kernel, &exec]() {
+                            const auto start = std::chrono::steady_clock::now();
+                            kernel.grouped_shared(exec);
                             return milliseconds_since(start);
                           }});
     }

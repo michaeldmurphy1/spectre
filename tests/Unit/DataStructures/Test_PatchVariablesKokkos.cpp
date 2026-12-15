@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <tuple>
 #include <type_traits>
 
 #include "DataStructures/DataVector.hpp"
@@ -73,7 +74,8 @@ void fill_on_device(const Patch<Layout>& patch) {
   const auto& vector_y = get<1>(vector);
   const auto& vector_z = get<2>(vector);
   Kokkos::parallel_for(
-      "fill_patch", Kokkos::RangePolicy<>(0, num_points * num_elements),
+      "fill_patch",
+      Kokkos::RangePolicy<>(0, num_points * patch.number_of_elements()),
       KOKKOS_LAMBDA(const size_t k) {
         const size_t i = k % num_points;
         const size_t e = k / num_points;
@@ -147,8 +149,10 @@ void test_layouts() {
     const Patch<layout> reference{patch.view().data(), num_points,
                                   num_elements};
     CHECK(reference.view().data() == patch.view().data());
+    CHECK(reference.is_block());
     check_values(reference);
   });
+  CHECK(PatchVariables<tags>{}.is_block());
   // A large flat patch whose components would be a power of two apart
   const size_t large_points = 4096;
   const auto large_strides = PatchVariables_detail::strides(
@@ -317,6 +321,158 @@ void test_variables() {
   CHECK(PatchVariables<tags>{}.variables().number_of_grid_points() == 0);
 }
 
+// The first grid point of the element `e` of a flat patch
+double* element_data(const PatchVariables<tags>& patch, const size_t e) {
+  return Kokkos::subview(patch.view(), Kokkos::ALL(), Kokkos::ALL(), e).data();
+}
+
+// Flat patches that refer to segments of a larger flat allocation: the
+// elements [0, num_elements) and [num_elements, total_elements) of a patch
+// of total_elements elements
+void test_segments() {
+  constexpr size_t total_elements = 7;
+  constexpr size_t second_elements = total_elements - num_elements;
+  const Kokkos::DefaultExecutionSpace exec{};
+  const PatchVariables<tags> whole{num_points, total_elements};
+  fill_on_device(whole);
+  const size_t component_stride = whole.strides().component;
+  const PatchVariables<tags> first{whole.view().data(), num_points,
+                                   num_elements, component_stride};
+  const PatchVariables<tags> second{element_data(whole, num_elements),
+                                    num_points, second_elements,
+                                    component_stride};
+  // The whole allocation as a segment is a block
+  CHECK(PatchVariables<tags>{whole.view().data(), num_points, total_elements,
+                             component_stride}
+            .is_block());
+  CHECK(whole.is_block());
+  CHECK_FALSE(first.is_block());
+  CHECK_FALSE(second.is_block());
+  for (const auto& [segment, offset, elements] :
+       {std::tuple{&first, size_t{0}, num_elements},
+        std::tuple{&second, num_elements, second_elements}}) {
+    CAPTURE(offset);
+    CHECK(segment->number_of_grid_points() == num_points);
+    CHECK(segment->number_of_elements() == elements);
+    const auto strides = segment->strides();
+    CHECK(strides.component == component_stride);
+    CHECK(strides.element == num_points);
+    CHECK(strides.span ==
+          (num_components - 1) * component_stride + num_points * elements);
+    CHECK(segment->view().data() == element_data(whole, offset));
+    CHECK(get(get<Tags::PatchView<ScalarTag>>(*segment)).data() ==
+          segment->view().data());
+    CHECK(get<Tags::PatchView<VectorTag>>(*segment).get(1).data() ==
+          Kokkos::subview(segment->view(), Kokkos::ALL(), 2, Kokkos::ALL())
+              .data());
+    CHECK(get<Tags::PatchView<VectorTag>>(*segment).get(1).stride(1) ==
+          num_points);
+    // The segment sees the values of its elements of the whole allocation,
+    // through its views, a host copy, a `Variables` and serialization
+    const auto host = create_host_copy(*segment);
+    CHECK(host.is_block());
+    const auto deserialized = serialize_and_deserialize(*segment);
+    CHECK(deserialized.is_block());
+    CHECK(deserialized.number_of_elements() == elements);
+    const auto deserialized_host = create_host_copy(deserialized);
+    auto vars = segment->variables();
+    CHECK(vars.number_of_grid_points() == num_points * elements);
+    CHECK(vars.component_stride() == component_stride);
+    Variables<tags> host_vars{};
+    copy_to_host(make_not_null(&host_vars), vars);
+    for (size_t e = 0; e < elements; ++e) {
+      for (size_t component = 0; component < num_components; ++component) {
+        for (size_t i = 0; i < num_points; ++i) {
+          const double expected = value(i, component, e + offset);
+          CHECK(host.view()(i, component, e) == expected);
+          CHECK(deserialized_host.view()(i, component, e) == expected);
+          const size_t k = i + e * num_points;
+          CHECK((component == 0 ? get(get<ScalarTag>(host_vars))[k]
+                                : get<VectorTag>(host_vars).get(
+                                      component - 1)[k]) == expected);
+        }
+      }
+    }
+  }
+
+  // Written through a segment (a `Variables` of it, and a copy from the
+  // host into it), read through the whole allocation
+  const auto& first_scalar =
+      get(get<Tags::MirrorView<ScalarTag>>(first.variables()));
+  Kokkos::parallel_for(
+      "negate_first_scalar",
+      Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+          exec, 0, num_points * num_elements),
+      KOKKOS_LAMBDA(const size_t k) { first_scalar(k) = -first_scalar(k); });
+  const ElementMajorPatchVariables<tags> host_second{num_points,
+                                                     second_elements};
+  for (size_t e = 0; e < second_elements; ++e) {
+    for (size_t component = 0; component < num_components; ++component) {
+      for (size_t i = 0; i < num_points; ++i) {
+        host_second.view()(i, component, e) =
+            2.0 * value(i, component, e + num_elements);
+      }
+    }
+  }
+  {
+    auto second_copy = second;
+    deep_copy(exec, make_not_null(&second_copy), host_second);
+  }
+  exec.fence();
+  const auto host_whole = create_host_copy(whole);
+  for (size_t e = 0; e < total_elements; ++e) {
+    for (size_t component = 0; component < num_components; ++component) {
+      for (size_t i = 0; i < num_points; ++i) {
+        const double original = value(i, component, e);
+        CHECK(host_whole.view()(i, component, e) ==
+              (e < num_elements ? (component == 0 ? -original : original)
+                                : 2.0 * original));
+      }
+    }
+  }
+
+  // Copies between segments of different allocations on the device, and from
+  // a segment into a block
+  const PatchVariables<tags> other_whole{num_points, total_elements + 4};
+  const PatchVariables<tags> other_segment{element_data(other_whole, 2),
+                                           num_points, num_elements,
+                                           other_whole.strides().component};
+  CHECK(other_segment.strides().component != component_stride);
+  {
+    auto destination = other_segment;
+    deep_copy(exec, make_not_null(&destination), first);
+  }
+  PatchVariables<tags> block{num_points, num_elements};
+  deep_copy(exec, make_not_null(&block), other_segment);
+  exec.fence();
+  const auto host_other = create_host_copy(other_segment);
+  const auto host_block = create_host_copy(block);
+  for (size_t e = 0; e < num_elements; ++e) {
+    for (size_t component = 0; component < num_components; ++component) {
+      for (size_t i = 0; i < num_points; ++i) {
+        const double expected =
+            (component == 0 ? -1.0 : 1.0) * value(i, component, e);
+        CHECK(host_other.view()(i, component, e) == expected);
+        CHECK(host_block.view()(i, component, e) == expected);
+      }
+    }
+  }
+
+#ifdef SPECTRE_DEBUG
+  CHECK_THROWS_WITH(
+      (PatchVariables<tags>{whole.view().data(), num_points, num_elements,
+                            num_points * num_elements - 1}),
+      Catch::Matchers::ContainsSubstring("must be at least that many values"));
+  // The span of a segment holds data of other segments
+  CHECK_THROWS_WITH(first.span_view(),
+                    Catch::Matchers::ContainsSubstring(
+                        "holds data of other patches (component stride"));
+  CHECK_THROWS_WITH(second.span_view(),
+                    Catch::Matchers::ContainsSubstring(
+                        "holds data of other patches (component stride"));
+#endif  // SPECTRE_DEBUG
+}
+
 // Serialization copies the data through the host into new memory
 void test_serialization() {
   for_each_layout([](const auto layout_v) {
@@ -346,5 +502,6 @@ SPECTRE_TEST_CASE("Unit.DataStructures.PatchVariables",
   test_extract_point_to_host();
   test_host_elements();
   test_variables();
+  test_segments();
   test_serialization();
 }

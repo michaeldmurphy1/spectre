@@ -24,12 +24,13 @@ namespace evolution::patches {
  * the copy from the device is asynchronous. The host copy has the
  * `PatchLayout::ElementMajor` layout, so that host `Variables` can refer to
  * the data of each element (see `set_data_ref_to_element`). The source batch
- * may have another layout, or hold more variables than `TagsList`, e.g. all
- * spacetime variables at the cell centers of which the element boxes only hold
- * some. Then kernels on the device reorder or gather the data directly into the
- * pinned host memory, so no device memory is needed for the copy. This relies
- * on fast device access to pinned host memory, as on the GH200's NVLink-C2C;
- * over PCIe a device buffer and a single transfer could be faster.
+ * may have another layout (it usually has the `PatchLayout::Flat` one), or
+ * hold more variables than `TagsList`, e.g. all spacetime variables at the
+ * cell centers of which the element boxes only hold some. Then kernels on the
+ * device reorder or gather the data directly into the pinned host memory, so
+ * no device memory is needed for the copy. This relies on fast device access
+ * to pinned host memory, as on the GH200's NVLink-C2C; over PCIe a device
+ * buffer and a single transfer could be faster.
  *
  * \note The copy holds all `TagsList` of all elements, as the DataBox of an
  * element on the host does. Events often read only a few of them, e.g. one

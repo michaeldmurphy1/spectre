@@ -46,11 +46,12 @@ struct PatchView : db::PrefixTag {
  *   then those of the second, and so on, i.e. the layout of a `Variables`
  *   whose grid points are those of all elements. Each component starts at a
  *   multiple of 128 bytes, and the distance between components is never a
- *   large power of two (see `PatchVariables_detail::strides`).
+ *   large power of two (see `PatchVariables_detail::strides`). This is the
+ *   layout of the data that kernels work on.
  * - `ElementMajor`: the data of each element in the layout of a `Variables`,
- *   one element after the other, so that a `Variables` can refer to the data
- *   of an element (see `set_data_ref_to_element`), e.g. in host buffers that
- *   host code reads or writes element by element.
+ *   one element after the other, so that a host `Variables` can refer to the
+ *   data of an element (see `set_data_ref_to_element`). This is the layout
+ *   of host buffers that host code reads or writes element by element.
  */
 enum class PatchLayout { Flat, ElementMajor };
 
@@ -58,10 +59,9 @@ inline std::ostream& operator<<(std::ostream& os, const PatchLayout layout) {
   return os << (layout == PatchLayout::Flat ? "Flat" : "ElementMajor");
 }
 
-/// The layout of a `PatchVariables` that is allocated without one
-constexpr PatchLayout default_patch_layout() {
-  return PatchLayout::ElementMajor;
-}
+/// The layout of a `PatchVariables` that is allocated without one: the
+/// `PatchLayout::Flat` layout of the data that kernels work on
+constexpr PatchLayout default_patch_layout() { return PatchLayout::Flat; }
 
 namespace PatchVariables_detail {
 /// The distances in memory between the tensor components and between the

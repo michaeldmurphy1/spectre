@@ -71,14 +71,7 @@ class HostCopy {
     if constexpr (std::is_same_v<TagsList, SourceTagsList>) {
       deep_copy(exec, make_not_null(&host_), source);
     } else {
-      tmpl::for_each<TagsList>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-        const auto& from = get<::Tags::PatchView<Tag>>(source);
-        const auto& to =
-            get<::Tags::PatchView<Tag, Kokkos::SharedHostPinnedSpace>>(host_);
-        for (size_t component = 0; component < from.size(); ++component) {
-          Kokkos::deep_copy(exec, to[component], from[component]);
-        }
-      });
+      copy_tensors<TagsList>(exec, make_not_null(&host_), source);
     }
     return host_;
   }

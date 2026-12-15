@@ -452,6 +452,53 @@ void deep_copy(const ExecSpace& exec,
 }
 
 /*!
+ * \brief Enqueue the copy of the tensors `Tags` of `source` into those of
+ * `destination` on `exec`, which both may hold other tensors. Both must have
+ * the same number of grid points and elements.
+ *
+ * \details Each tensor component of a patch with the `PatchLayout::Flat`
+ * layout is contiguous over the grid points of all elements, so between two
+ * such patches each component is copied as one block.
+ */
+template <typename Tags, typename ExecSpace, typename DestinationTags,
+          typename DestinationSpace, typename SourceTags, typename SourceSpace>
+  requires Kokkos::is_execution_space_v<ExecSpace>
+void copy_tensors(
+    const ExecSpace& exec,
+    const gsl::not_null<PatchVariables<DestinationTags, DestinationSpace>*>
+        destination,
+    const PatchVariables<SourceTags, SourceSpace>& source) {
+  ASSERT(destination->number_of_grid_points() ==
+                 source.number_of_grid_points() and
+             destination->number_of_elements() == source.number_of_elements(),
+         "Can't copy tensors of a patch of "
+             << source.number_of_elements() << " elements with "
+             << source.number_of_grid_points() << " grid points into one of "
+             << destination->number_of_elements() << " elements with "
+             << destination->number_of_grid_points());
+  const bool as_blocks = destination->layout() == PatchLayout::Flat and
+                         source.layout() == PatchLayout::Flat;
+  const size_t size =
+      source.number_of_grid_points() * source.number_of_elements();
+  tmpl::for_each<Tags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+    const auto& from = get<::Tags::PatchView<Tag, SourceSpace>>(source);
+    const auto& to = get<::Tags::PatchView<Tag, DestinationSpace>>(*destination);
+    for (size_t component = 0; component < from.size(); ++component) {
+      if (as_blocks) {
+        Kokkos::deep_copy(
+            exec,
+            Kokkos::View<double*, DestinationSpace, Kokkos::MemoryUnmanaged>{
+                to[component].data(), size},
+            Kokkos::View<const double*, SourceSpace, Kokkos::MemoryUnmanaged>{
+                from[component].data(), size});
+      } else {
+        Kokkos::deep_copy(exec, to[component], from[component]);
+      }
+    }
+  });
+}
+
+/*!
  * \brief A copy of `patch` in host memory with the `layout`, e.g. to check its
  * values through `view()`. Waits for the device.
  *

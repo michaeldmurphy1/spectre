@@ -57,23 +57,6 @@
 #include "Utilities/TMPL.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
-namespace {
-// Copies the variables `Tags` of the batch `source` into `destination`, which
-// may hold other variables
-template <typename Tags, typename DestinationTags, typename SourceTags>
-void copy_variables(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const gsl::not_null<PatchVariables<DestinationTags>*> destination,
-    const PatchVariables<SourceTags>& source) {
-  tmpl::for_each<Tags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-    const auto& from = get<::Tags::PatchView<Tag>>(source);
-    const auto& to = get<::Tags::PatchView<Tag>>(*destination);
-    for (size_t component = 0; component < from.size(); ++component) {
-      Kokkos::deep_copy(exec, to[component], from[component]);
-    }
-  });
-}
-}  // namespace
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
@@ -526,9 +509,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
       PrimitiveVariables{exec, number_of_points, number_of_elements}};
   auto& evolved_variables = get<evolved_variables_tag>(result);
   auto& primitives = get<primitive_variables_tag>(result);
-  copy_variables<subcell::gh_tags_on_device>(
+  copy_tensors<subcell::gh_tags_on_device>(
       exec, make_not_null(&evolved_variables), device_batch);
-  copy_variables<hydro::grmhd_tags<DataVector>>(
+  copy_tensors<hydro::grmhd_tags<DataVector>>(
       exec, make_not_null(&primitives), device_batch);
   update_fixing_metric(exec, evolved_variables);
   // As `initialize_initial_data_dependent_quantities_actions` of the

@@ -122,23 +122,41 @@ struct Functor<Function, tmpl::list<ResultTags...>, tmpl::list<ArgsTags...>> {
   }
 
   // The flat index `k` runs over the grid points of each element in turn, so
-  // consecutive threads access consecutive grid points
+  // consecutive threads access consecutive grid points. The views are indexed
+  // by the grid point and element of `k`, or by `k` and 0 if they hold all
+  // grid points as a single element (see `all_points_as_one_element`).
+  KOKKOS_FUNCTION Kokkos::pair<size_t, size_t> view_indices(
+      const size_t k) const {
+    if (all_points_as_one_element) {
+      return {k, 0};
+    }
+    return {k % number_of_grid_points, k / number_of_grid_points};
+  }
+
   // For `Kokkos::parallel_for`
   KOKKOS_FUNCTION void operator()(const size_t k) const {
-    apply_at(k % number_of_grid_points, k / number_of_grid_points);
+    const auto indices = view_indices(k);
+    const size_t i = indices.first;
+    const size_t e = indices.second;
+    apply_at(i, e);
   }
 
   // For `Kokkos::parallel_reduce` with `Kokkos::LOr`
   KOKKOS_FUNCTION void operator()(const size_t k, bool& result) const {
-    if (apply_at(k % number_of_grid_points, k / number_of_grid_points)) {
+    const auto indices = view_indices(k);
+    const size_t i = indices.first;
+    const size_t e = indices.second;
+    if (apply_at(i, e)) {
       result = true;
     }
   }
 
   // For `Kokkos::parallel_reduce` with `StatusReducer`
   KOKKOS_FUNCTION void operator()(const size_t k, StatusValue& result) const {
-    const PointwiseStatus status =
-        apply_at(k % number_of_grid_points, k / number_of_grid_points);
+    const auto indices = view_indices(k);
+    const size_t i = indices.first;
+    const size_t e = indices.second;
+    const PointwiseStatus status = apply_at(i, e);
     if (status.flag) {
       result.any_flag = true;
     }
@@ -162,7 +180,11 @@ struct Functor<Function, tmpl::list<ResultTags...>, tmpl::list<ArgsTags...>> {
 
   tuples::TaggedTuple<::Tags::PatchView<ResultTags>...> results;
   DeviceArguments<ArgsTags...> args;
+  // The grid points of each element, also with `all_points_as_one_element`
   size_t number_of_grid_points;
+  // Whether the views of `results` and `args` hold all grid points of all
+  // elements as a single element, so `k` indexes them without dividing
+  bool all_points_as_one_element = false;
 };
 
 // Kokkos functor that calls `Function::apply` at every grid point like
@@ -173,18 +195,19 @@ struct DeferredStatusFunctor;
 template <typename Functor, typename... SnapshotTags>
 struct DeferredStatusFunctor<Functor, tmpl::list<SnapshotTags...>> {
   KOKKOS_FUNCTION void operator()(const size_t k) const {
-    const size_t i = k % functor.number_of_grid_points;
-    const size_t e = k / functor.number_of_grid_points;
+    const auto indices = functor.view_indices(k);
+    const size_t i = indices.first;
+    const size_t e = indices.second;
     // The snapshot of a failure is taken before the results are stored, so it
     // holds the values that failed also if results are updated in place
     const PointwiseStatus status =
-        functor.apply_at(i, e, [this, i, e](const PointwiseStatus& result) {
+        functor.apply_at(i, e, [this, i, e, k](const PointwiseStatus& result) {
           if (not result.failed or
               Kokkos::atomic_compare_exchange(&record().claimed, 0, 1) != 0) {
             return;
           }
-          record().grid_point = i;
-          record().element = e;
+          record().grid_point = k % functor.number_of_grid_points;
+          record().element = k / functor.number_of_grid_points;
           size_t offset = 0;
           const auto save = [this, &offset](const auto& tensor) {
             for (size_t c = 0; c < tensor.size(); ++c) {
@@ -207,6 +230,84 @@ struct DeferredStatusFunctor<Functor, tmpl::list<SnapshotTags...>> {
   Kokkos::View<DeferredPointwiseStatus_detail::Record> record;
   Kokkos::View<double*> snapshot;
 };
+
+// Whether the batch tensors of `results` and `args` can be indexed as a single
+// element of all grid points: no argument has a value per element, and each
+// tensor component is contiguous over the grid points of all elements, as in
+// the `PatchLayout::Flat` layout
+template <typename... ResultTags, typename... ArgsTags>
+bool can_index_as_one_element(
+    const tuples::TaggedTuple<::Tags::PatchView<ResultTags>...>& results,
+    tmpl::list<ArgsTags...> /*meta*/,
+    const DeviceArguments<ArgsTags...>& args) {
+  if constexpr ((DeviceArguments_detail::is_per_element<ArgsTags>::value or
+                 ...)) {
+    (void)results;
+    (void)args;
+    return false;
+  } else {
+    const auto contiguous = [](const auto& tensor) {
+      for (const auto& component : tensor) {
+        if (component.stride(0) != 1 or
+            (component.extent(1) > 1 and
+             component.stride(1) != component.extent(0))) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const auto argument_contiguous = [&args, &contiguous]<typename Tag>(
+                                         tmpl::type_<Tag> /*meta*/) {
+      if constexpr (DeviceArguments_detail::is_tensor_v<Tag>) {
+        return contiguous(get<::Tags::PatchView<Tag>>(args));
+      } else {
+        return true;
+      }
+    };
+    return (... and contiguous(get<::Tags::PatchView<ResultTags>>(results))) and
+           (... and argument_contiguous(tmpl::type_<ArgsTags>{}));
+  }
+}
+
+// The batch tensor, whose components are contiguous over the grid points of
+// all elements, as a single element of all grid points
+template <typename BatchTensor>
+BatchTensor as_one_element(const BatchTensor& tensor) {
+  BatchTensor result{};
+  for (size_t component = 0; component < tensor.size(); ++component) {
+    const size_t size =
+        tensor[component].extent(0) * tensor[component].extent(1);
+    result[component] = typename BatchTensor::type{
+        tensor[component].data(), Kokkos::LayoutStride(size, 1, 1, size)};
+  }
+  return result;
+}
+
+// The `Functor` over the batch `results` with the `args`, which index all grid
+// points as a single element if they can (see `can_index_as_one_element`)
+template <typename Function, typename... ResultTags, typename... ArgsTags>
+auto make_functor(tuples::TaggedTuple<::Tags::PatchView<ResultTags>...> results,
+                  tmpl::list<ArgsTags...> args_tags,
+                  const DeviceArguments<ArgsTags...>& args,
+                  const size_t number_of_grid_points) {
+  using FunctorType =
+      Functor<Function, tmpl::list<ResultTags...>, tmpl::list<ArgsTags...>>;
+  if (not can_index_as_one_element(results, args_tags, args)) {
+    return FunctorType{std::move(results), args, number_of_grid_points};
+  }
+  return FunctorType{
+      tuples::TaggedTuple<::Tags::PatchView<ResultTags>...>{as_one_element(
+          get<::Tags::PatchView<ResultTags>>(results))...},
+      DeviceArguments<ArgsTags...>{[&args]<typename Tag>(
+                                       tmpl::type_<Tag> /*meta*/) {
+        if constexpr (DeviceArguments_detail::is_tensor_v<Tag>) {
+          return as_one_element(get<::Tags::PatchView<Tag>>(args));
+        } else {
+          return get<device_argument_tag<Tag>>(args);
+        }
+      }(tmpl::type_<ArgsTags>{})...},
+      number_of_grid_points, true};
+}
 
 // Launches the `Functor` over the batch `results`
 template <typename Function, typename ExecSpace, typename... ResultTags,
@@ -244,8 +345,9 @@ auto apply_on_batch(
 #endif  // SPECTRE_DEBUG
   // The functor holds the views of the results (not copies of the data), so
   // the kernel writes directly into `results`
-  const Functor<Function, tmpl::list<ResultTags...>, tmpl::list<ArgsTags...>>
-      functor{std::move(results), args, number_of_grid_points};
+  const auto functor =
+      make_functor<Function>(std::move(results), tmpl::list<ArgsTags...>{},
+                             args, number_of_grid_points);
   const Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<size_t>> policy(
       exec, 0, number_of_grid_points * number_of_elements);
   using return_type = typename decltype(functor)::return_type;
@@ -295,7 +397,8 @@ void apply_on_batch_with_deferred_status(
       "The snapshot tags must be arguments of the function.");
   ASSERT(status.is_allocated(), "The DeferredPointwiseStatus isn't allocated.");
   const DeferredStatusFunctor<FunctorType, SnapshotTags> functor{
-      FunctorType{std::move(results), args, number_of_grid_points},
+      make_functor<Function>(std::move(results), tmpl::list<ArgsTags...>{},
+                             args, number_of_grid_points),
       status.record(), status.snapshot_values()};
   const Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<size_t>> policy(
       exec, 0, number_of_grid_points * number_of_elements);
@@ -339,7 +442,10 @@ void copy_result_to_host(
  *
  * The results are written to the `ResultTags` of `results`. Other tags in
  * `results` are left unchanged. The `args` must already be in device memory
- * (see `DeviceArguments`).
+ * (see `DeviceArguments`). If no argument has a value per element and the
+ * components of all tensors are contiguous over the grid points of all
+ * elements, as in patches with the `PatchLayout::Flat` layout, the kernel
+ * indexes all grid points as a single element.
  *
  * Nothing is copied and `exec` is not fenced: the kernel is only enqueued on
  * `exec`, so later kernels on the same instance can use the results directly.

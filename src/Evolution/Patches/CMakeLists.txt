@@ -10,6 +10,7 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   ActionsKokkos.hpp
+  CapturedWorkKokkos.hpp
   CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
@@ -45,6 +46,7 @@ spectre_target_headers(
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  CapturedWorkKokkos.cpp
   DeviceComputeTagsKokkos.cpp
   DeviceObservationsKokkos.cpp
   DeviceOutboxesKokkos.cpp

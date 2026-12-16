@@ -11,6 +11,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -123,6 +124,12 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
       exec, number_of_points, number_of_elements};
   stepper_errors_.resize(number_of_elements);
+  // Graphs of the parts of a substep (with SPECTRE_PATCH_GRAPHS=1)
+  const std::string graph_label =
+      "GhValenciaDivClean DG patch " + std::to_string(patch);
+  send_work_ = evolution::patches::CapturedWork{graph_label + " send"};
+  rhs_work_ = evolution::patches::CapturedWork{graph_label + " rhs"};
+  update_work_ = evolution::patches::CapturedWork{graph_label + " update"};
 
   // The elements with each filter, in the order the filters first appear,
   // without the filters that never act
@@ -726,8 +733,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const domain::FunctionsOfTimeMap& functions_of_time) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::prepare_send"};
-  enqueue_send(exec, evolved_variables, primitives, time_step_id,
-               next_time_step_id, functions_of_time);
+  send_work_.run(exec, 0, [&](const Kokkos::DefaultExecutionSpace& local_exec) {
+    enqueue_send(local_exec, evolved_variables, primitives, time_step_id,
+                 next_time_step_id, functions_of_time);
+  });
   finish_send(exec);
 }
 
@@ -907,10 +916,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     const TimeStepId& time_step_id,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
   const auto record = history->insert(exec, time_step_id, true);
-  compute_time_derivative_into(
-      exec, TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-                record, *evolved_variables));
-  TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
+  rhs_work_.run(exec, 0, [&](const Kokkos::DefaultExecutionSpace& local_exec) {
+    compute_time_derivative_into(
+        local_exec, TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
+                        record, *evolved_variables));
+    TimeSteppers::record_value_on_device(local_exec, record,
+                                         *evolved_variables);
+  });
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -1052,15 +1064,20 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
     const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
     const TimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id, const TimeDelta& time_step) {
-  std::optional<Kokkos::Profiling::ScopedRegion> region{};
-  region.emplace("GhValenciaDivClean::dg_patch::Patch::update_u");
-  TimeSteppers::update_u_on_device(
-      exec, evolved_variables, make_not_null(&stepper_errors_), history,
-      time_stepper, time_step_id, next_time_step_id, time_step, false,
-      StepperErrorTolerances{});
-  history->clean(time_stepper);
-  finish_update(exec, evolved_variables, primitives,
-                next_time_step_id.substep() == 0);
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::Patch::update_variables"};
+  const bool step_complete = next_time_step_id.substep() == 0;
+  // The substeps that complete a step may filter, so they have their own graph
+  update_work_.run(
+      exec, step_complete ? 1 : 0,
+      [&](const Kokkos::DefaultExecutionSpace& local_exec) {
+        TimeSteppers::update_u_on_device(
+            local_exec, evolved_variables, make_not_null(&stepper_errors_),
+            history, time_stepper, time_step_id, next_time_step_id, time_step,
+            false, StepperErrorTolerances{});
+        history->clean(time_stepper);
+        finish_update(local_exec, evolved_variables, primitives, step_complete);
+      });
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

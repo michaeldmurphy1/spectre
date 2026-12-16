@@ -26,6 +26,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingAndFdFaces.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/TensorYlmFilterKokkos.hpp"
+#include "Evolution/Patches/CapturedWorkKokkos.hpp"
 #include "Evolution/Patches/HostCopyKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
@@ -616,6 +617,11 @@ class Patch {
       initial_values_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
+  // The device work of the parts of a substep as CUDA graphs (a prototype,
+  // see `evolution::patches::CapturedWork`)
+  evolution::patches::CapturedWork send_work_{};
+  evolution::patches::CapturedWork rhs_work_{};
+  evolution::patches::CapturedWork update_work_{};
 };
 }  // namespace grmhd::GhValenciaDivClean::dg_patch
 #endif  // SPECTRE_KOKKOS

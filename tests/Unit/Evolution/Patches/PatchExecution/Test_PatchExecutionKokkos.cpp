@@ -40,6 +40,7 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
@@ -121,6 +122,21 @@
 // - "direct_merged": one kernel per patch for all its faces;
 // - "direct_global": one kernel for all faces of all patches.
 // The patches' kernels run on T streams (patch p on stream p % T).
+//
+// Experiment "graphs": each segment runs a chain of kernels (`GRAPH_REPEATS`
+// times conservative from primitive, fluxes and the time stepper update), as a
+// patch runs a chain of kernels in a substep, launched
+// - "seq", "streams", "threads": as in "launch" (per segment, on one stream,
+//   on `GRAPH_STREAMS` streams, on a thread per segment up to 64);
+// - "graph_seq" (CUDA only): all chains captured once into one CUDA graph
+//   (stream capture in the calling thread), launched with one call;
+// - "graph_branches" (CUDA only): each segment's chain captured as an
+//   independent branch of one graph, so the GPU may run them concurrently,
+//   launched with one call;
+// - "range": each kernel of the chain launched once over the arena of all
+//   segments (the batched ideal).
+// The segment sets are uniform (`GRAPH_SEGMENTS` x `GRAPH_POINTS`) and
+// "meshes_M64". The capture and instantiation times are printed.
 //
 // Every configuration checks that all variants give bitwise the same results
 // (the results are set to NaN before each variant's check run). The ctest run
@@ -216,6 +232,12 @@ struct Settings {
   std::vector<size_t> exchange_extents{5, 7};
   std::vector<size_t> exchange_patches{1, 8, 32, 128};
   std::vector<size_t> exchange_streams{1, 16};
+  // Experiment "graphs": the segment sets, the repeats of each segment's chain
+  // of kernels and the streams of the "streams" variant
+  std::vector<size_t> graph_segments{8, 64, 256};
+  std::vector<size_t> graph_points{size_t{1} << 16, size_t{1} << 18};
+  size_t graph_repeats = 10;
+  size_t graph_streams = 8;
   // 128 MiB, more than twice the L2 cache of a GH200
   size_t flush_doubles = size_t{1} << 24;
   std::string output = "patch_execution.csv";
@@ -289,6 +311,12 @@ Settings benchmark_settings() {
       numbers("EXCHANGE_EXTENTS", settings.exchange_extents);
   settings.exchange_streams =
       numbers("EXCHANGE_STREAMS", settings.exchange_streams);
+  settings.graph_segments = numbers("GRAPH_SEGMENTS", settings.graph_segments);
+  settings.graph_points = numbers("GRAPH_POINTS", settings.graph_points);
+  settings.graph_repeats = static_cast<size_t>(
+      number("GRAPH_REPEATS", static_cast<double>(settings.graph_repeats)));
+  settings.graph_streams = static_cast<size_t>(
+      number("GRAPH_STREAMS", static_cast<double>(settings.graph_streams)));
   const auto lattice =
       numbers("LATTICE",
               {settings.lattice[0], settings.lattice[1], settings.lattice[2]});
@@ -325,6 +353,10 @@ Settings check_settings() {
   settings.exchange_extents = {3};
   settings.exchange_patches = {1, 3, 16};
   settings.exchange_streams = {1, 2};
+  settings.graph_segments = {1, 5};
+  settings.graph_points = {301};
+  settings.graph_repeats = 2;
+  settings.graph_streams = 2;
   settings.flush_doubles = 1024;
   settings.output = "";
   return settings;
@@ -2103,6 +2135,262 @@ void exchange_experiment(const gsl::not_null<Recorder*> recorder,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Experiment "graphs": a chain of kernels per segment (as the work of a patch
+// in a substep), launched as today's patches do (per segment, on streams or
+// threads), as CUDA graphs (captured once, then launched with one call), or
+// as one launch per kernel over an arena (the batched ideal)
+
+#if defined(KOKKOS_ENABLE_CUDA)
+// A CUDA graph captured from launches on streams, and its executable form
+class CudaGraph {
+ public:
+  CudaGraph() = default;
+  CudaGraph(const CudaGraph&) = delete;
+  CudaGraph& operator=(const CudaGraph&) = delete;
+  CudaGraph(CudaGraph&&) = delete;
+  CudaGraph& operator=(CudaGraph&&) = delete;
+  ~CudaGraph() {
+    if (executable_ != nullptr) {
+      cudaGraphExecDestroy(executable_);
+    }
+    if (graph_ != nullptr) {
+      cudaGraphDestroy(graph_);
+    }
+  }
+
+  // One graph of the launches of `launch(exec)` on the stream of `exec`,
+  // captured in the calling thread only
+  template <typename Launch>
+  void capture_serial(const Kokkos::Cuda& exec, const Launch& launch) {
+    KOKKOS_IMPL_CUDA_SAFE_CALL(cudaStreamBeginCapture(
+        exec.cuda_stream(), cudaStreamCaptureModeThreadLocal));
+    launch(exec);
+    KOKKOS_IMPL_CUDA_SAFE_CALL(
+        cudaStreamEndCapture(exec.cuda_stream(), &graph_));
+    instantiate();
+  }
+
+  // One graph with an independent branch for each `launches[b](exec)`, each
+  // captured on the stream of `exec`
+  template <typename Launch>
+  void capture_branches(const Kokkos::Cuda& exec,
+                        const std::vector<Launch>& launches) {
+    KOKKOS_IMPL_CUDA_SAFE_CALL(cudaGraphCreate(&graph_, 0));
+    for (const auto& launch : launches) {
+      cudaGraph_t branch = nullptr;
+      KOKKOS_IMPL_CUDA_SAFE_CALL(cudaStreamBeginCapture(
+          exec.cuda_stream(), cudaStreamCaptureModeThreadLocal));
+      launch(exec);
+      KOKKOS_IMPL_CUDA_SAFE_CALL(
+          cudaStreamEndCapture(exec.cuda_stream(), &branch));
+      cudaGraphNode_t node = nullptr;
+      KOKKOS_IMPL_CUDA_SAFE_CALL(
+          cudaGraphAddChildGraphNode(&node, graph_, nullptr, 0, branch));
+      KOKKOS_IMPL_CUDA_SAFE_CALL(cudaGraphDestroy(branch));
+    }
+    instantiate();
+  }
+
+  // Launch the graph on the stream of `exec`
+  void launch(const Kokkos::Cuda& exec) const {
+    KOKKOS_IMPL_CUDA_SAFE_CALL(
+        cudaGraphLaunch(executable_, exec.cuda_stream()));
+  }
+
+  size_t number_of_nodes() const {
+    size_t count = 0;
+    KOKKOS_IMPL_CUDA_SAFE_CALL(cudaGraphGetNodes(graph_, nullptr, &count));
+    return count;
+  }
+
+ private:
+  void instantiate() {
+    KOKKOS_IMPL_CUDA_SAFE_CALL(
+        cudaGraphInstantiateWithFlags(&executable_, graph_, 0));
+  }
+
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t executable_ = nullptr;
+};
+#endif  // KOKKOS_ENABLE_CUDA
+
+void graphs_experiment(const gsl::not_null<Recorder*> recorder,
+                       const Settings& settings,
+                       const gsl::not_null<Streams*> streams, const Exec& exec,
+                       const gsl::not_null<std::mt19937*> generator) {
+  std::vector<SegmentSet> sets{};
+  for (const size_t points : settings.graph_points) {
+    for (const size_t segments : settings.graph_segments) {
+      if (segments > points) {
+        continue;
+      }
+      std::vector<size_t> sizes(segments, points / segments);
+      sizes[0] += points % segments;
+      sets.push_back({"uniform_S" + std::to_string(segments) + "_N" +
+                          std::to_string(points),
+                      std::move(sizes)});
+    }
+  }
+  for (const auto& set : segment_sets(settings)) {
+    if (set.name.starts_with("meshes_M64") or
+        (settings.mesh_segments.size() == 1 and
+         set.name.starts_with("meshes"))) {
+      sets.push_back(set);
+    }
+  }
+  for (const auto& set : sets) {
+    if (not settings.case_selected(set.name)) {
+      continue;
+    }
+    // The kernels of the chain: each segment's chain is `repeats` times
+    // (conservative from primitive, fluxes, time stepper), as the work of a
+    // patch is a chain of different kernels
+    std::vector<LaunchKernel> kernels{};
+    kernels.push_back(
+        pointwise<grmhd::ValenciaDivClean::ConservativeFromPrimitive>(
+            exec, settings, "conservative_from_primitive", set.sizes,
+            generator));
+    kernels.push_back(pointwise<grmhd::ValenciaDivClean::ComputeFluxes>(
+        exec, settings, "compute_fluxes", set.sizes, generator));
+    kernels.push_back(
+        time_stepper(exec, settings, set.sizes, generator, false));
+    const size_t segments = set.sizes.size();
+    const size_t repeats = settings.graph_repeats;
+    size_t points = 0;
+    for (const size_t size : set.sizes) {
+      points += size;
+    }
+    double bytes = 0.0;
+    for (const auto& kernel : kernels) {
+      bytes += static_cast<double>(repeats) * kernel.bytes;
+    }
+    const auto chain = [&kernels, repeats](const Exec& local_exec,
+                                           const size_t s) {
+      for (size_t r = 0; r < repeats; ++r) {
+        for (const auto& kernel : kernels) {
+          kernel.segment(local_exec, s, false);
+        }
+      }
+    };
+    const size_t stream_count = std::min(settings.graph_streams, segments);
+    const auto& instances = streams->instances(stream_count);
+    LaunchThreads& threads = streams->threads(std::min(segments, size_t{64}));
+    const auto timed = [](const auto& run) {
+      return [run]() {
+        const auto start = std::chrono::steady_clock::now();
+        run();
+        return milliseconds_since(start);
+      };
+    };
+    std::vector<Variant> variants{};
+    variants.push_back({"seq", timed([&chain, &exec, segments]() {
+                          for (size_t s = 0; s < segments; ++s) {
+                            chain(exec, s);
+                          }
+                        })});
+    variants.push_back({"streams", timed([&chain, &instances, segments]() {
+                          for (size_t s = 0; s < segments; ++s) {
+                            chain(instances[s % instances.size()], s);
+                          }
+                          fence_all(instances);
+                        })});
+    variants.push_back(
+        {"threads", [&chain, &threads, segments]() {
+           return threads.run([&chain, &threads, segments](
+                                  const size_t t, const Exec& instance) {
+             for (size_t s = t; s < segments; s += threads.size()) {
+               chain(instance, s);
+             }
+           });
+         }});
+    variants.push_back({"range", timed([&kernels, &exec, repeats]() {
+                          for (size_t r = 0; r < repeats; ++r) {
+                            for (const auto& kernel : kernels) {
+                              kernel.arena_range(exec);
+                            }
+                          }
+                        })});
+#if defined(KOKKOS_ENABLE_CUDA)
+    // Captured once (after the warmup of the launches above, e.g. of
+    // Kokkos' first-launch setup), on a stream of its own
+    std::shared_ptr<CudaGraph> serial_graph{};
+    std::shared_ptr<CudaGraph> branch_graph{};
+    std::optional<Exec> capture_exec{};
+    if constexpr (std::is_same_v<Exec, Kokkos::Cuda>) {
+      for (const auto& variant : variants) {
+        variant.run();
+      }
+      Kokkos::fence("patch execution before capture");
+      capture_exec = make_instances(1).front();
+      const auto capture_start = std::chrono::steady_clock::now();
+      serial_graph = std::make_shared<CudaGraph>();
+      serial_graph->capture_serial(*capture_exec,
+                                   [&chain, segments](const Exec& local_exec) {
+                                     for (size_t s = 0; s < segments; ++s) {
+                                       chain(local_exec, s);
+                                     }
+                                   });
+      const double serial_capture_ms = milliseconds_since(capture_start);
+      std::vector<std::function<void(const Exec&)>> branches{};
+      for (size_t s = 0; s < segments; ++s) {
+        branches.emplace_back(
+            [&chain, s](const Exec& local_exec) { chain(local_exec, s); });
+      }
+      const auto branch_start = std::chrono::steady_clock::now();
+      branch_graph = std::make_shared<CudaGraph>();
+      branch_graph->capture_branches(*capture_exec, branches);
+      Parallel::printf(
+          "graphs %s: capture and instantiation %f ms (serial, %zu nodes), "
+          "%f ms (%zu branches)\n",
+          set.name, serial_capture_ms, serial_graph->number_of_nodes(),
+          milliseconds_since(branch_start), segments);
+      variants.push_back({"graph_seq", timed([serial_graph, &capture_exec]() {
+                            serial_graph->launch(*capture_exec);
+                          })});
+      variants.push_back(
+          {"graph_branches", timed([branch_graph, &capture_exec]() {
+             branch_graph->launch(*capture_exec);
+           })});
+    }
+#endif  // KOKKOS_ENABLE_CUDA
+    std::erase_if(variants, [&settings](const Variant& variant) {
+      return variant.name != "seq" and
+             not settings.variant_selected(variant.name);
+    });
+    // The results of each variant (all kernels) against those of "seq"; each
+    // variant's results start as NaN
+    std::vector<double> differences(variants.size(), 0.0);
+    if (settings.check) {
+      for (size_t v = 0; v < variants.size(); ++v) {
+        for (const auto& kernel : kernels) {
+          kernel.clear_results(exec);
+        }
+        Kokkos::fence("patch execution check");
+        variants[v].run();
+        Kokkos::fence("patch execution check");
+        const bool in_arena = variants[v].name == "range";
+        for (const auto& kernel : kernels) {
+          if (v == 0) {
+            kernel.keep_reference(exec);
+          }
+          differences[v] =
+              std::max(differences[v], kernel.difference(exec, in_arena));
+        }
+      }
+      exec.fence("patch execution check");
+    }
+    recorder->time({.experiment = "graphs",
+                    .kernel = "chain_x" + std::to_string(repeats),
+                    .case_name = set.name,
+                    .segments = segments,
+                    .points = points,
+                    .streams = stream_count,
+                    .bytes = bytes},
+                   variants, differences);
+  }
+}
+
 void run_experiments(const Settings& settings) {
   // NaNs and overflow in the synthetic data don't matter for the timing
   const ScopedFpeState disable_fpes{false};
@@ -2114,6 +2402,11 @@ void run_experiments(const Settings& settings) {
     recorder.set_pass(pass);
     if (settings.runs("launch")) {
       launch_experiment(make_not_null(&recorder), settings,
+                        make_not_null(&streams), exec,
+                        make_not_null(&generator));
+    }
+    if (settings.runs("graphs")) {
+      graphs_experiment(make_not_null(&recorder), settings,
                         make_not_null(&streams), exec,
                         make_not_null(&generator));
     }

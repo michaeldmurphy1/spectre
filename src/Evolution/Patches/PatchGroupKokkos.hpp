@@ -18,6 +18,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
@@ -68,9 +69,21 @@ namespace evolution::patches {
  * their process only (no remote patches). Not supported yet: dense output and
  * observations on the device (`Patches.ObserveOnDevice`).
  *
+ * Prototype switches (environment variables, read at construction):
+ * - `SPECTRE_GROUP_POINTWISE` (default 1): fix the conserved variables and
+ *   recover the primitive variables of all patches at once (through the
+ *   first patch, see `Patch::group_fix_and_recover()`); 0: per patch;
+ * - `SPECTRE_GROUP_STREAMS` (default 1): the number of execution space
+ *   instances (streams) that the patches' work goes to (patch `s` on
+ *   instance `s % N`); the group's own work (time stepper, fixing) is on the
+ *   instance of the actions, with stream dependencies between them (see
+ *   `make_wait()`).
+ *
  * `Patch` must provide `enqueue_send()` and `finish_send()` (the parts of
- * `prepare_send()`), `compute_time_derivative_into()` and `finish_update()`
- * (the parts of a substep without the time stepper) and `DtVariables`.
+ * `prepare_send()`), `compute_time_derivative_into()`, `finish_update()`,
+ * `apply_filters()`, `group_fix_and_recover()`, `reset_group_statuses()` and
+ * `check_group()` (the parts of a substep without the time stepper), and
+ * `DtVariables`.
  */
 template <typename Patch>
 class PatchGroup {
@@ -117,6 +130,8 @@ class PatchGroup {
         slots_.emplace_back(s, slot);
       }
     }
+    pointwise_ = group_option("SPECTRE_GROUP_POINTWISE", 1) != 0;
+    number_of_streams_ = group_option("SPECTRE_GROUP_STREAMS", 1);
   }
 
   /// The number of grid points of all elements of the group, i.e. of its
@@ -182,14 +197,23 @@ class PatchGroup {
                     const TimeStepId& time_step_id,
                     const TimeStepId& next_time_step_id,
                     const ::domain::FunctionsOfTimeMap& functions_of_time) {
+    if (number_of_streams_ > 1 and instances_.empty()) {
+      instances_ = Kokkos::Experimental::partition_space(
+          exec, std::vector<int>(number_of_streams_, 1));
+    }
+    // The state was last written on `exec`
+    wait_for(exec, false);
     // The work of all patches, then one wait for the device
     for (size_t s = 0; s < patches_.size(); ++s) {
-      patches_[s].enqueue_send(exec, segment(evolved_variables, s),
+      patches_[s].enqueue_send(instance(exec, s), segment(evolved_variables, s),
                                segment(primitives, s), time_step_id,
                                next_time_step_id, functions_of_time);
     }
-    for (auto& patch : patches_) {
-      patch.finish_send(exec);
+    for (size_t s = 0; s < patches_.size(); ++s) {
+      patches_[s].finish_send(instance(exec, s));
+    }
+    if (pointwise_) {
+      patches_.front().check_group(exec, total_points_);
     }
   }
 
@@ -233,12 +257,17 @@ class PatchGroup {
       const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
       const TimeStepId& time_step_id,
       const ::domain::FunctionsOfTimeMap& /*functions_of_time*/) {
+    if (pointwise_) {
+      patches_.front().reset_group_statuses(exec);
+    }
     const auto record = history->insert(exec, time_step_id, true);
     const auto dt_variables =
         TimeSteppers::derivative_batch<typename DtVariables::tags_list>(
             record, *evolved_variables);
+    wait_for(exec, false);
     for (size_t s = 0; s < patches_.size(); ++s) {
-      patches_[s].compute_time_derivative_into(exec, segment(dt_variables, s));
+      patches_[s].compute_time_derivative_into(instance(exec, s),
+                                               segment(dt_variables, s));
     }
     TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
   }
@@ -250,24 +279,42 @@ class PatchGroup {
       const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
       const TimeStepper& time_stepper, const TimeStepId& time_step_id,
       const TimeStepId& next_time_step_id, const TimeDelta& time_step) {
-    // One update of all patches
+    // The time derivatives of all patches, then one update of all of them
+    wait_for(exec, true);
     TimeSteppers::update_u_on_device(
         exec, evolved_variables, make_not_null(&stepper_errors_), history,
         time_stepper, time_step_id, next_time_step_id, time_step, false,
         StepperErrorTolerances{});
     history->clean(time_stepper);
+    const bool step_complete = next_time_step_id.substep() == 0;
+    wait_for(exec, false);
     for (size_t s = 0; s < patches_.size(); ++s) {
       auto evolved = segment(*evolved_variables, s);
-      auto primitive = segment(*primitives, s);
-      patches_[s].finish_update(exec, make_not_null(&evolved),
-                                make_not_null(&primitive),
-                                next_time_step_id.substep() == 0);
+      if (pointwise_) {
+        patches_[s].apply_filters(instance(exec, s), make_not_null(&evolved),
+                                  step_complete);
+      } else {
+        auto primitive = segment(*primitives, s);
+        patches_[s].finish_update(instance(exec, s), make_not_null(&evolved),
+                                  make_not_null(&primitive), step_complete);
+      }
+    }
+    wait_for(exec, true);
+    if (pointwise_) {
+      // The fixing and recovery of all patches at once
+      patches_.front().group_fix_and_recover(exec, evolved_variables,
+                                             primitives, true);
     }
   }
 
   void fix_variables(const Kokkos::DefaultExecutionSpace& exec,
                      const gsl::not_null<EvolvedVariables*> evolved_variables,
                      const gsl::not_null<PrimitiveVariables*> primitives) {
+    if (pointwise_) {
+      patches_.front().group_fix_and_recover(exec, evolved_variables,
+                                             primitives, false);
+      return;
+    }
     for (size_t s = 0; s < patches_.size(); ++s) {
       auto evolved = segment(*evolved_variables, s);
       auto primitive = segment(*primitives, s);
@@ -277,8 +324,11 @@ class PatchGroup {
   }
 
   void check_last_step(const Kokkos::DefaultExecutionSpace& exec) const {
-    for (const auto& patch : patches_) {
-      patch.check_last_step(exec);
+    for (size_t s = 0; s < patches_.size(); ++s) {
+      patches_[s].check_last_step(instance(exec, s));
+    }
+    if (pointwise_) {
+      patches_.front().check_group(exec, total_points_);
     }
   }
 
@@ -321,6 +371,10 @@ class PatchGroup {
       const Kokkos::DefaultExecutionSpace& exec,
       const EvolvedVariables& evolved_variables,
       const PrimitiveVariables& primitives) {
+    // E.g. the time derivatives are written on the patches' instances
+    for (const auto& patch_instance : instances_) {
+      patch_instance.fence("PatchGroup::element_variables");
+    }
     std::vector<ElementVariables> result{};
     for (size_t s = 0; s < patches_.size(); ++s) {
       auto variables = patches_[s].element_variables(
@@ -373,6 +427,24 @@ class PatchGroup {
   void pup(PUP::er& /*p*/) {}
 
  private:
+  // The instance of the patch `s`: `exec` with one stream, else its stream
+  const Kokkos::DefaultExecutionSpace& instance(
+      const Kokkos::DefaultExecutionSpace& exec, const size_t s) const {
+    return instances_.empty() ? exec : instances_[s % instances_.size()];
+  }
+  // With several streams: `exec` waits for the patches' instances
+  // (`exec_waits`), or they wait for `exec`
+  void wait_for(const Kokkos::DefaultExecutionSpace& exec,
+                const bool exec_waits) const {
+    for (const auto& patch_instance : instances_) {
+      if (exec_waits) {
+        make_wait(exec, patch_instance);
+      } else {
+        make_wait(patch_instance, exec);
+      }
+    }
+  }
+
   // The notices for the patch `s`: those of its neighbor patches among the
   // `device_messages` (of patches of other groups) and those of its neighbor
   // patches in the group
@@ -408,6 +480,9 @@ class PatchGroup {
   SavedBatches<EvolvedVariables, PrimitiveVariables> initial_values_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
+  bool pointwise_ = true;
+  size_t number_of_streams_ = 1;
+  std::vector<Kokkos::DefaultExecutionSpace> instances_{};
 };
 
 /// Whether `T` is a `PatchGroup`

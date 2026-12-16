@@ -11,6 +11,7 @@
 #include <pup.h>
 #include <pup_stl.h>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
 
 namespace evolution::patches {
 bool group_dg_patches() {
@@ -111,6 +113,36 @@ size_t array_member_of_patch(const size_t patch) {
              ? groups_registry.groups->group(patch)
              : patch;
 }
+
+size_t group_option(const std::string& name, const size_t default_value) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const value = std::getenv(name.c_str());
+  return value == nullptr ? default_value : std::stoul(std::string{value});
+}
+
+#ifdef SPECTRE_KOKKOS
+void make_wait(const Kokkos::DefaultExecutionSpace& waiting,
+               const Kokkos::DefaultExecutionSpace& on) {
+#ifdef KOKKOS_ENABLE_CUDA
+  if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::Cuda>) {
+    if (waiting.cuda_stream() == on.cuda_stream()) {
+      return;
+    }
+    cudaEvent_t event{};
+    KOKKOS_IMPL_CUDA_SAFE_CALL(
+        cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    KOKKOS_IMPL_CUDA_SAFE_CALL(cudaEventRecord(event, on.cuda_stream()));
+    KOKKOS_IMPL_CUDA_SAFE_CALL(
+        cudaStreamWaitEvent(waiting.cuda_stream(), event, 0));
+    // The wait above holds on to the event's work
+    KOKKOS_IMPL_CUDA_SAFE_CALL(cudaEventDestroy(event));
+    return;
+  }
+#endif  // KOKKOS_ENABLE_CUDA
+  (void)waiting;
+  on.fence("evolution::patches::make_wait");
+}
+#endif  // SPECTRE_KOKKOS
 
 size_t first_patch_of_array_member(const size_t array_member) {
   Registry& groups_registry = registry();

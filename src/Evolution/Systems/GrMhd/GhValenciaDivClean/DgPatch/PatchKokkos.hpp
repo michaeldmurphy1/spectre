@@ -331,6 +331,26 @@ class Patch {
                      bool step_complete);
   /// @}
 
+  /// @{
+  /// `finish_update()` in parts for a group that fixes and recovers the
+  /// variables of all its patches at once: the spectral filters of the
+  /// patch's elements, and the pointwise fixing and recovery of any batch
+  /// (e.g. the group's, with `recover`, or as `fix_variables()` without),
+  /// whose failures are recorded separately from the patch's (reset with
+  /// `reset_group_statuses()`, reported by `check_group()` for a batch with
+  /// `number_of_grid_points`)
+  void apply_filters(const Kokkos::DefaultExecutionSpace& exec,
+                     gsl::not_null<EvolvedVariables*> evolved_variables,
+                     bool step_complete);
+  void group_fix_and_recover(const Kokkos::DefaultExecutionSpace& exec,
+                             gsl::not_null<EvolvedVariables*> evolved_variables,
+                             gsl::not_null<PrimitiveVariables*> primitives,
+                             bool recover);
+  void reset_group_statuses(const Kokkos::DefaultExecutionSpace& exec) const;
+  void check_group(const Kokkos::DefaultExecutionSpace& exec,
+                   size_t number_of_grid_points) const;
+  /// @}
+
   /// The number of grid points of the variables of each element for events
   /// (those of `element_variables_without_values()`): the DG grid points
   size_t element_variables_points() const { return number_of_grid_points(); }
@@ -489,6 +509,12 @@ class Patch {
   ValenciaDivClean::patches::FixingAndRecovery<
       OrderedListOfPrimitiveRecoverySchemes>
       fixing_{};
+  // The fixing of the batch of a group of patches that this patch leads (see
+  // `group_fix_and_recover()`)
+  ValenciaDivClean::patches::FixingAndRecovery<
+      OrderedListOfPrimitiveRecoverySchemes>
+      group_fixing_{};
+  PatchVariables<subcell::fixing_metric_tags> group_fixing_metric_{};
 
   // Configuration
   std::unique_ptr<BoundaryCorrectionOnDevice> boundary_correction_{};

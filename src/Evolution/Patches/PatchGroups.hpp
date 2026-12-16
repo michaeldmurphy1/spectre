@@ -4,7 +4,10 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 #include <vector>
+
+#include "Utilities/Kokkos/KokkosCore.hpp"
 
 /// \cond
 namespace PUP {
@@ -84,4 +87,16 @@ void set_patch_groups(PatchGroups patch_groups);
 size_t array_member_of_patch(size_t patch);
 size_t first_patch_of_array_member(size_t array_member);
 /// @}
+
+/// The value of the environment variable `name` (a number), or
+/// `default_value` (prototype switches of `PatchGroup`)
+size_t group_option(const std::string& name, size_t default_value);
+
+#ifdef SPECTRE_KOKKOS
+/// Make the work enqueued on `waiting` from now on wait for the work enqueued
+/// on `on` so far, without waiting on the host where the backend allows it
+/// (CUDA events), else by fencing `on`
+void make_wait(const Kokkos::DefaultExecutionSpace& waiting,
+               const Kokkos::DefaultExecutionSpace& on);
+#endif  // SPECTRE_KOKKOS
 }  // namespace evolution::patches

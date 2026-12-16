@@ -90,6 +90,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                       initial_refinement_levels, time, functions_of_time),
       fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
+      group_fixing_(exec, equation_of_state, fix_to_atmosphere,
+                    fix_conservatives, primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
       constraint_damping_parameter_(constraint_damping_parameter),
       atmosphere_density_(
@@ -1067,6 +1069,23 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::finish_update(
     const gsl::not_null<EvolvedVariables*> evolved_variables,
     const gsl::not_null<PrimitiveVariables*> primitives,
     const bool step_complete) {
+  apply_filters(exec, evolved_variables, step_complete);
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::fix_and_recover"};
+  // As `TciAndRollback` for elements that can't use FD (its DG-only
+  // mutators), with the metric of the updated spacetime
+  update_fixing_metric(exec, *evolved_variables);
+  fixing_.fix_conservatives_and_recover_primitives(exec, evolved_variables,
+                                                   primitives, fixing_metric_);
+  fix_primitives_and_update_conservatives(exec, evolved_variables, primitives);
+  fixing_.copy_statuses_to_host(exec);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::apply_filters(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<EvolvedVariables*> evolved_variables,
+    const bool step_complete) {
   std::optional<Kokkos::Profiling::ScopedRegion> region{};
   // As `dg::Actions::SpectralFilter` after the update
   for (auto& filter : filters_) {
@@ -1082,15 +1101,52 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::finish_update(
                              shell_filter_geometry());
     }
   }
-  region.emplace("GhValenciaDivClean::dg_patch::fix_and_recover");
+}
 
-  // As `TciAndRollback` for elements that can't use FD (its DG-only
-  // mutators), with the metric of the updated spacetime
-  update_fixing_metric(exec, *evolved_variables);
-  fixing_.fix_conservatives_and_recover_primitives(exec, evolved_variables,
-                                                   primitives, fixing_metric_);
-  fix_primitives_and_update_conservatives(exec, evolved_variables, primitives);
-  fixing_.copy_statuses_to_host(exec);
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::group_fix_and_recover(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<EvolvedVariables*> evolved_variables,
+    const gsl::not_null<PrimitiveVariables*> primitives, const bool recover) {
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::group_fix_and_recover"};
+  if (group_fixing_metric_.number_of_grid_points() !=
+          evolved_variables->number_of_grid_points() or
+      group_fixing_metric_.number_of_elements() !=
+          evolved_variables->number_of_elements()) {
+    group_fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
+        exec, evolved_variables->number_of_grid_points(),
+        evolved_variables->number_of_elements()};
+  }
+  subcell::fixing_metric_on_device(
+      exec, make_not_null(&group_fixing_metric_),
+      get<::Tags::PatchView<gr::Tags::SpacetimeMetric<DataVector, 3>>>(
+          *evolved_variables));
+  if (recover) {
+    group_fixing_.fix_conservatives_and_recover_primitives(
+        exec, evolved_variables, primitives, group_fixing_metric_);
+  }
+  group_fixing_.fix_to_atmosphere(exec, primitives, group_fixing_metric_);
+  VariableFixing::limit_lorentz_factor_on_device(exec, primitives,
+                                                 limit_lorentz_factor_);
+  group_fixing_.compute_conservatives(exec, evolved_variables, *primitives,
+                                      group_fixing_metric_);
+  group_fixing_.copy_statuses_to_host(exec);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::reset_group_statuses(
+    const Kokkos::DefaultExecutionSpace& exec) const {
+  group_fixing_.reset_statuses(exec);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_group(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const size_t number_of_grid_points) const {
+  // The group's batch is a single element of all its points, so a failure is
+  // described with the patch's first element (a limit of the prototype)
+  group_fixing_.check(exec, patch_elements_, number_of_grid_points, 0);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

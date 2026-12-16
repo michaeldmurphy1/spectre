@@ -133,6 +133,9 @@
 // - "graph_branches" (CUDA only): each segment's chain captured as an
 //   independent branch of one graph, so the GPU may run them concurrently,
 //   launched with one call;
+// - "graph_threads", "graph_streams" (CUDA only): a graph of each segment's
+//   chain (as a graph per patch in today's design), launched from a thread
+//   per segment (up to 64) or from one thread onto `GRAPH_STREAMS` streams;
 // - "range": each kernel of the chain launched once over the arena of all
 //   segments (the batched ideal).
 // The segment sets are uniform (`GRAPH_SEGMENTS` x `GRAPH_POINTS`) and
@@ -2351,6 +2354,37 @@ void graphs_experiment(const gsl::not_null<Recorder*> recorder,
       variants.push_back(
           {"graph_branches", timed([branch_graph, &capture_exec]() {
              branch_graph->launch(*capture_exec);
+           })});
+      // A graph per segment (as a graph per patch in today's design),
+      // launched from a thread per segment (up to 64, each fencing its
+      // stream, as the patches) or from one thread onto the streams
+      std::vector<std::shared_ptr<CudaGraph>> segment_graphs{};
+      const auto segment_start = std::chrono::steady_clock::now();
+      for (size_t s = 0; s < segments; ++s) {
+        segment_graphs.push_back(std::make_shared<CudaGraph>());
+        segment_graphs.back()->capture_serial(
+            *capture_exec,
+            [&chain, s](const Exec& local_exec) { chain(local_exec, s); });
+      }
+      Parallel::printf(
+          "graphs %s: capture and instantiation %f ms (%zu "
+          "graphs of a segment each)\n",
+          set.name, milliseconds_since(segment_start), segments);
+      variants.push_back(
+          {"graph_threads", [segment_graphs, &threads, segments]() {
+             return threads.run([&segment_graphs, &threads, segments](
+                                    const size_t t, const Exec& instance) {
+               for (size_t s = t; s < segments; s += threads.size()) {
+                 segment_graphs[s]->launch(instance);
+               }
+             });
+           }});
+      variants.push_back(
+          {"graph_streams", timed([segment_graphs, &instances, segments]() {
+             for (size_t s = 0; s < segments; ++s) {
+               segment_graphs[s]->launch(instances[s % instances.size()]);
+             }
+             fence_all(instances);
            })});
     }
 #endif  // KOKKOS_ENABLE_CUDA

@@ -155,8 +155,15 @@ class PatchGroup {
     if (elements_[s] == 0) {
       return Batch{};
     }
-    return Batch{&batch.view()(first_points_[s], 0, 0), points_per_element_[s],
-                 elements_[s], batch.strides().component};
+    // The address of the segment's first value, without reading the data,
+    // which may be in device memory
+    double* const first_value =
+        Kokkos::subview(batch.view(),
+                        Kokkos::make_pair(first_points_[s], total_points_),
+                        Kokkos::ALL(), Kokkos::ALL())
+            .data();
+    return Batch{first_value, points_per_element_[s], elements_[s],
+                 batch.strides().component};
   }
 
   /// The elements of all patches, in slot order

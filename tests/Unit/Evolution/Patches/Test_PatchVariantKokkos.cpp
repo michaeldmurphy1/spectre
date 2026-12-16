@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -167,9 +168,12 @@ void test_forwarding() {
   CHECK(calls.back() == expected("check_last_step", 7));
   CHECK(const_patch.initial_history(2) == Id);
   CHECK(calls.back() == expected("initial_history", 2));
-  CHECK(&const_patch.device_neighbor_patches() ==
-        &std::get<HeldPatch>(patch.variant()).neighbor_patches);
-  CHECK(const_patch.device_data_buffer() == static_cast<size_t>(20 * Id));
+  // The notices for the neighbor patches, with the patch as the writer
+  CHECK(const_patch.notices(5) ==
+        std::vector<std::tuple<size_t, size_t, size_t>>{
+            {static_cast<size_t>(Id), 5, static_cast<size_t>(20 * Id)}});
+  CHECK(&const_patch.element_ids() ==
+        &std::get<HeldPatch>(patch.variant()).patch_elements().element_ids());
   CHECK(patch.remote_data() == std::vector<size_t>{static_cast<size_t>(Id)});
   CHECK(calls.back() == expected("remote_data", 0));
 

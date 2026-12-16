@@ -9,6 +9,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
@@ -57,7 +58,8 @@ struct ErrorOnLoadBalancing {
 
 /*!
  * \brief The parallel component of the patches: one array member per patch
- * (see `PatchTable`), which evolves all the elements of the patch together.
+ * (see `PatchTable`), which evolves all the elements of the patch together,
+ * or per group of patches (see `PatchGroups`).
  *
  * \details Each node (process, i.e. GPU) runs the patches of its partitions
  * of the elements (see `PatchTable`), round-robin over its processors,
@@ -111,12 +113,19 @@ struct PatchElementArray {
         Parallel::get_parallel_component<PatchElementArray>(local_cache);
     const auto& patch_table =
         Parallel::get<typename Metavariables::patch_table_tag>(local_cache);
-    const size_t number_of_patches = patch_table.number_of_patches();
     const auto procs = patch_table.procs(local_cache, procs_to_ignore);
     Parallel::printf("%s\n", partition_summary(patch_table));
-    for (size_t patch = 0; patch < number_of_patches; ++patch) {
-      patch_element_array(static_cast<int>(patch))
-          .insert(global_cache, initialization_items, procs[patch]);
+    // One member per group of patches, on the processor of its first patch
+    // (see `PatchGroups`); without grouping, one member per patch
+    const PatchGroups patch_groups{patch_table, group_dg_patches()};
+    if (not patch_groups.groups_are_patches()) {
+      Parallel::printf("Patches in %zu groups\n",
+                       patch_groups.number_of_groups());
+    }
+    for (size_t group = 0; group < patch_groups.number_of_groups(); ++group) {
+      patch_element_array(static_cast<int>(group))
+          .insert(global_cache, initialization_items,
+                  procs[patch_groups.patches(group).front()]);
     }
     patch_element_array.doneInserting();
   }

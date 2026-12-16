@@ -54,6 +54,8 @@
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
@@ -129,7 +131,9 @@ namespace grmhd::GhValenciaDivClean::patches {
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 using Patch = evolution::patches::PatchVariant<
     fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>,
-    dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>>;
+    dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>,
+    evolution::patches::PatchGroup<
+        dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>>>;
 
 namespace Tags {
 /// The GhValenciaDivClean patch of an `evolution::patches::PatchElementArray`
@@ -979,9 +983,15 @@ struct InitializePatch {
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
     const auto& exec = Parallel::device_execution_space();
-    auto procs =
+    // The groups of the patches (see `evolution::patches::PatchGroups`): the
+    // patches of a group are on the processor of its array member
+    const evolution::patches::PatchGroups patch_groups{
+        db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(box),
+        evolution::patches::group_dg_patches()};
+    evolution::patches::set_patch_groups(patch_groups);
+    auto procs = patch_groups.procs(
         db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(box)
-            .procs(cache, cache.get_resource_info().procs_to_ignore());
+            .procs(cache, cache.get_resource_info().procs_to_ignore()));
     db::mutate<Tags::PatchProcs>(
         [&procs](const gsl::not_null<std::vector<size_t>*> patch_procs) {
           *patch_procs = std::move(procs);
@@ -1008,78 +1018,107 @@ struct InitializePatch {
         db::get<domain::Tags::InitialRefinementLevels<3>>(box));
     const auto& patch_table =
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);
-    detail::print_patch(patch_table, cache, array_index);
-    auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
-        box, cache, array_index, patch_table);
+    if (not patch_groups.groups_are_patches() and
+        patch_table !=
+            db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(
+                box)) {
+      ERROR(
+          "Groups of patches need the starting patch table to be the initial "
+          "one (a limit of the prototype)");
+    }
     const double time = db::get<::Tags::Time>(box);
     const auto& functions_of_time =
         Parallel::get<domain::Tags::FunctionsOfTime>(cache);
     // The states on the FD grid of the elements that start on DG
     std::vector<evolution::patches::ElementState<3>> fd_states{};
-    auto state = std::visit(
-        [&]<typename PatchType>(PatchType& patch) {
-          const auto& patch_elements = patch.patch_elements();
-          if constexpr (std::is_same_v<
-                            PatchType,
-                            fd_patch::Patch<
-                                OrderedListOfPrimitiveRecoverySchemes>>) {
-            return patch.initial_state(
-                exec,
-                detail::initial_data_on_grid(
-                    box, cache, patch_elements,
-                    detail::initial_data_grid(patch, time, functions_of_time)));
-          } else {
-            const auto& initial_table =
-                db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(
-                    box);
-            const Mesh<3>& dg_mesh = patch_elements.dg_mesh();
-            const size_t number_of_elements =
-                patch_elements.number_of_elements();
-            // The slots of the elements that start from the initial data on
-            // the FD grid, and of the others
-            std::vector<size_t> fd_slots{};
-            std::vector<size_t> dg_slots{};
-            for (size_t slot = 0; slot < number_of_elements; ++slot) {
-              if (detail::starts_on_dg() and
-                  detail::may_use_subcell(initial_table,
-                                          patch_elements.element_ids()[slot])) {
-                fd_slots.push_back(slot);
+    // The patches of this array member (one, or a group) and their states
+    const std::vector<size_t>& member_patches =
+        patch_groups.patches(static_cast<size_t>(array_index));
+    std::vector<Patch<OrderedListOfPrimitiveRecoverySchemes>> new_patches{};
+    std::vector<tuples::tagged_tuple_from_typelist<
+        typename Patch<OrderedListOfPrimitiveRecoverySchemes>::state_tags>>
+        states{};
+    for (const size_t patch_index : member_patches) {
+      detail::print_patch(patch_table, cache, static_cast<int>(patch_index));
+      auto new_patch =
+          detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
+              box, cache, static_cast<int>(patch_index), patch_table);
+      auto state = std::visit(
+          [&]<typename PatchType>(PatchType& patch)
+              -> tuples::tagged_tuple_from_typelist<typename Patch<
+                  OrderedListOfPrimitiveRecoverySchemes>::state_tags> {
+            if constexpr (evolution::patches::is_patch_group<PatchType>) {
+              ERROR("make_patch builds patches, not groups");
+            } else {
+              const auto& patch_elements = patch.patch_elements();
+              if constexpr (std::is_same_v<
+                                PatchType,
+                                fd_patch::Patch<
+                                    OrderedListOfPrimitiveRecoverySchemes>>) {
+                return patch.initial_state(
+                    exec, detail::initial_data_on_grid(
+                              box, cache, patch_elements,
+                              detail::initial_data_grid(patch, time,
+                                                        functions_of_time)));
               } else {
-                dg_slots.push_back(slot);
+                const auto& initial_table = db::get<
+                    evolution::dg::subcell::patches::Tags::PatchTable<3>>(box);
+                const Mesh<3>& dg_mesh = patch_elements.dg_mesh();
+                const size_t number_of_elements =
+                    patch_elements.number_of_elements();
+                // The slots of the elements that start from the initial data on
+                // the FD grid, and of the others
+                std::vector<size_t> fd_slots{};
+                std::vector<size_t> dg_slots{};
+                for (size_t slot = 0; slot < number_of_elements; ++slot) {
+                  if (detail::starts_on_dg() and
+                      detail::may_use_subcell(
+                          initial_table, patch_elements.element_ids()[slot])) {
+                    fd_slots.push_back(slot);
+                  } else {
+                    dg_slots.push_back(slot);
+                  }
+                }
+                std::vector<Variables<initial_data_tags>> initial_data(
+                    number_of_elements);
+                auto dg_data = detail::initial_data_on_grid(
+                    box, cache, patch_elements,
+                    detail::initial_data_grid(patch, time, functions_of_time,
+                                              dg_mesh, dg_slots));
+                for (size_t i = 0; i < dg_slots.size(); ++i) {
+                  initial_data[dg_slots[i]] = std::move(dg_data[i]);
+                }
+                const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(
+                    dg_mesh,
+                    evolution::dg::auto_number_of_subcell_points_coefficients);
+                const auto fd_data = detail::initial_data_on_grid(
+                    box, cache, patch_elements,
+                    detail::initial_data_grid(patch, time, functions_of_time,
+                                              subcell_mesh, fd_slots));
+                // Until the patches are rebuilt before the evolution, which
+                // converts the state on the FD grid to DG as on the host (see
+                // `RebuildFromElementStates`), the state on the DG grid only
+                // holds the place, from valid data on the FD grid
+                for (size_t i = 0; i < fd_slots.size(); ++i) {
+                  fd_states.push_back(detail::fd_initial_state(
+                      patch_elements.element_ids()[fd_slots[i]], fd_data[i],
+                      box));
+                  initial_data[fd_slots[i]] =
+                      detail::values_of_cells_at_dg_points(
+                          detail::initial_data_from_state(
+                              fd_states.back(),
+                              subcell_mesh.number_of_grid_points()),
+                          dg_mesh, subcell_mesh);
+                }
+                return patch.initial_state(exec, initial_data);
               }
             }
-            std::vector<Variables<initial_data_tags>> initial_data(
-                number_of_elements);
-            auto dg_data = detail::initial_data_on_grid(
-                box, cache, patch_elements,
-                detail::initial_data_grid(patch, time, functions_of_time,
-                                          dg_mesh, dg_slots));
-            for (size_t i = 0; i < dg_slots.size(); ++i) {
-              initial_data[dg_slots[i]] = std::move(dg_data[i]);
-            }
-            const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(
-                dg_mesh,
-                evolution::dg::auto_number_of_subcell_points_coefficients);
-            const auto fd_data = detail::initial_data_on_grid(
-                box, cache, patch_elements,
-                detail::initial_data_grid(patch, time, functions_of_time,
-                                          subcell_mesh, fd_slots));
-            // Until the patches are rebuilt before the evolution, which
-            // converts the state on the FD grid to DG as on the host (see
-            // `RebuildFromElementStates`), the state on the DG grid only holds
-            // the place, from valid data on the FD grid
-            for (size_t i = 0; i < fd_slots.size(); ++i) {
-              fd_states.push_back(detail::fd_initial_state(
-                  patch_elements.element_ids()[fd_slots[i]], fd_data[i], box));
-              initial_data[fd_slots[i]] = detail::values_of_cells_at_dg_points(
-                  detail::initial_data_from_state(
-                      fd_states.back(), subcell_mesh.number_of_grid_points()),
-                  dg_mesh, subcell_mesh);
-            }
-            return patch.initial_state(exec, initial_data);
-          }
-        },
-        new_patch.variant());
+          },
+          new_patch.variant());
+      new_patches.push_back(std::move(new_patch));
+      states.push_back(std::move(state));
+    }
+
     db::mutate<evolution::patches::Tags::StatesOnOtherGrid<3>>(
         [&fd_states](const auto states_on_other_grid) {
           states_on_other_grid->clear();
@@ -1089,11 +1128,31 @@ struct InitializePatch {
           }
         },
         make_not_null(&box));
-    auto history = new_patch.initial_history(
-        db::get<::Tags::TimeStepper<TimeStepper>>(box));
+    if (member_patches.size() == 1) {
+      auto history = new_patches.front().initial_history(
+          db::get<::Tags::TimeStepper<TimeStepper>>(box));
+      evolution::patches::store_initial_patch<patch_tag, history_tag>(
+          make_not_null(&box), std::move(new_patches.front()),
+          std::move(states.front()), std::move(history));
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    if (not fd_states.empty()) {
+      ERROR("Groups of patches don't support elements that start on FD");
+    }
+    using DgPatch = dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>;
+    std::vector<DgPatch> dg_patches{};
+    for (auto& new_patch : new_patches) {
+      dg_patches.push_back(std::move(std::get<DgPatch>(new_patch.variant())));
+    }
+    evolution::patches::PatchGroup<DgPatch> group{std::move(dg_patches),
+                                                  member_patches};
+    auto state = group.combine_states(exec, std::move(states));
+    auto history =
+        group.initial_history(db::get<::Tags::TimeStepper<TimeStepper>>(box));
     evolution::patches::store_initial_patch<patch_tag, history_tag>(
-        make_not_null(&box), std::move(new_patch), std::move(state),
-        std::move(history));
+        make_not_null(&box),
+        Patch<OrderedListOfPrimitiveRecoverySchemes>{std::move(group)},
+        std::move(state), std::move(history));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };
@@ -1119,6 +1178,11 @@ struct RebuildPatch {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    if (evolution::patches::group_dg_patches()) {
+      ERROR(
+          "Groups of patches (SPECTRE_GROUP_DG_PATCHES) don't support restarts "
+          "from checkpoints yet");
+    }
     if (db::get<evolution::patches::Tags::RepatchPending>(box)) {
       ERROR("Patch " << array_index
                      << " restarts from a checkpoint written between "
@@ -1154,6 +1218,11 @@ struct RebuildFromElementStates {
       db::DataBox<DbTagsList>& box,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       std::vector<evolution::patches::ElementStates<3>> received) {
+    if (evolution::patches::group_dg_patches()) {
+      ERROR(
+          "Groups of patches (SPECTRE_GROUP_DG_PATCHES) don't support "
+          "repatching yet");
+    }
     const auto patch = static_cast<size_t>(array_index);
     const auto& old_table =
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box);

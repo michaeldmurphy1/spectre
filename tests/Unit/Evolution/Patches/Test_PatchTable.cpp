@@ -21,6 +21,7 @@
 #include "Domain/Structure/InitialElementIds.hpp"
 #include "Domain/Structure/SegmentId.hpp"
 #include "Domain/Structure/ZCurve.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
@@ -358,6 +359,97 @@ void test_3d() {
   test_serialization(table);
 }
 
+// Groups of the patches: the DG patches of each partition, each FD patch alone
+void test_groups() {
+  using evolution::patches::PatchGroups;
+  const auto domain = rectilinear_domain<3>(
+      Index<3>{1, 1, 1},
+      std::array<std::vector<double>, 3>{{{0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}}});
+  const std::vector<std::array<size_t, 3>> refinement{{{1, 1, 1}}};
+  // FD in the lower half in x, DG with two meshes in the upper half
+  const evolution::patches::PatchTable<3> table{
+      domain.blocks(),
+      refinement,
+      [](const Element<3>& element) {
+        if (element.id().segment_id(0).index() == 0) {
+          return Kind<3>{Method::FiniteDifference, mesh<3>(4)};
+        }
+        return element.id().segment_id(1).index() == 0
+                   ? Kind<3>{Method::DiscontinuousGalerkin, mesh<3>(4)}
+                   : Kind<3>{Method::DiscontinuousGalerkin, mesh<3>(5)};
+      },
+      1,
+      std::nullopt,
+      2};
+  REQUIRE(table.number_of_patches() == 8);
+  const PatchGroups ungrouped{table, false};
+  CHECK(ungrouped.groups_are_patches());
+  CHECK(ungrouped.number_of_groups() == 8);
+  for (size_t patch = 0; patch < 8; ++patch) {
+    CHECK(ungrouped.group(patch) == patch);
+    CHECK(ungrouped.patches(patch) == std::vector<size_t>{patch});
+  }
+  const PatchGroups groups{table, true};
+  CHECK_FALSE(groups.groups_are_patches());
+  CHECK(groups.number_of_patches() == 8);
+  size_t dg_groups = 0;
+  for (size_t group = 0; group < groups.number_of_groups(); ++group) {
+    CAPTURE(group);
+    const auto& patches = groups.patches(group);
+    REQUIRE_FALSE(patches.empty());
+    CHECK(std::ranges::is_sorted(patches));
+    for (const size_t patch : patches) {
+      CHECK(groups.group(patch) == group);
+      CHECK(table.method(patch) == table.method(patches.front()));
+      CHECK(table.partition(patch) == table.partition(patches.front()));
+    }
+    if (table.method(patches.front()) == Method::FiniteDifference) {
+      CHECK(patches.size() == 1);
+    } else {
+      ++dg_groups;
+    }
+    // Numbered in the order of their first patches
+    if (group > 0) {
+      CHECK(groups.patches(group - 1).front() < patches.front());
+    }
+  }
+  // Each partition with DG patches has one DG group
+  std::unordered_set<size_t> dg_partitions{};
+  for (size_t patch = 0; patch < 8; ++patch) {
+    if (table.method(patch) == Method::DiscontinuousGalerkin) {
+      dg_partitions.insert(table.partition(patch));
+    }
+  }
+  CHECK(dg_groups == dg_partitions.size());
+  CHECK(groups.number_of_groups() == 4 + dg_groups);
+  // The patches of a group get the processor of its first patch
+  const std::vector<size_t> patch_procs{0, 1, 2, 3, 4, 5, 6, 7};
+  const auto procs = groups.procs(patch_procs);
+  for (size_t patch = 0; patch < 8; ++patch) {
+    CHECK(procs[patch] == groups.patches(groups.group(patch)).front());
+  }
+  CHECK(ungrouped.procs(patch_procs) == patch_procs);
+  CHECK(serialize_and_deserialize(groups) == groups);
+  CHECK(groups != ungrouped);
+
+  // The process-wide groups for the actions
+  CHECK(evolution::patches::array_member_of_patch(5) == 5);
+  CHECK(evolution::patches::first_patch_of_array_member(3) == 3);
+  evolution::patches::set_patch_groups(groups);
+  evolution::patches::set_patch_groups(groups);
+  for (size_t patch = 0; patch < 8; ++patch) {
+    CHECK(evolution::patches::array_member_of_patch(patch) ==
+          groups.group(patch));
+  }
+  for (size_t group = 0; group < groups.number_of_groups(); ++group) {
+    CHECK(evolution::patches::first_patch_of_array_member(group) ==
+          groups.patches(group).front());
+  }
+  CHECK_THROWS_WITH(evolution::patches::set_patch_groups(ungrouped),
+                    Catch::Matchers::ContainsSubstring(
+                        "The members of the patch array set different groups"));
+}
+
 struct Metavariables {
   using component_list = tmpl::list<>;
 };
@@ -452,5 +544,6 @@ SPECTRE_TEST_CASE("Unit.Evolution.Patches.PatchTable", "[Evolution][Unit]") {
   test_kinds();
   test_split();
   test_3d();
+  test_groups();
   test_procs();
 }

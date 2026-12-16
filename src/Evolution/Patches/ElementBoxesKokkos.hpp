@@ -12,6 +12,7 @@
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Time/Tags/Time.hpp"
@@ -83,7 +84,7 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
           box_ptr);
     });
   }
-  const auto& element_ids = patch.patch_elements().element_ids();
+  const auto& element_ids = patches::element_ids(patch);
   for (size_t i = 0;
        i < (slots.has_value() ? slots->size() : element_ids.size()); ++i) {
     const size_t slot = slots.has_value() ? (*slots)[i] : i;

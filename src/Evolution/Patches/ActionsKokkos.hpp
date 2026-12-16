@@ -12,6 +12,8 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
@@ -81,15 +83,17 @@ struct SendBoundaryData {
     auto& patch_proxy =
         Parallel::get_parallel_component<ParallelComponent>(cache);
     // The patches of the process that read the data of their faces with this
-    // patch's elements from device memory, and the remote patches that read
-    // it from messages
-    const auto patch_index = static_cast<size_t>(array_index);
+    // patch's elements from device memory (notified at the array members that
+    // evolve them, see `PatchGroups`), and the remote patches that read it
+    // from messages
     const auto& patch = db::get<PatchTag>(box);
-    for (const size_t neighbor : patch.device_neighbor_patches()) {
-      if (not is_remote(neighbor, patch_index)) {
+    for (const auto& [reader, writer, buffer] : patches::notices(
+             patch,
+             first_patch_of_array_member(static_cast<size_t>(array_index)))) {
+      if (not is_remote(reader, writer)) {
         Parallel::receive_data<Tags::DeviceDataInbox>(
-            patch_proxy[static_cast<int>(neighbor)], time_step_id,
-            std::pair{patch_index, patch.device_data_buffer()});
+            patch_proxy[static_cast<int>(array_member_of_patch(reader))],
+            time_step_id, std::pair{writer, buffer});
       }
     }
     auto remote_data = db::mutate<PatchTag>(
@@ -97,7 +101,8 @@ struct SendBoundaryData {
         make_not_null(&box));
     for (auto& [reader, data] : remote_data) {
       Parallel::receive_data<Tags::RemoteDataInbox>(
-          patch_proxy[static_cast<int>(reader)], time_step_id, std::move(data));
+          patch_proxy[static_cast<int>(array_member_of_patch(reader))],
+          time_step_id, std::move(data));
     }
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
@@ -143,8 +148,11 @@ struct ReceiveBoundaryData {
     }
     if (remote_messages != remote_inbox.end()) {
       for (RemoteData& data : remote_messages->second) {
-        receive_remote_data(Parallel::device_execution_space(),
-                            static_cast<size_t>(array_index), std::move(data));
+        // Groups of patches have no remote patches (see `PatchGroup`)
+        receive_remote_data(
+            Parallel::device_execution_space(),
+            first_patch_of_array_member(static_cast<size_t>(array_index)),
+            std::move(data));
       }
       remote_inbox.erase(remote_messages);
     }

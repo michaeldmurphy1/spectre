@@ -146,6 +146,8 @@ class Patch {
   using EvolvedVariables = typename evolved_variables_tag::type;
   using PrimitiveVariables = typename primitive_variables_tag::type;
   /// @}
+  /// The time derivatives of the evolved variables
+  using DtVariables = PatchVariables<subcell::dt_tags_on_device>;
   /// Host copies of the variables of an element on the DG grid, as for FD
   /// patches (see `patches::element_variables_tags`)
   using ElementVariables =
@@ -295,6 +297,38 @@ class Patch {
                         const TimeStepId& time_step_id,
                         const TimeStepId& next_time_step_id,
                         const TimeDelta& time_step);
+  /// @}
+
+  /// @{
+  /// `prepare_send()` in two parts: enqueueing the work, and waiting for the
+  /// device (which reports the failures of the last substep), so that a group
+  /// of patches (see `evolution::patches::PatchGroup`) enqueues the work of
+  /// all its patches before it waits
+  void enqueue_send(const Kokkos::DefaultExecutionSpace& exec,
+                    const EvolvedVariables& evolved_variables,
+                    const PrimitiveVariables& primitives,
+                    const TimeStepId& time_step_id,
+                    const TimeStepId& next_time_step_id,
+                    const domain::FunctionsOfTimeMap& functions_of_time);
+  void finish_send(const Kokkos::DefaultExecutionSpace& exec);
+  /// @}
+
+  /// @{
+  /// The parts of the substep without the time stepper, for a group that
+  /// records and updates the history of several patches at once (see
+  /// `evolution::patches::PatchGroup`): `compute_time_derivative()` without
+  /// recording, computing the time derivative into `dt_variables` (which
+  /// refer to the history's record, e.g. a segment of it), and
+  /// `update_variables()` after the update of the evolved variables (the
+  /// filters and the fixing). `step_complete` is whether the substep
+  /// completes a step.
+  void compute_time_derivative_into(
+      const Kokkos::DefaultExecutionSpace& exec,
+      PatchVariables<subcell::dt_tags_on_device> dt_variables);
+  void finish_update(const Kokkos::DefaultExecutionSpace& exec,
+                     gsl::not_null<EvolvedVariables*> evolved_variables,
+                     gsl::not_null<PrimitiveVariables*> primitives,
+                     bool step_complete);
   /// @}
 
   /// The number of grid points of the variables of each element for events

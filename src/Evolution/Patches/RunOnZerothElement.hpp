@@ -8,6 +8,7 @@
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/Structure/ElementId.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Utilities/TMPL.hpp"
@@ -49,8 +50,7 @@ struct RunOnZerothElement {
       db::DataBox<DbTagsList>& box, tuples::TaggedTuple<InboxTags...>& inboxes,
       Parallel::GlobalCache<Metavariables>& cache, const int /*array_index*/,
       const ActionList meta, const ParallelComponent* const component) {
-    const auto& element_ids =
-        db::get<PatchTag>(box).patch_elements().element_ids();
+    const auto& element_ids = patches::element_ids(db::get<PatchTag>(box));
     for (const auto& element_id : element_ids) {
       if (is_zeroth_element(element_id)) {
         return Action::apply(box, inboxes, cache, element_id, meta, component);

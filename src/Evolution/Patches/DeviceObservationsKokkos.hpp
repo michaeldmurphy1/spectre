@@ -19,6 +19,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Evolution/Patches/DeviceComputeTagsKokkos.hpp"
 #include "Evolution/Patches/EventsOnElements.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "IO/Observer/GetSectionObservationKey.hpp"
 #include "Parallel/GlobalCache.hpp"
@@ -147,7 +148,7 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
   db::get<PatchTag>(*box).check_last_step(exec);
   // A patch without elements (e.g. after elements moved to other patches)
   // isn't registered for the events
-  if (db::get<PatchTag>(*box).patch_elements().element_ids().empty()) {
+  if (patches::element_ids(db::get<PatchTag>(*box)).empty()) {
     return;
   }
 
@@ -185,7 +186,7 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
   const Kokkos::Profiling::ScopedRegion contribute_region{
       "patches::observe_norms_on_device::contribute"};
   const auto& patch = db::get<PatchTag>(*box);
-  const auto& element_ids = patch.patch_elements().element_ids();
+  const auto& element_ids = patches::element_ids(patch);
   const auto& domain = db::get<::domain::Tags::Domain<dim>>(*box);
   const size_t number_of_points = sources.number_of_grid_points();
   const std::optional<std::string> section_observation_key =
@@ -239,7 +240,7 @@ typename EventType::integrals_type volume_integrals_on_device(
   typename EventType::integrals_type result{};
   // A patch without elements (e.g. after elements moved to other patches)
   // still contributes to the reduction over the patches, with zero integrals
-  if (db::get<PatchTag>(*box).patch_elements().element_ids().empty()) {
+  if (patches::element_ids(db::get<PatchTag>(*box)).empty()) {
     return result;
   }
   const double time = db::get<::Tags::Time>(*box);

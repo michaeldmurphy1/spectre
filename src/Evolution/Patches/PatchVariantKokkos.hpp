@@ -3,12 +3,17 @@
 
 #pragma once
 
+#include <cstddef>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "Domain/Structure/ElementId.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -80,12 +85,47 @@ class PatchVariant {
   std::variant<Patches...>& variant() { return patch_; }
   /// @}
 
-  /// The elements of the patch
+  /// The elements of the patch (not of a group of patches, see
+  /// `PatchGroup`, whose elements have several meshes: use `element_ids()`)
   const PatchElements& patch_elements() const {
     return std::visit(
         [](const auto& patch) -> const PatchElements& {
-          return patch.patch_elements();
+          if constexpr (is_patch_group<std::decay_t<decltype(patch)>>) {
+            ERROR("A group of patches has no single PatchElements");
+          } else {
+            return patch.patch_elements();
+          }
         },
+        patch_);
+  }
+
+  /// The elements of the patch (or group of patches), in slot order
+  const std::vector<ElementId<3>>& element_ids() const {
+    return std::visit(
+        [](const auto& patch) -> const std::vector<ElementId<3>>& {
+          return patches::element_ids(patch);
+        },
+        patch_);
+  }
+
+  /// The number of grid points of the variables of all elements for events
+  /// (see `element_variables_without_values()`)
+  size_t total_element_variables_points() const {
+    return std::visit(
+        [](const auto& patch) {
+          return patches::total_element_variables_points(patch);
+        },
+        patch_);
+  }
+
+  /// The notices of the data that the last `prepare_send()` wrote for the
+  /// patches that read it in device memory, as (reading patch, writing patch,
+  /// buffer), where a patch (not a group) is the `writer`; a group of patches
+  /// leaves out its own patches, which it notifies itself (see `PatchGroup`)
+  std::vector<std::tuple<size_t, size_t, size_t>> notices(
+      const size_t writer) const {
+    return std::visit(
+        [writer](const auto& patch) { return patches::notices(patch, writer); },
         patch_);
   }
 
@@ -139,14 +179,6 @@ class PatchVariant {
       return patch.initial_history(std::forward<Args>(args)...);
     });
   }
-  const std::vector<size_t>& device_neighbor_patches() const {
-    return visit([](const auto& patch) -> const std::vector<size_t>& {
-      return patch.device_neighbor_patches();
-    });
-  }
-  size_t device_data_buffer() const {
-    return visit([](const auto& patch) { return patch.device_data_buffer(); });
-  }
   decltype(auto) remote_data() {
     return visit(
         [](auto& patch) -> decltype(auto) { return patch.remote_data(); });
@@ -165,10 +197,6 @@ class PatchVariant {
   }
   void discard_initial_values() {
     visit([](auto& patch) { patch.discard_initial_values(); });
-  }
-  size_t element_variables_points() const {
-    return visit(
-        [](const auto& patch) { return patch.element_variables_points(); });
   }
   template <typename... Args>
   decltype(auto) element_variables_without_values(Args&&... args) const {

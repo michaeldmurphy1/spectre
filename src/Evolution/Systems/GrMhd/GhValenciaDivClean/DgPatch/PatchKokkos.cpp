@@ -724,6 +724,18 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     const domain::FunctionsOfTimeMap& functions_of_time) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::prepare_send"};
+  enqueue_send(exec, evolved_variables, primitives, time_step_id,
+               next_time_step_id, functions_of_time);
+  finish_send(exec);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::enqueue_send(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const EvolvedVariables& evolved_variables,
+    const PrimitiveVariables& primitives, const TimeStepId& time_step_id,
+    const TimeStepId& next_time_step_id,
+    const domain::FunctionsOfTimeMap& functions_of_time) {
   // The stages of the substep, for profiling (host time: the kernels are only
   // enqueued, except where the host waits)
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
@@ -819,9 +831,15 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
                             packaged_data_, device_data_buffer_);
   // The data of the outboxes for remote patches, sent after the wait below
   remote_outboxes_.enqueue(exec, device_data_buffer_);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::finish_send(
+    const Kokkos::DefaultExecutionSpace& exec) {
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::wait_for_device"};
   // The only wait for the device in a substep: the failures of the last
   // substep are reported before its state is sent
-  stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
   if (not boundary_faces_.empty()) {
     // The host reads the data of the faces on external boundaries
@@ -886,14 +904,23 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
     const TimeStepId& time_step_id,
     const domain::FunctionsOfTimeMap& /*functions_of_time*/) {
+  const auto record = history->insert(exec, time_step_id, true);
+  compute_time_derivative_into(
+      exec, TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
+                record, *evolved_variables));
+  TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative_into(
+    const Kokkos::DefaultExecutionSpace& exec,
+    PatchVariables<subcell::dt_tags_on_device> dt_variables_in) {
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::compute_time_derivative"};
   // The failures of this substep are recorded on the device and reported by
   // `check_last_step()`
   fixing_.reset_statuses(exec);
-  const auto record = history->insert(exec, time_step_id, true);
-  dt_variables_ = TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-      record, *evolved_variables);
+  dt_variables_ = std::move(dt_variables_in);
   auto& dt_variables = dt_variables_;
   deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
 
@@ -1013,7 +1040,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   if (not boundary_faces_.empty()) {
     boundary_faces_.add_dt_corrections(exec, dt_variables.view());
   }
-  TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -1031,8 +1057,18 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       time_stepper, time_step_id, next_time_step_id, time_step, false,
       StepperErrorTolerances{});
   history->clean(time_stepper);
+  finish_update(exec, evolved_variables, primitives,
+                next_time_step_id.substep() == 0);
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::finish_update(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<EvolvedVariables*> evolved_variables,
+    const gsl::not_null<PrimitiveVariables*> primitives,
+    const bool step_complete) {
+  std::optional<Kokkos::Profiling::ScopedRegion> region{};
   // As `dg::Actions::SpectralFilter` after the update
-  const bool step_complete = next_time_step_id.substep() == 0;
   for (auto& filter : filters_) {
     if (filter.filters_volume(step_complete)) {
       region.emplace("GhValenciaDivClean::dg_patch::filter");

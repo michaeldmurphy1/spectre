@@ -33,6 +33,7 @@
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
+#include "Evolution/Patches/PatchGroups.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
@@ -233,6 +234,11 @@ struct ReassignElements {
       const gsl::not_null<db::DataBox<DbTagsList>*> box,
       const Parallel::GlobalCache<Metavariables>& cache,
       const int array_index) {
+    if (evolution::patches::group_dg_patches()) {
+      ERROR(
+          "Groups of patches (SPECTRE_GROUP_DG_PATCHES) don't support "
+          "repatching yet");
+    }
     using evolution::patches::Method;
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::getenv("SPECTRE_REPATCH_TOGGLE_RADIUS") != nullptr) {

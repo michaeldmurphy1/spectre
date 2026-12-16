@@ -27,6 +27,8 @@ spectre_target_headers(
   InboxTags.hpp
   PatchElementArray.hpp
   PatchElementsKokkos.hpp
+  PatchGroupKokkos.hpp
+  PatchGroups.hpp
   PatchState.hpp
   PatchTable.hpp
   PatchVariantKokkos.hpp
@@ -49,6 +51,7 @@ spectre_target_sources(
   ElementsWithPoints.cpp
   GridToInertial.cpp
   PatchElementsKokkos.cpp
+  PatchGroups.cpp
   PatchTable.cpp
   RemoteOutboxesKokkos.cpp
   )

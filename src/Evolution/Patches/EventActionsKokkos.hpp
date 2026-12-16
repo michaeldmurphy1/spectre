@@ -21,6 +21,7 @@
 #include "Evolution/Patches/ElementBoxesKokkos.hpp"
 #include "Evolution/Patches/ElementsWithPoints.hpp"
 #include "Evolution/Patches/EventsOnElements.hpp"
+#include "Evolution/Patches/PatchGroupKokkos.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/Tags.hpp"
 #include "IO/Observer/Actions/ObserverRegistration.hpp"
@@ -74,7 +75,7 @@ void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
                        Parallel::GlobalCache<Metavariables>& cache,
                        const Event::ObservationValue& observation_value) {
   const auto& patch = db::get<PatchTag>(box);
-  const auto& element_ids = patch.patch_elements().element_ids();
+  const auto& element_ids = patches::element_ids(patch);
   // A patch without elements isn't registered for the event
   if (element_ids.empty()) {
     return;
@@ -89,7 +90,7 @@ void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
               components += Tag::type::number_of_independent_components;
             });
         derived_event->contribute(
-            element_ids.size() * patch.element_variables_points() * components,
+            patches::total_element_variables_points(patch) * components,
             db::get<::Tags::TimeStep>(box), cache, element_ids.front(),
             static_cast<const ParallelComponent*>(nullptr), observation_value);
       });
@@ -134,7 +135,7 @@ void run_interpolation_events(const std::vector<const Event*>& events,
           const auto& points = db::get<point_info_tag>(*box);
           const std::vector<size_t> slots = elements_with_points(
               db::get<::domain::Tags::Domain<dim>>(*box),
-              db::get<PatchTag>(*box).patch_elements().element_ids(), points,
+              patches::element_ids(db::get<PatchTag>(*box)), points,
               db::get<::Tags::Time>(*box),
               Parallel::get<::domain::Tags::FunctionsOfTime>(cache));
           if (slots.empty()) {

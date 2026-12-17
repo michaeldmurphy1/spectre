@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <map>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -189,15 +188,12 @@ void DeviceFaceExchange::build_gathers(
     }
     return it->second;
   };
-  // The faces of each (neighbor patch, destination, number of points on the
-  // mortar)
-  std::vector<
-      std::pair<std::tuple<size_t, size_t, size_t>, std::vector<size_t>>>
+  // The faces of each (neighbor patch, destination)
+  std::vector<std::pair<std::pair<size_t, size_t>, std::vector<size_t>>>
       groups{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     const auto key =
-        std::tuple{exchanged_faces_[k].neighbor_patch, destinations_[k].first,
-                   exchanged_faces_[k].neighbor_points.size()};
+        std::pair{exchanged_faces_[k].neighbor_patch, destinations_[k].first};
     const auto group = std::ranges::find_if(
         groups, [&key](const auto& entry) { return entry.first == key; });
     if (group == groups.end()) {
@@ -207,14 +203,23 @@ void DeviceFaceExchange::build_gathers(
     }
   }
   for (const auto& [key, faces] : groups) {
-    const size_t number_of_points =
-        exchanged_faces_[faces.front()].neighbor_points.size();
+    // The most points of the faces' mortars (which differ only in patches with
+    // several meshes, whose faces are padded)
+    size_t number_of_points = 0;
+    bool same_points = true;
+    for (const size_t k : faces) {
+      const size_t points = exchanged_faces_[k].neighbor_points.size();
+      same_points =
+          same_points and
+          points == exchanged_faces_[faces.front()].neighbor_points.size();
+      number_of_points = std::max(number_of_points, points);
+    }
     // Both outboxes of the neighbor patch share the buffers
     const auto& first = exchanged_faces_[faces.front()];
     Gather gather{
-        .neighbor_patch = std::get<0>(key),
-        .destination = std::get<1>(key),
-        .buffers = outbox(std::get<0>(key),
+        .neighbor_patch = key.first,
+        .destination = key.second,
+        .buffers = outbox(key.first,
                           neighbor_block(first, face_ids_[faces.front()]).first)
                        .buffers,
         .points_per_face = 0,
@@ -225,9 +230,16 @@ void DeviceFaceExchange::build_gathers(
         .sources = Kokkos::View<size_t*>{Kokkos::view_alloc(
                                              exec, "DeviceFaceExchange gather"),
                                          faces.size()},
-        .points = Kokkos::View<size_t**>{
-            Kokkos::view_alloc(exec, "DeviceFaceExchange gather"),
-            number_of_points, faces.size()}};
+        .points = Kokkos::View<size_t**>{Kokkos::view_alloc(
+                                             exec, "DeviceFaceExchange gather"),
+                                         number_of_points, faces.size()},
+        .number_of_points = {}};
+    if (not same_points) {
+      gather.number_of_points = Kokkos::View<size_t*>{
+          Kokkos::view_alloc(exec, "DeviceFaceExchange gather"), faces.size()};
+    }
+    const auto host_number_of_points =
+        Kokkos::create_mirror_view(gather.number_of_points);
     const auto host_elements = Kokkos::create_mirror_view(gather.elements);
     const auto host_sources = Kokkos::create_mirror_view(gather.sources);
     const auto host_points = Kokkos::create_mirror_view(gather.points);
@@ -250,9 +262,9 @@ void DeviceFaceExchange::build_gathers(
       if (j == 0) {
         gather.points_per_face = points_per_face;
       }
-      if (face.neighbor_points.size() != number_of_points or
+      if ((same_points and face.neighbor_points.size() != number_of_points) or
           points_per_face != gather.points_per_face or
-          points_per_face < number_of_points or
+          points_per_face < face.neighbor_points.size() or
           size != points_per_face * number_of_components_) {
         ERROR("The patch " << face.neighbor_patch << " has " << size
                            << " values of the face of " << face.neighbor
@@ -264,12 +276,17 @@ void DeviceFaceExchange::build_gathers(
       host_elements(j) = destinations_[faces[j]].second;
       host_sources(j) = offset;
       for (size_t f = 0; f < number_of_points; ++f) {
-        host_points(f, j) = face.neighbor_points[f];
+        host_points(f, j) =
+            f < face.neighbor_points.size() ? face.neighbor_points[f] : 0;
+      }
+      if (not same_points) {
+        host_number_of_points(j) = face.neighbor_points.size();
       }
     }
     Kokkos::deep_copy(exec, gather.elements, host_elements);
     Kokkos::deep_copy(exec, gather.sources, host_sources);
     Kokkos::deep_copy(exec, gather.points, host_points);
+    Kokkos::deep_copy(exec, gather.number_of_points, host_number_of_points);
     exec.fence("DeviceFaceExchange");
     gathers_.push_back(std::move(gather));
   }
@@ -309,12 +326,17 @@ void DeviceFaceExchange::gather(
     const auto elements = gather.elements;
     const auto sources = gather.sources;
     const auto points = gather.points;
+    const auto number_of_points = gather.number_of_points;
+    const bool same_points = number_of_points.extent(0) == 0;
     Kokkos::parallel_for(
         "evolution::dg::dg_patch::DeviceFaceExchange::gather",
         Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
             exec, {0, 0, 0},
             {points.extent(0), exterior.extent(1), elements.extent(0)}),
         KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t j) {
+          if (not same_points and f >= number_of_points(j)) {
+            return;
+          }
           exterior(f, c, elements(j)) =
               outbox(sources(j) + points(f, j) + points_per_face * c);
         });

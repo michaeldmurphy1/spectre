@@ -26,6 +26,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/MatrixProductsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryCorrections/Factory.hpp"
@@ -57,6 +58,66 @@
 #include "Utilities/TMPL.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
+namespace {
+// The products of `apply_matrix_products` that project the packaged data of
+// faces (one product per face, in the `slots` of the padded `faces`) onto
+// their mortars (padded `mortars`), with column-major matrices at the
+// `offsets`
+struct ProjectOntoMortars {
+  Kokkos::View<const size_t*> slots;
+  Kokkos::View<const size_t*> face_points;
+  Kokkos::View<const size_t*> mortar_points;
+  Kokkos::View<const size_t*> offsets;
+  Kokkos::View<const double*> matrices;
+  Kokkos::View<const double***, Kokkos::LayoutStride> faces;
+  Kokkos::View<double***, Kokkos::LayoutStride> mortars;
+
+  KOKKOS_FUNCTION size_t rows(const size_t p) const { return mortar_points(p); }
+  KOKKOS_FUNCTION size_t columns(const size_t p) const {
+    return face_points(p);
+  }
+  KOKKOS_FUNCTION double matrix(const size_t p, const size_t i,
+                                const size_t k) const {
+    return matrices(offsets(p) + k * mortar_points(p) + i);
+  }
+  KOKKOS_FUNCTION double x(const size_t p, const size_t k,
+                           const size_t c) const {
+    return faces(k, c, slots(p));
+  }
+  KOKKOS_FUNCTION void store(const size_t p, const size_t i, const size_t c,
+                             const double value) const {
+    mortars(i, c, p) = value;
+  }
+};
+
+// The products that project corrections on the mortars back onto the faces
+struct ProjectFromMortars {
+  Kokkos::View<const size_t*> slots;
+  Kokkos::View<const size_t*> face_points;
+  Kokkos::View<const size_t*> mortar_points;
+  Kokkos::View<const size_t*> offsets;
+  Kokkos::View<const double*> matrices;
+  Kokkos::View<const double***, Kokkos::LayoutStride> mortars;
+  Kokkos::View<double***, Kokkos::LayoutStride> faces;
+
+  KOKKOS_FUNCTION size_t rows(const size_t p) const { return face_points(p); }
+  KOKKOS_FUNCTION size_t columns(const size_t p) const {
+    return mortar_points(p);
+  }
+  KOKKOS_FUNCTION double matrix(const size_t p, const size_t i,
+                                const size_t k) const {
+    return matrices(offsets(p) + k * face_points(p) + i);
+  }
+  KOKKOS_FUNCTION double x(const size_t p, const size_t k,
+                           const size_t c) const {
+    return mortars(k, c, p);
+  }
+  KOKKOS_FUNCTION void store(const size_t p, const size_t i, const size_t c,
+                             const double value) const {
+    faces(i, c, slots(p)) = value;
+  }
+};
+}  // namespace
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
@@ -458,9 +519,17 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   // The slots of the faces with several mortars in each direction, whose
   // corrections are the sum of those of their mortars
   std::vector<std::vector<size_t>> multi_mortar_slots(face_directions.size());
+  // With several meshes, the projected faces of each direction
+  std::vector<std::vector<size_t>> projected_faces(face_directions.size());
   for (size_t k = 0; k < exchanged_faces.size(); ++k) {
     const auto& exchanged = exchanged_faces[k];
-    if (exchanged.projected) {
+    if (patch_elements_.has_several_meshes() and
+        (exchanged.number_of_mortars > 1 or exchanged.neighbor_has_mortars)) {
+      ERROR("Patches with several meshes don't support h refinement yet.");
+    }
+    if (exchanged.projected and patch_elements_.has_several_meshes()) {
+      projected_faces[exchanged.face].push_back(k);
+    } else if (exchanged.projected) {
       add_mortar_face(
           k, exchanged.face, exchanged.slot,
           patch_elements_.slot_meshes()[exchanged.slot].on_interface(
@@ -518,6 +587,106 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         exec, face_points, number_of_faces};
     for (size_t j = 0; j < number_of_faces; ++j) {
       exchange_batches[faces.faces[j]] = {face_directions.size() + g, j};
+    }
+  }
+  // With several meshes, one batch of the projected faces of each direction
+  {
+    // The projections of each (face mesh, mortar mesh), computed once
+    std::vector<std::tuple<Mesh<2>, Mesh<2>, Matrix, Matrix>> projections{};
+    const auto projections_of = [&projections](const Mesh<2>& face_mesh,
+                                               const Mesh<2>& mortar_mesh)
+        -> const std::tuple<Mesh<2>, Mesh<2>, Matrix, Matrix>& {
+      const auto found =
+          std::ranges::find_if(projections, [&](const auto& entry) {
+            return std::get<0>(entry) == face_mesh and
+                   std::get<1>(entry) == mortar_mesh;
+          });
+      if (found != projections.end()) {
+        return *found;
+      }
+      auto [to_mortar, from_mortar] =
+          evolution::dg::dg_patch::mortar_projection_matrices(
+              face_mesh, mortar_mesh,
+              make_array<2>(Spectral::SegmentSize::Full));
+      return projections.emplace_back(
+          face_mesh, mortar_mesh, std::move(to_mortar), std::move(from_mortar));
+    };
+    const auto to_device = [&exec]<typename T>(const std::vector<T>& values,
+                                               const std::string& label) {
+      Kokkos::View<T*> result{Kokkos::view_alloc(exec, label),
+                              values.size()};
+      const auto host = Kokkos::create_mirror_view(result);
+      for (size_t i = 0; i < values.size(); ++i) {
+        host(i) = values[i];
+      }
+      Kokkos::deep_copy(exec, result, host);
+      exec.fence("DG patch mortar batch");
+      return result;
+    };
+    for (size_t face = 0; face < face_directions.size(); ++face) {
+      if (projected_faces[face].empty()) {
+        continue;
+      }
+      MortarBatch batch{.face = face, .faces = projected_faces[face]};
+      std::vector<size_t> slots{};
+      std::vector<size_t> face_points{};
+      std::vector<size_t> mortar_points{};
+      std::vector<size_t> to_offsets{};
+      std::vector<size_t> from_offsets{};
+      std::vector<double> to_mortar{};
+      std::vector<double> from_mortar{};
+      for (const size_t k : batch.faces) {
+        const auto& exchanged = exchanged_faces[k];
+        const Mesh<2> face_mesh =
+            patch_elements_.slot_meshes()[exchanged.slot].on_interface(
+                face_directions[face].dimension());
+        const auto& projection =
+            projections_of(face_mesh, exchanged.mortar_mesh);
+        const Matrix& to = std::get<2>(projection);
+        const Matrix& from = std::get<3>(projection);
+        slots.push_back(exchanged.slot);
+        face_points.push_back(face_mesh.number_of_grid_points());
+        mortar_points.push_back(exchanged.mortar_mesh.number_of_grid_points());
+        batch.max_face_points =
+            std::max(batch.max_face_points, face_points.back());
+        batch.max_mortar_points =
+            std::max(batch.max_mortar_points, mortar_points.back());
+        // Column-major
+        to_offsets.push_back(to_mortar.size());
+        for (size_t column = 0; column < to.columns(); ++column) {
+          for (size_t row = 0; row < to.rows(); ++row) {
+            to_mortar.push_back(to(row, column));
+          }
+        }
+        from_offsets.push_back(from_mortar.size());
+        for (size_t column = 0; column < from.columns(); ++column) {
+          for (size_t row = 0; row < from.rows(); ++row) {
+            from_mortar.push_back(from(row, column));
+          }
+        }
+      }
+      batch.slots = to_device(slots, "DG patch mortar batch slots");
+      batch.face_points = to_device(face_points, "DG patch mortar batch");
+      batch.mortar_points = to_device(mortar_points, "DG patch mortar batch");
+      batch.to_mortar_offsets = to_device(to_offsets, "DG patch mortar batch");
+      batch.from_mortar_offsets =
+          to_device(from_offsets, "DG patch mortar batch");
+      batch.to_mortar = to_device(to_mortar, "DG patch mortar batch");
+      batch.from_mortar = to_device(from_mortar, "DG patch mortar batch");
+      const size_t number_of_faces = batch.faces.size();
+      batch.packaged_on_mortar = PatchVariables<packaged_data_tags>{
+          exec, batch.max_mortar_points, number_of_faces};
+      batch.exterior = PatchVariables<packaged_data_tags>{
+          exec, batch.max_mortar_points, number_of_faces};
+      batch.corrections = PatchVariables<subcell::evolved_tags_on_device>{
+          exec, batch.max_mortar_points, number_of_faces};
+      for (size_t j = 0; j < number_of_faces; ++j) {
+        exchange_batches[batch.faces[j]] = {face_directions.size() +
+                                                mortar_faces_.size() +
+                                                mortar_batches_.size(),
+                                            j};
+      }
+      mortar_batches_.push_back(std::move(batch));
     }
   }
   // Each side sends its data on the mortar and receives the neighbor's there,
@@ -933,6 +1102,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
     faces.to_mortar.apply(exec, faces.packaged_on_mortar.view(),
                           faces.packaged_on_face.view());
   }
+  for (const MortarBatch& batch : mortar_batches_) {
+    evolution::dg::dg_patch::apply_matrix_products(
+        exec, "GhValenciaDivClean::dg_patch::project_onto_mortars",
+        batch.faces.size(), batch.max_mortar_points,
+        batch.packaged_on_mortar.view().extent(1),
+        ProjectOntoMortars{.slots = batch.slots,
+                           .face_points = batch.face_points,
+                           .mortar_points = batch.mortar_points,
+                           .offsets = batch.to_mortar_offsets,
+                           .matrices = batch.to_mortar,
+                           .faces = packaged_data_[batch.face].view(),
+                           .mortars = batch.packaged_on_mortar.view()});
+  }
   // The faces that other patches read in device memory, complete after the
   // wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
@@ -973,12 +1155,16 @@ template <typename OrderedListOfPrimitiveRecoverySchemes>
 std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>
 Patch<OrderedListOfPrimitiveRecoverySchemes>::exchange_batches() const {
   std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> result{};
-  result.reserve(packaged_data_.size() + mortar_faces_.size());
+  result.reserve(packaged_data_.size() + mortar_faces_.size() +
+                 mortar_batches_.size());
   for (const auto& face_data : packaged_data_) {
     result.emplace_back(face_data.view());
   }
   for (const MortarFaces& faces : mortar_faces_) {
     result.emplace_back(faces.packaged_on_mortar.view());
+  }
+  for (const MortarBatch& batch : mortar_batches_) {
+    result.emplace_back(batch.packaged_on_mortar.view());
   }
   return result;
 }
@@ -1112,6 +1298,30 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       evolution::dg::dg_patch::scatter_device_elements(
           exec, corrections_[face].view(), faces.corrections_on_face.view(),
           faces.slots, faces.adds_corrections);
+    }
+    // With several meshes, the projected faces of the direction at once
+    for (size_t b = 0; b < mortar_batches_.size(); ++b) {
+      MortarBatch& batch = mortar_batches_[b];
+      if (batch.face != face) {
+        continue;
+      }
+      face_exchange_.gather(exec, batch.exterior.view(),
+                            face_directions.size() + mortar_faces_.size() + b,
+                            device_notices_);
+      boundary_terms_on_device(exec, make_not_null(&batch.corrections),
+                               batch.packaged_on_mortar, batch.exterior, {},
+                               batch.mortar_points);
+      evolution::dg::dg_patch::apply_matrix_products(
+          exec, "GhValenciaDivClean::dg_patch::project_from_mortars",
+          batch.faces.size(), batch.max_face_points,
+          batch.corrections.view().extent(1),
+          ProjectFromMortars{.slots = batch.slots,
+                             .face_points = batch.face_points,
+                             .mortar_points = batch.mortar_points,
+                             .offsets = batch.from_mortar_offsets,
+                             .matrices = batch.from_mortar,
+                             .mortars = batch.corrections.view(),
+                             .faces = corrections_[face].view()});
     }
     // The faces on external boundaries get their corrections after the
     // filters (below), which act on all faces of their elements

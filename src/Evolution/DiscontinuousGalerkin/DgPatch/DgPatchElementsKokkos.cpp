@@ -607,6 +607,20 @@ void zero_device_elements(
 std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
     const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
     const std::array<Spectral::SegmentSize, 2>& mortar_size) {
+  auto [to_mortar, from_mortar] =
+      mortar_projection_matrices(face_mesh, mortar_mesh, mortar_size);
+  const size_t face_points = face_mesh.number_of_grid_points();
+  const size_t mortar_points = mortar_mesh.number_of_grid_points();
+  using Stage = DeviceMatrixStages::Stage;
+  return {DeviceMatrixStages{{Stage{1, {std::move(to_mortar)}}},
+                             Index<3>{1, face_points, 1}},
+          DeviceMatrixStages{{Stage{1, {std::move(from_mortar)}}},
+                             Index<3>{1, mortar_points, 1}}};
+}
+
+std::pair<Matrix, Matrix> mortar_projection_matrices(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size) {
   using Values = Variables<tmpl::list<::Tags::TempScalar<0>>>;
   const size_t face_points = face_mesh.number_of_grid_points();
   const size_t mortar_points = mortar_mesh.number_of_grid_points();
@@ -632,11 +646,7 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
       from_mortar(i, j) = get(get<::Tags::TempScalar<0>>(projected))[i];
     }
   }
-  using Stage = DeviceMatrixStages::Stage;
-  return {DeviceMatrixStages{{Stage{1, {std::move(to_mortar)}}},
-                             Index<3>{1, face_points, 1}},
-          DeviceMatrixStages{{Stage{1, {std::move(from_mortar)}}},
-                             Index<3>{1, mortar_points, 1}}};
+  return {std::move(to_mortar), std::move(from_mortar)};
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

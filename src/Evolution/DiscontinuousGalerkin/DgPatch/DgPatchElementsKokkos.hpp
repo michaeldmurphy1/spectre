@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "DataStructures/ApplyMatricesKokkos.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
@@ -126,6 +127,12 @@ void zero_device_elements(
  * the host projections by projecting delta functions.
  */
 std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size);
+
+/// The dense matrices of `device_mortar_projections()`: onto the mortar
+/// (mortar points by face points) and back (face points by mortar points)
+std::pair<Matrix, Matrix> mortar_projection_matrices(
     const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
     const std::array<Spectral::SegmentSize, 2>& mortar_size);
 

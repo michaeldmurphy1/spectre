@@ -533,6 +533,30 @@ class Patch {
     PatchVariables<subcell::evolved_tags_on_device> corrections_on_face{};
   };
   std::vector<MortarFaces> mortar_faces_{};
+  // With several meshes, instead of the `mortar_faces_`: the exchanged faces
+  // of a direction whose data is projected onto their mortars, in one batch
+  // padded to the most points of a mortar (see
+  // `evolution::dg::dg_patch::PatchMeshes`): their indices among the
+  // exchanged faces and slots, the points of each face and of its mortar, the
+  // projections onto the mortars and back (column-major, each face's at its
+  // offsets), and the data and corrections on the mortars
+  struct MortarBatch {
+    size_t face = 0;
+    std::vector<size_t> faces{};
+    Kokkos::View<size_t*> slots{};
+    Kokkos::View<size_t*> face_points{};
+    Kokkos::View<size_t*> mortar_points{};
+    Kokkos::View<size_t*> to_mortar_offsets{};
+    Kokkos::View<size_t*> from_mortar_offsets{};
+    Kokkos::View<double*> to_mortar{};
+    Kokkos::View<double*> from_mortar{};
+    size_t max_face_points = 0;
+    size_t max_mortar_points = 0;
+    PatchVariables<packaged_data_tags> packaged_on_mortar{};
+    PatchVariables<packaged_data_tags> exterior{};
+    PatchVariables<subcell::evolved_tags_on_device> corrections{};
+  };
+  std::vector<MortarBatch> mortar_batches_{};
   // The slots of the faces with several mortars in each direction
   std::vector<Kokkos::View<size_t*>> multi_mortar_slots_{};
   // The batches of the data of the exchanged faces on their mortars: the

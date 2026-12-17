@@ -104,6 +104,9 @@ class DeviceFaceExchange {
     Kokkos::View<size_t*> elements{};
     Kokkos::View<size_t*> sources{};
     Kokkos::View<size_t**> points{};
+    // The number of points of each face if they differ (faces of patches with
+    // several meshes, padded to the most points), else empty
+    Kokkos::View<size_t*> number_of_points{};
   };
   // The faces whose data is in one source batch: their indices in the
   // outboxes and their elements in the batch

@@ -170,6 +170,57 @@ KOKKOS_INLINE_FUNCTION void partial_derivatives_of_source(
         }
       });
 }
+
+// The number of scratch buffers of `divergence_of_component`
+constexpr size_t divergence_buffers = 5;
+
+// The divergence of the component `c` of the fluxes of one element on the
+// mesh of the `stages` (with their matrices in `data`) by the `team`, as
+// `DeviceDivergence` computes it (in the order of the host's terms):
+// `flux(p, source)` is the flux component `source` at point `p`, `components(c,
+// i)` the flux component of `F^i` of the result, `inverse_jacobian(p, j)` the
+// storage component `j` of the inverse Jacobian, and `store(p, value)`
+// stores the result. The buffers are in scratch `level`.
+template <typename Components, typename Flux, typename InverseJacobian,
+          typename Store>
+KOKKOS_INLINE_FUNCTION void divergence_of_component(
+    const Member& team, const MeshStages& stages,
+    const Kokkos::View<const double*>& data, const int level, const size_t c,
+    const Components& components,
+    const Kokkos::Array<size_t, 9>& jacobian_components, const Flux& fluxes,
+    const InverseJacobian& inverse_jacobian, const Store& store) {
+  const uint32_t points = stages.number_of_points;
+  const ScratchView flux = scratch_buffer(team, level, points);
+  const ScratchView buffer_0 =
+      scratch_buffer(team, level, stages.buffer_points);
+  const ScratchView buffer_1 =
+      scratch_buffer(team, level, stages.buffer_points);
+  const ScratchView logical = scratch_buffer(team, level, points);
+  const ScratchView result = scratch_buffer(team, level, points);
+  // As `divergence` on the host, in its order of the terms
+  for (size_t flux_index = 0; flux_index < 3; ++flux_index) {
+    const size_t source = components(c, flux_index);
+    Kokkos::parallel_for(
+        Kokkos::TeamThreadRange(team, points),
+        [&](const uint32_t p) { flux(p) = fluxes(p, source); });
+    team.team_barrier();
+    for (size_t d = 0; d < 3; ++d) {
+      logical_derivative(team, stages, data, d, flux, buffer_0, buffer_1,
+                         logical);
+      const bool first = flux_index == 0 and d == 0;
+      Kokkos::parallel_for(
+          Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
+            const double term =
+                inverse_jacobian(p, jacobian_components[d * 3 + flux_index]) *
+                logical(p);
+            result(p) = first ? 0.0 + term : result(p) + term;
+          });
+      team.team_barrier();
+    }
+  }
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, points),
+                       [&](const uint32_t p) { store(p, result(p)); });
+}
 }  // namespace PartialDerivativesKokkos_detail
 /// \endcond
 #endif  // SPECTRE_KOKKOS

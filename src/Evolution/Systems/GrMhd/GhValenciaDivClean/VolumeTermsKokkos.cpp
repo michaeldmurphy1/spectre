@@ -139,13 +139,15 @@ VolumeTermsOnDevice::VolumeTermsOnDevice(
   mesh_ = meshes.mesh(0);
   gauge_ = gauge;
   meshes_ = meshes;
-  for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
-    mesh_partial_derivatives_.emplace_back(
-        meshes.mesh(m),
-        partial_derivative_components<subcell::gh_tags_on_device>());
-    mesh_divergences_.emplace_back(
-        meshes.mesh(m), divergence_components<flux_tags_on_device>());
+  std::vector<Mesh<dim>> slot_meshes{};
+  slot_meshes.reserve(meshes.number_of_elements());
+  for (size_t slot = 0; slot < meshes.number_of_elements(); ++slot) {
+    slot_meshes.push_back(meshes.slot_mesh(slot));
   }
+  several_meshes_derivatives_ = DeviceDerivativesOfSeveralMeshes{
+      exec, slot_meshes,
+      partial_derivative_components<subcell::gh_tags_on_device>(),
+      divergence_components<flux_tags_on_device>()};
   // Whether each grid point's element is in the atmosphere
   allocate(exec, meshes.number_of_points(), 1, meshes.number_of_points());
 }
@@ -231,14 +233,10 @@ void VolumeTermsOnDevice::apply(
   auto fluxes_at_points = meshes_.points_as_elements(fluxes_);
   const auto divergences_at_points = meshes_.points_as_elements(divergences_);
 
-  // 1. The derivatives of the GH variables (on each mesh's segment)
+  // 1. The derivatives of the GH variables
   if (several_meshes) {
-    for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
-      mesh_partial_derivatives_[m].apply(
-          exec, meshes_.segment(derivatives_.view(), m),
-          meshes_.segment(evolved_variables.view(), m),
-          meshes_.segment(inverse_jacobian, m));
-    }
+    several_meshes_derivatives_.partial_derivatives(
+        exec, derivatives_.view(), evolved_variables.view(), inverse_jacobian);
   } else {
     partial_derivatives_.apply(exec, derivatives_.view(),
                                evolved_variables.view(), inverse_jacobian);
@@ -431,11 +429,8 @@ void VolumeTermsOnDevice::apply(
   // 9. The divergence of the fluxes, which is subtracted, and no GRMHD time
   // derivatives and fluxes in the atmosphere
   if (several_meshes) {
-    for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
-      mesh_divergences_[m].apply(exec, meshes_.segment(divergences_.view(), m),
-                                 meshes_.segment(fluxes_.view(), m),
-                                 meshes_.segment(inverse_jacobian, m));
-    }
+    several_meshes_derivatives_.divergence(exec, divergences_.view(),
+                                           fluxes_.view(), inverse_jacobian);
   } else {
     divergence_.apply(exec, divergences_.view(), fluxes_.view(),
                       inverse_jacobian);

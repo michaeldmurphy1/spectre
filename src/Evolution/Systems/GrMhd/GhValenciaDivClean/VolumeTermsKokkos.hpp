@@ -132,8 +132,9 @@ class VolumeTermsOnDevice {
    * `evolution::dg::dg_patch::PatchMeshes`).
    *
    * \details With several meshes, the batches of `apply()` are those of all
-   * grid points: the derivatives and the divergence act on each mesh's
-   * segment, and the steps at each grid point act on all grid points at once
+   * grid points: the derivatives and the divergence act on all elements with
+   * their meshes (`DeviceDerivativesOfSeveralMeshes`), and the steps at each
+   * grid point act on all grid points at once
    * (as one grid point per element, see
    * `evolution::dg::dg_patch::PatchMeshes::points_as_elements()`), with
    * whether each grid point's element is in the atmosphere. The results
@@ -230,11 +231,9 @@ class VolumeTermsOnDevice {
 
   size_t number_of_elements_ = 0;
   Mesh<dim> mesh_{};
-  // With several meshes: the meshes, and the derivatives and divergence of
-  // each
+  // With several meshes: the meshes, and their derivatives and divergence
   evolution::dg::dg_patch::PatchMeshes meshes_{};
-  std::vector<DevicePartialDerivatives> mesh_partial_derivatives_{};
-  std::vector<DeviceDivergence> mesh_divergences_{};
+  DeviceDerivativesOfSeveralMeshes several_meshes_derivatives_{};
   std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   DevicePartialDerivatives partial_derivatives_{};
   DeviceDivergence divergence_{};

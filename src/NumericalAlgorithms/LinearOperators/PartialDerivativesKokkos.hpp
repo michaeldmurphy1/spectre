@@ -216,6 +216,68 @@ class DeviceDivergence {
   Kokkos::View<double***, Kokkos::LayoutLeft> terms_{};
 };
 
+/*!
+ * \ingroup NumericalAlgorithmsGroup
+ * \brief The partial derivatives and divergences of elements with different
+ * meshes in device memory (a prototype of DG patches with several meshes, see
+ * `evolution::dg::dg_patch::PatchMeshes`).
+ *
+ * \details The data are batches of the grid points of all elements (one
+ * "element" of all grid points): the elements in slot order with their
+ * `slot_meshes` (those of each mesh consecutive), each element's grid points
+ * after those of the previous one. Each team of threads computes a component
+ * of an element as `DevicePartialDerivatives` and `DeviceDivergence` do
+ * (with the `derivative_components` and `divergence_components` as theirs),
+ * reading the stages of its element's mesh from a table, so the results are
+ * the same. There is one launch per bin of elements whose meshes' numbers of
+ * grid points round up to the same power of two, so that each launch's
+ * scratch memory per team fits its meshes.
+ */
+class DeviceDerivativesOfSeveralMeshes {
+ public:
+  using View = DeviceMatrixStages::View;
+  using ConstView = DeviceMatrixStages::ConstView;
+
+  DeviceDerivativesOfSeveralMeshes() = default;
+  DeviceDerivativesOfSeveralMeshes(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const std::vector<Mesh<3>>& slot_meshes,
+      const std::vector<std::array<size_t, 2>>& derivative_components,
+      const std::vector<std::array<size_t, 3>>& divergence_components);
+
+  /// As `DevicePartialDerivatives::apply()`, on the batches of all grid
+  /// points
+  void partial_derivatives(const Kokkos::DefaultExecutionSpace& exec,
+                           const View& derivatives, const ConstView& u,
+                           const ConstView& inverse_jacobian) const;
+
+  /// As `DeviceDivergence::apply()`, on the batches of all grid points
+  void divergence(const Kokkos::DefaultExecutionSpace& exec,
+                  const View& divergence, const ConstView& fluxes,
+                  const ConstView& inverse_jacobian) const;
+
+ private:
+  // The slots of a launch and the largest buffer of their meshes
+  struct Bin {
+    size_t first_slot = 0;
+    size_t end_slot = 0;
+    uint32_t buffer_points = 0;
+  };
+  std::vector<Bin> bins_{};
+  // The stages of each distinct mesh, with their matrices in `data_`, the
+  // mesh of each slot and the first grid point of each slot
+  Kokkos::View<const PartialDerivativesKokkos_detail::MeshStages*> meshes_{};
+  Kokkos::View<const double*> data_{};
+  Kokkos::View<const uint32_t*> slot_meshes_{};
+  Kokkos::View<const size_t*> offsets_{};
+  // As those of `DevicePartialDerivatives` and `DeviceDivergence`
+  size_t number_of_derivative_sources_ = 0;
+  size_t number_of_derivative_results_ = 0;
+  Kokkos::View<const int**> results_of_source_{};
+  size_t number_of_divergence_sources_ = 0;
+  Kokkos::View<const size_t**> divergence_components_{};
+};
+
 /// The `components` of `DevicePartialDerivatives` that compute the
 /// derivatives of the `DerivativeTags`, which are the first tags of the
 /// differentiated variables, in the layout of the host `Variables` of the

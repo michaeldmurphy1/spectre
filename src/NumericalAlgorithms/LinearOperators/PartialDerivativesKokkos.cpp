@@ -6,10 +6,12 @@
 #ifdef SPECTRE_KOKKOS
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -608,40 +610,213 @@ void DeviceDivergence::apply(const Kokkos::DefaultExecutionSpace& exec,
         const auto league_rank = static_cast<size_t>(team.league_rank());
         const size_t c = league_rank % number_of_results;
         const size_t e = league_rank / number_of_results;
-        const uint32_t points = stages.number_of_points;
-        const ScratchView flux = scratch_buffer(team, level, points);
-        const ScratchView buffer_0 =
-            scratch_buffer(team, level, stages.buffer_points);
-        const ScratchView buffer_1 =
-            scratch_buffer(team, level, stages.buffer_points);
-        const ScratchView logical = scratch_buffer(team, level, points);
-        const ScratchView result = scratch_buffer(team, level, points);
-        // As `divergence` on the host, in its order of the terms
-        for (size_t flux_index = 0; flux_index < 3; ++flux_index) {
-          const size_t source = components(c, flux_index);
-          Kokkos::parallel_for(
-              Kokkos::TeamThreadRange(team, points),
-              [&](const uint32_t p) { flux(p) = fluxes(p, source, e); });
-          team.team_barrier();
-          for (size_t d = 0; d < 3; ++d) {
-            logical_derivative(team, stages, stages.data, d, flux, buffer_0,
-                               buffer_1, logical);
-            const bool first = flux_index == 0 and d == 0;
-            Kokkos::parallel_for(
-                Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
-                  const double term =
-                      inverse_jacobian(
-                          p, jacobian_components[d * 3 + flux_index], e) *
-                      logical(p);
-                  result(p) = first ? 0.0 + term : result(p) + term;
-                });
-            team.team_barrier();
-          }
-        }
-        Kokkos::parallel_for(
-            Kokkos::TeamThreadRange(team, points),
-            [&](const uint32_t p) { divergence(p, c, e) = result(p); });
+        PartialDerivativesKokkos_detail::divergence_of_component(
+            team, stages, stages.data, level, c, components,
+            jacobian_components,
+            [&](const uint32_t p, const size_t source) {
+              return fluxes(p, source, e);
+            },
+            [&](const uint32_t p, const size_t component) {
+              return inverse_jacobian(p, component, e);
+            },
+            [&](const uint32_t p, const double value) {
+              divergence(p, c, e) = value;
+            });
       });
+}
+
+DeviceDerivativesOfSeveralMeshes::DeviceDerivativesOfSeveralMeshes(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::vector<Mesh<3>>& slot_meshes,
+    const std::vector<std::array<size_t, 2>>& derivative_components,
+    const std::vector<std::array<size_t, 3>>& divergence_components) {
+  using PartialDerivativesKokkos_detail::MeshStages;
+  const size_t number_of_slots = slot_meshes.size();
+  // The stages of the distinct meshes with their matrices in one array, the
+  // mesh of each slot and the first grid point of each slot
+  std::vector<MeshStages> host_stages{};
+  std::vector<double> data{};
+  std::vector<uint32_t> slot_mesh(number_of_slots);
+  std::vector<size_t> offsets(number_of_slots + 1, 0);
+  for (size_t slot = 0; slot < number_of_slots; ++slot) {
+    const Mesh<3>& mesh = slot_meshes[slot];
+    if (slot == 0 or mesh != slot_meshes[slot - 1]) {
+      const DeviceLogicalDerivatives logical{mesh};
+      MeshStages stages = static_cast<const MeshStages&>(logical.stages());
+      const auto host_data = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace{}, logical.stages().data);
+      const auto base = static_cast<uint32_t>(data.size());
+      for (size_t k = 0; k < host_data.extent(0); ++k) {
+        data.push_back(host_data(k));
+      }
+      const uint32_t number_of_stages = stages.number_of_stages[0] +
+                                        stages.number_of_stages[1] +
+                                        stages.number_of_stages[2];
+      for (uint32_t k = 0; k < number_of_stages; ++k) {
+        stages.stages[k].matrix_offset += base;
+        if (stages.stages[k].scale_offset >= 0) {
+          stages.stages[k].scale_offset += static_cast<int32_t>(base);
+        }
+      }
+      host_stages.push_back(stages);
+    }
+    slot_mesh[slot] = static_cast<uint32_t>(host_stages.size() - 1);
+    offsets[slot + 1] = offsets[slot] + mesh.number_of_grid_points();
+    // The bins by the number of grid points rounded up to a power of two (the
+    // slots are sorted by the number of grid points of their mesh)
+    const size_t bin_size = std::bit_ceil(mesh.number_of_grid_points());
+    if (bins_.empty() or
+        std::bit_ceil(
+            slot_meshes[bins_.back().first_slot].number_of_grid_points()) !=
+            bin_size) {
+      bins_.push_back(Bin{.first_slot = slot, .end_slot = slot});
+    }
+    bins_.back().end_slot = slot + 1;
+    bins_.back().buffer_points =
+        std::max(bins_.back().buffer_points, host_stages.back().buffer_points);
+  }
+  const auto to_device = [&exec]<typename T>(const std::vector<T>& values,
+                                             const std::string& label) {
+    Kokkos::View<T*> result{Kokkos::view_alloc(exec, label), values.size()};
+    const auto host = Kokkos::create_mirror_view(result);
+    for (size_t k = 0; k < values.size(); ++k) {
+      host(k) = values[k];
+    }
+    Kokkos::deep_copy(exec, result, host);
+    exec.fence("DeviceDerivativesOfSeveralMeshes");
+    return result;
+  };
+  meshes_ = to_device(host_stages, "DeviceDerivativesOfSeveralMeshes stages");
+  data_ = to_device(data, "DeviceDerivativesOfSeveralMeshes data");
+  slot_meshes_ =
+      to_device(slot_mesh, "DeviceDerivativesOfSeveralMeshes meshes");
+  offsets_ = to_device(offsets, "DeviceDerivativesOfSeveralMeshes offsets");
+
+  // As `DevicePartialDerivatives`
+  number_of_derivative_results_ = derivative_components.size();
+  for (const auto& [d, source] : derivative_components) {
+    number_of_derivative_sources_ =
+        std::max(number_of_derivative_sources_, source + 1);
+  }
+  const Kokkos::View<int**> results{"DeviceDerivativesOfSeveralMeshes results",
+                                    number_of_derivative_sources_, 3};
+  const auto host_results = Kokkos::create_mirror_view(results);
+  Kokkos::deep_copy(host_results, -1);
+  for (size_t c = 0; c < derivative_components.size(); ++c) {
+    const auto& [d, source] = derivative_components[c];
+    host_results(source, d) = static_cast<int>(c);
+  }
+  Kokkos::deep_copy(results, host_results);
+  results_of_source_ = results;
+  // As `DeviceDivergence`
+  const Kokkos::View<size_t**> components{
+      "DeviceDerivativesOfSeveralMeshes divergence components",
+      divergence_components.size(), 3};
+  const auto host_components = Kokkos::create_mirror_view(components);
+  for (size_t c = 0; c < divergence_components.size(); ++c) {
+    for (size_t i = 0; i < 3; ++i) {
+      host_components(c, i) = gsl::at(divergence_components[c], i);
+      number_of_divergence_sources_ =
+          std::max(number_of_divergence_sources_,
+                   gsl::at(divergence_components[c], i) + 1);
+    }
+  }
+  Kokkos::deep_copy(components, host_components);
+  divergence_components_ = components;
+}
+
+void DeviceDerivativesOfSeveralMeshes::partial_derivatives(
+    const Kokkos::DefaultExecutionSpace& exec, const View& derivatives,
+    const ConstView& u, const ConstView& inverse_jacobian) const {
+  ASSERT(derivatives.extent(2) == 1 and u.extent(2) == 1 and
+             inverse_jacobian.extent(2) == 1 and
+             derivatives.extent(1) == number_of_derivative_results_ and
+             u.extent(1) >= number_of_derivative_sources_,
+         "The derivatives (" << derivatives.extent(1) << " components) and u ("
+                             << u.extent(1)
+                             << " components) must be batches of all grid "
+                                "points with the components of the operator");
+  const size_t number_of_sources = number_of_derivative_sources_;
+  const auto meshes = meshes_;
+  const auto data = data_;
+  const auto slot_meshes = slot_meshes_;
+  const auto offsets = offsets_;
+  const auto results_of_source = results_of_source_;
+  const Kokkos::Array<size_t, 9> jacobian_components =
+      inverse_jacobian_components();
+  for (const Bin& bin : bins_) {
+    const size_t first_slot = bin.first_slot;
+    const auto [policy, level] =
+        team_policy(exec, number_of_sources * (bin.end_slot - bin.first_slot),
+                    bin.buffer_points, DerivativeScratch::Automatic,
+                    partial_derivatives_buffers);
+    Kokkos::parallel_for(
+        "DeviceDerivativesOfSeveralMeshes::partial_derivatives", policy,
+        KOKKOS_LAMBDA(const Member& team) {
+          const auto league_rank = static_cast<size_t>(team.league_rank());
+          const size_t source = league_rank % number_of_sources;
+          const size_t slot = first_slot + league_rank / number_of_sources;
+          const size_t offset = offsets(slot);
+          partial_derivatives_of_source(
+              team, meshes(slot_meshes(slot)), data, level, source,
+              results_of_source, jacobian_components,
+              [&](const uint32_t p) { return u(offset + p, source, 0); },
+              [&](const uint32_t p, const size_t component) {
+                return inverse_jacobian(offset + p, component, 0);
+              },
+              [&](const uint32_t p, const size_t c, const double value) {
+                derivatives(offset + p, c, 0) = value;
+              });
+        });
+  }
+}
+
+void DeviceDerivativesOfSeveralMeshes::divergence(
+    const Kokkos::DefaultExecutionSpace& exec, const View& divergence,
+    const ConstView& fluxes, const ConstView& inverse_jacobian) const {
+  const size_t number_of_results = divergence_components_.extent(0);
+  ASSERT(divergence.extent(2) == 1 and fluxes.extent(2) == 1 and
+             inverse_jacobian.extent(2) == 1 and
+             divergence.extent(1) == number_of_results and
+             fluxes.extent(1) >= number_of_divergence_sources_,
+         "The divergence (" << divergence.extent(1) << " components) and the "
+                            << "fluxes (" << fluxes.extent(1)
+                            << " components) must be batches of all grid "
+                               "points with the components of the operator");
+  const auto meshes = meshes_;
+  const auto data = data_;
+  const auto slot_meshes = slot_meshes_;
+  const auto offsets = offsets_;
+  const auto components = divergence_components_;
+  const Kokkos::Array<size_t, 9> jacobian_components =
+      inverse_jacobian_components();
+  for (const Bin& bin : bins_) {
+    const size_t first_slot = bin.first_slot;
+    const auto [policy, level] =
+        team_policy(exec, number_of_results * (bin.end_slot - bin.first_slot),
+                    bin.buffer_points, DerivativeScratch::Automatic,
+                    PartialDerivativesKokkos_detail::divergence_buffers);
+    Kokkos::parallel_for(
+        "DeviceDerivativesOfSeveralMeshes::divergence", policy,
+        KOKKOS_LAMBDA(const Member& team) {
+          const auto league_rank = static_cast<size_t>(team.league_rank());
+          const size_t c = league_rank % number_of_results;
+          const size_t slot = first_slot + league_rank / number_of_results;
+          const size_t offset = offsets(slot);
+          PartialDerivativesKokkos_detail::divergence_of_component(
+              team, meshes(slot_meshes(slot)), data, level, c, components,
+              jacobian_components,
+              [&](const uint32_t p, const size_t source) {
+                return fluxes(offset + p, source, 0);
+              },
+              [&](const uint32_t p, const size_t component) {
+                return inverse_jacobian(offset + p, component, 0);
+              },
+              [&](const uint32_t p, const double value) {
+                divergence(offset + p, c, 0) = value;
+              });
+        });
+  }
 }
 
 #endif  // SPECTRE_KOKKOS

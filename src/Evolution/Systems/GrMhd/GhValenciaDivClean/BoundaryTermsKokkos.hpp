@@ -72,13 +72,20 @@ using face_normal_tags = tmpl::list<evolution::dg::Tags::MagnitudeOfNormal,
  * face and the elements of the batch. `use_hydro_speeds_scratch` holds the
  * decisions of `Hll` between calls, so that they aren't allocated every time.
  * Enqueued on `exec`.
+ *
+ * The elements have the `meshes` (a prototype of patches with several
+ * meshes, see `evolution::dg::dg_patch::PatchMeshes`): with several meshes
+ * the volume data are batches of all grid points (`gh_cache()` of the
+ * `volume_terms` as one grid point per element), and the faces are padded
+ * to the most points of a face, whose padding isn't written.
  */
 void package_data_on_faces_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     gsl::not_null<PatchVariables<packaged_data_tags>*> packaged_data,
     gsl::not_null<PatchVariables<face_normal_tags>*> normals,
     gsl::not_null<Kokkos::View<bool*>*> use_hydro_speeds_scratch,
-    const Mesh<3>& mesh, const Direction<3>& direction,
+    const evolution::dg::dg_patch::PatchMeshes& meshes,
+    const Direction<3>& direction,
     const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
     const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
     const VolumeTermsOnDevice& volume_terms,

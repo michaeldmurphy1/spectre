@@ -105,11 +105,58 @@ struct HllEquationOfState {
   }
 };
 
-// `Hll::use_hydro_speeds` for the face in `direction` of each element
+// Where the volume data of the face point `f` of element `e` (in the
+// direction's `dimension`, on the `upper` side) is: the volume grid point and
+// element in the batches of the volume data. With one mesh (`extents`) those
+// of the element; with several meshes (`element_extents` and `offsets` of the
+// elements, see `evolution::dg::dg_patch::PatchMeshes`) the batches are of all
+// grid points as one grid point per element, and the faces are padded.
+struct FaceToVolume {
+  Index<dim> extents{};
+  size_t dimension = 0;
+  bool upper = false;
+  Kokkos::View<const Kokkos::Array<size_t, 3>*> element_extents{};
+  Kokkos::View<const size_t*> offsets{};
+
+  FaceToVolume(const evolution::dg::dg_patch::PatchMeshes& meshes,
+               const Direction<dim>& direction)
+      : dimension(direction.dimension()),
+        upper(direction.side() == Side::Upper) {
+    if (meshes.has_several_meshes()) {
+      element_extents = meshes.device_tables().extents;
+      offsets = meshes.device_tables().offsets;
+    } else {
+      extents = meshes.mesh(0).extents();
+    }
+  }
+
+  KOKKOS_FUNCTION bool several_meshes() const { return offsets.extent(0) > 0; }
+  // The points of element `e`'s face, out of the `padded_points`
+  KOKKOS_FUNCTION size_t face_points(const size_t e,
+                                     const size_t padded_points) const {
+    if (not several_meshes()) {
+      return padded_points;
+    }
+    const Kokkos::Array<size_t, 3>& n = element_extents(e);
+    return n[0] * n[1] * n[2] / n[dimension];
+  }
+  KOKKOS_FUNCTION Kokkos::pair<size_t, size_t> operator()(
+      const size_t f, const size_t e) const {
+    if (not several_meshes()) {
+      return {dg::volume_point_on_face(extents, dimension, upper, f), e};
+    }
+    return {0, offsets(e) + dg::volume_point_on_face(element_extents(e),
+                                                     dimension, upper, f)};
+  }
+};
+
+// `Hll::use_hydro_speeds` for the face in `direction` of each of the
+// `number_of_elements` elements
 Kokkos::View<const bool*> use_hydro_speeds_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
-    const gsl::not_null<Kokkos::View<bool*>*> scratch, const Mesh<dim>& mesh,
-    const Direction<dim>& direction,
+    const gsl::not_null<Kokkos::View<bool*>*> scratch,
+    const FaceToVolume& face_to_volume, const size_t number_of_face_points,
+    const size_t number_of_elements,
     const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
     const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
     const Hll& hll) {
@@ -122,12 +169,6 @@ Kokkos::View<const bool*> use_hydro_speeds_on_device(
   const auto tilde_b_x = get<0>(tilde_b);
   const auto tilde_b_y = get<1>(tilde_b);
   const auto tilde_b_z = get<2>(tilde_b);
-  const size_t number_of_elements = evolved_variables.number_of_elements();
-  const size_t number_of_face_points =
-      mesh.slice_away(direction.dimension()).number_of_grid_points();
-  const Index<dim> extents = mesh.extents();
-  const size_t dimension = direction.dimension();
-  const bool upper = direction.side() == Side::Upper;
   const double magnetic_field_cutoff = hll.magnetic_field_magnitude_for_hydro();
   const double density_cutoff = hll.light_speed_density_cutoff();
   if (scratch->extent(0) != number_of_elements) {
@@ -142,24 +183,25 @@ Kokkos::View<const bool*> use_hydro_speeds_on_device(
       TeamPolicy(exec, static_cast<int>(number_of_elements), Kokkos::AUTO),
       KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
         const auto e = static_cast<size_t>(team.league_rank());
+        const size_t face_points =
+            face_to_volume.face_points(e, number_of_face_points);
         double max_magnitude_tilde_b = 0.0;
         double max_rest_mass_density = 0.0;
         Kokkos::parallel_reduce(
-            Kokkos::TeamThreadRange(team, number_of_face_points),
+            Kokkos::TeamThreadRange(team, face_points),
             [&](const size_t f, double& local_max) {
-              const size_t i =
-                  dg::volume_point_on_face(extents, dimension, upper, f);
-              local_max = Kokkos::max(local_max, sqrt(square(tilde_b_x(i, e)) +
-                                                      square(tilde_b_y(i, e)) +
-                                                      square(tilde_b_z(i, e))));
+              const auto [i, ev] = face_to_volume(f, e);
+              local_max =
+                  Kokkos::max(local_max, sqrt(square(tilde_b_x(i, ev)) +
+                                              square(tilde_b_y(i, ev)) +
+                                              square(tilde_b_z(i, ev))));
             },
             Kokkos::Max<double>(max_magnitude_tilde_b));
         Kokkos::parallel_reduce(
-            Kokkos::TeamThreadRange(team, number_of_face_points),
+            Kokkos::TeamThreadRange(team, face_points),
             [&](const size_t f, double& local_max) {
-              const size_t i =
-                  dg::volume_point_on_face(extents, dimension, upper, f);
-              local_max = Kokkos::max(local_max, rest_mass_density(i, e));
+              const auto [i, ev] = face_to_volume(f, e);
+              local_max = Kokkos::max(local_max, rest_mass_density(i, ev));
             },
             Kokkos::Max<double>(max_rest_mass_density));
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
@@ -181,9 +223,7 @@ void hll_package_data_on_device(const Kokkos::DefaultExecutionSpace& exec,
                                 const DeviceView& device_view,
                                 const Captures& captures) {
   using hll_evolved_tags = ValenciaDivClean::subcell::evolved_tags_on_device;
-  const auto extents = std::get<0>(captures);
-  const auto dimension = std::get<1>(captures);
-  const auto upper = std::get<2>(captures);
+  const auto face_to_volume = std::get<0>(captures);
   const auto moving = std::get<3>(captures);
   const auto normal_covector = std::get<4>(captures);
   const auto velocity_of_mesh = std::get<5>(captures);
@@ -203,17 +243,20 @@ void hll_package_data_on_device(const Kokkos::DefaultExecutionSpace& exec,
       "GhValenciaDivClean::package_data_on_faces_on_device::grmhd",
       policy(exec, number_of_face_points, number_of_elements),
       KOKKOS_LAMBDA(const size_t f, const size_t e) {
-        const size_t i = dg::volume_point_on_face(extents, dimension, upper, f);
+        if (f >= face_to_volume.face_points(e, number_of_face_points)) {
+          return;
+        }
+        const auto [i, ev] = face_to_volume(f, e);
         const auto covector = make_at_index(normal_covector, f, e);
         Scalar<double> normal_dot_mesh_velocity{};
         if (moving) {
           dot_product(make_not_null(&normal_dot_mesh_velocity),
-                      make_at_index(velocity_of_mesh, i, e), covector);
+                      make_at_index(velocity_of_mesh, i, ev), covector);
         }
         // The spatial velocity one form, as the GRMHD time derivative
         // computes it with the spatial part of the spacetime metric
-        const auto g = make_at_index(spacetime_metric, i, e);
-        const auto velocity = make_at_index(spatial_velocity, i, e);
+        const auto g = make_at_index(spacetime_metric, i, ev);
+        const auto velocity = make_at_index(spatial_velocity, i, ev);
         tnsr::i<double, dim> velocity_one_form{};
         for (size_t j = 0; j < dim; ++j) {
           velocity_one_form.get(j) = g.get(j + 1, 1) * get<0>(velocity);
@@ -224,8 +267,8 @@ void hll_package_data_on_device(const Kokkos::DefaultExecutionSpace& exec,
         const HllEquationOfState<DeviceView> hll_equation_of_state{
             &device_view};
         auto packaged = at_index(hll_packaged_data_tags{}, hll_packaged, f, e);
-        const auto tilde = at_index(hll_evolved_tags{}, tilde_vars, i, e);
-        const auto flux = at_index(flux_tags_on_device{}, fluxes, i, e);
+        const auto tilde = at_index(hll_evolved_tags{}, tilde_vars, i, ev);
+        const auto flux = at_index(flux_tags_on_device{}, fluxes, i, ev);
         std::apply(
             [&](auto&... fields) {
               std::apply(
@@ -234,11 +277,11 @@ void hll_package_data_on_device(const Kokkos::DefaultExecutionSpace& exec,
                         [&](const auto&... flux_values) {
                           Hll::dg_package_data_impl(
                               make_not_null(&fields)..., evolved...,
-                              flux_values..., make_at_index(lapse, i, e),
-                              make_at_index(shift, i, e), velocity_one_form,
-                              make_at_index(rest_mass_density, i, e),
-                              make_at_index(electron_fraction, i, e),
-                              make_at_index(temperature, i, e), velocity,
+                              flux_values..., make_at_index(lapse, i, ev),
+                              make_at_index(shift, i, ev), velocity_one_form,
+                              make_at_index(rest_mass_density, i, ev),
+                              make_at_index(electron_fraction, i, ev),
+                              make_at_index(temperature, i, ev), velocity,
                               covector,
                               moving ? &normal_dot_mesh_velocity : nullptr,
                               hll_equation_of_state, use_hydro_speeds(e),
@@ -263,9 +306,11 @@ void package_data_on_faces_on_device(
     const gsl::not_null<PatchVariables<packaged_data_tags>*> packaged_data,
     const gsl::not_null<PatchVariables<face_normal_tags>*> normals,
     const gsl::not_null<Kokkos::View<bool*>*> use_hydro_speeds_scratch,
-    const Mesh<3>& mesh, const Direction<3>& direction,
-    const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
-    const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives,
+    const evolution::dg::dg_patch::PatchMeshes& meshes,
+    const Direction<3>& direction,
+    const PatchVariables<subcell::evolved_tags_on_device>&
+        evolved_variables_of_all,
+    const PatchVariables<hydro::grmhd_tags<DataVector>>& primitives_of_all,
     const VolumeTermsOnDevice& volume_terms,
     const VolumeTermsOnDevice::InverseJacobianView& inverse_jacobian,
     const std::optional<
@@ -273,9 +318,9 @@ void package_data_on_faces_on_device(
         mesh_velocity,
     const Hll& hll,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state) {
-  const size_t number_of_elements = evolved_variables.number_of_elements();
+  const size_t number_of_elements = meshes.number_of_elements();
   const size_t number_of_face_points =
-      mesh.slice_away(direction.dimension()).number_of_grid_points();
+      number_of_elements == 0 ? 0 : meshes.face_points(direction.dimension());
   ASSERT(packaged_data->number_of_grid_points() == number_of_face_points and
              packaged_data->number_of_elements() == number_of_elements and
              normals->number_of_grid_points() == number_of_face_points and
@@ -288,10 +333,22 @@ void package_data_on_faces_on_device(
              << " elements) don't fit the faces of " << number_of_elements
              << " elements with " << number_of_face_points << " points");
   // Lifting needs the same quadratures, so check them here too
-  (void)dg::lift_flux_factor(mesh, direction);
-  const Index<dim> extents = mesh.extents();
+  for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
+    (void)dg::lift_flux_factor(meshes.mesh(m), direction);
+  }
+  const FaceToVolume face_to_volume{meshes, direction};
   const size_t dimension = direction.dimension();
   const bool upper = direction.side() == Side::Upper;
+  // The volume data (with several meshes as one grid point per element, as
+  // `gh_cache()` of the `volume_terms`)
+  const auto evolved_variables =
+      meshes.points_as_elements(evolved_variables_of_all);
+  const auto primitives = meshes.points_as_elements(primitives_of_all);
+  const auto gammas = meshes.points_as_elements(volume_terms.gammas());
+  const auto fluxes_of_volume =
+      meshes.points_as_elements(volume_terms.fluxes());
+  const auto inverse_jacobian_at_points =
+      meshes.points_as_elements(inverse_jacobian);
 
   // The volume data
   const auto spacetime_metric =
@@ -302,9 +359,9 @@ void package_data_on_faces_on_device(
   const auto phi =
       get<::Tags::PatchView<gh::Tags::Phi<DataVector, dim>>>(evolved_variables);
   const auto gamma1 =
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(volume_terms.gammas());
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas);
   const auto gamma2 =
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(volume_terms.gammas());
+      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas);
   const auto& gh_cache = volume_terms.gh_cache();
   const auto lapse =
       get<::Tags::PatchView<gr::Tags::Lapse<DataVector>>>(gh_cache);
@@ -339,18 +396,22 @@ void package_data_on_faces_on_device(
       "GhValenciaDivClean::package_data_on_faces_on_device::gh",
       policy(exec, number_of_face_points, number_of_elements),
       KOKKOS_LAMBDA(const size_t f, const size_t e) {
-        const size_t i = dg::volume_point_on_face(extents, dimension, upper, f);
+        if (f >= face_to_volume.face_points(e, number_of_face_points)) {
+          return;
+        }
+        const auto [i, ev] = face_to_volume(f, e);
         // As `internal_mortar_data` and
         // `unit_normal_vector_and_covector_and_magnitude_impl`
         tnsr::i<double, dim> covector{};
         for (size_t j = 0; j < dim; ++j) {
-          covector.get(j) = inverse_jacobian(
-              i, inverse_jacobian_components[dimension * dim + j], e);
+          covector.get(j) = inverse_jacobian_at_points(
+              i, inverse_jacobian_components[dimension * dim + j], ev);
           if (not upper) {
             covector.get(j) *= -1.0;
           }
         }
-        const auto inverse_metric = make_at_index(inverse_spatial_metric, i, e);
+        const auto inverse_metric =
+            make_at_index(inverse_spatial_metric, i, ev);
         tnsr::I<double, dim> vector{};
         for (size_t j = 0; j < dim; ++j) {
           vector.get(j) = inverse_metric.get(j, 0) * get<0>(covector);
@@ -371,7 +432,7 @@ void package_data_on_faces_on_device(
         Scalar<double> normal_dot_mesh_velocity{};
         if (moving) {
           dot_product(make_not_null(&normal_dot_mesh_velocity),
-                      make_at_index(velocity_of_mesh, i, e), covector);
+                      make_at_index(velocity_of_mesh, i, ev), covector);
         }
 
         auto packaged = at_index(gh_packaged_data_tags{}, gh_packaged, f, e);
@@ -379,10 +440,10 @@ void package_data_on_faces_on_device(
             [&](auto&... fields) {
               UpwindPenalty::dg_package_data_impl(
                   make_not_null(&fields)...,
-                  make_at_index(spacetime_metric, i, e),
-                  make_at_index(pi, i, e), make_at_index(phi, i, e),
-                  make_at_index(gamma1, i, e), make_at_index(gamma2, i, e),
-                  make_at_index(lapse, i, e), make_at_index(shift, i, e),
+                  make_at_index(spacetime_metric, i, ev),
+                  make_at_index(pi, i, ev), make_at_index(phi, i, ev),
+                  make_at_index(gamma1, i, ev), make_at_index(gamma2, i, ev),
+                  make_at_index(lapse, i, ev), make_at_index(shift, i, ev),
                   covector, vector,
                   moving ? &normal_dot_mesh_velocity : nullptr);
             },
@@ -394,15 +455,15 @@ void package_data_on_faces_on_device(
       });
 
   // 2. The GRMHD packaged data, with the normals of step 1
-  const auto use_hydro_speeds =
-      use_hydro_speeds_on_device(exec, use_hydro_speeds_scratch, mesh,
-                                 direction, evolved_variables, primitives, hll);
+  const auto use_hydro_speeds = use_hydro_speeds_on_device(
+      exec, use_hydro_speeds_scratch, face_to_volume, number_of_face_points,
+      number_of_elements, evolved_variables, primitives, hll);
   const double light_speed_density_cutoff = hll.light_speed_density_cutoff();
   const auto hll_packaged =
       patch_views(hll_packaged_data_tags{}, *packaged_data);
   const auto tilde_vars = patch_views(
       ValenciaDivClean::subcell::evolved_tags_on_device{}, evolved_variables);
-  const auto fluxes = patch_views(flux_tags_on_device{}, volume_terms.fluxes());
+  const auto fluxes = patch_views(flux_tags_on_device{}, fluxes_of_volume);
   const auto rest_mass_density =
       get<::Tags::PatchView<hydro::Tags::RestMassDensity<DataVector>>>(
           primitives);
@@ -414,7 +475,7 @@ void package_data_on_faces_on_device(
   const auto spatial_velocity =
       get<::Tags::PatchView<hydro::Tags::SpatialVelocity<DataVector, dim>>>(
           primitives);
-  const auto captures = std::tuple{extents,
+  const auto captures = std::tuple{face_to_volume,
                                    dimension,
                                    upper,
                                    moving,

@@ -124,10 +124,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       patch_elements_.mesh_is_moving()) {
     ERROR("Patches with several meshes don't support moving meshes yet.");
   }
-  for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
-    volume_terms_.emplace_back(exec, meshes.number_of_slots(m), meshes.mesh(m),
-                               gauge_);
-  }
+  volume_terms_ = VolumeTermsOnDevice{exec, meshes, gauge_};
   volume_dt_ = PatchVariables<subcell::dt_tags_on_device>{
       exec, number_of_grid_points(), number_of_batch_elements()};
   fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
@@ -359,7 +356,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     exterior_data_.emplace_back(exec, number_of_face_points,
                                 number_of_elements);
     corrections_.emplace_back(exec, number_of_face_points, number_of_elements);
-    use_hydro_speeds_.emplace_back(meshes.number_of_meshes());
+    use_hydro_speeds_.emplace_back();
     if (patch_elements_.has_several_meshes()) {
       auto& factors = lift_factors_.emplace_back(
           Kokkos::view_alloc(exec, "DG patch lift factors"),
@@ -835,9 +832,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   }
   gaussian_sums_.set(exec, gaussian_sums);
 
-  // The volume terms and the packaged data on the faces, for the elements of
-  // each mesh on its segment of the data (see
-  // `evolution::dg::dg_patch::PatchMeshes`)
+  // The volume terms
+  stage.emplace("GhValenciaDivClean::dg_patch::volume_terms");
   const auto& meshes = patch_elements_.meshes();
   const auto& face_directions = patch_elements_.face_directions();
   using inverse_jacobian_tag =
@@ -847,60 +843,61 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
       tmpl::front<geometry_tags>::type::size();
   static_assert(
       std::is_same_v<tmpl::at_c<geometry_tags, 1>, inverse_jacobian_tag>);
-  for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
-    stage.emplace("GhValenciaDivClean::dg_patch::volume_terms");
-    const auto& geometry = patch_elements_.geometry(m);
-    const VolumeTermsOnDevice::InverseJacobianView inverse_jacobian =
-        Kokkos::subview(geometry.inertial().view(), Kokkos::ALL(),
-                        Kokkos::make_pair(first_inverse_jacobian_component,
-                                          first_inverse_jacobian_component + 9),
-                        Kokkos::ALL());
-    std::optional<VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::MeshVelocity>>
-        mesh_velocity{};
-    std::optional<
-        VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::DivMeshVelocity>>
-        div_mesh_velocity{};
-    if (patch_elements_.mesh_is_moving()) {
-      mesh_velocity =
-          get<::Tags::PatchView<::domain::Tags::MeshVelocityTensor<3>>>(
-              geometry.inertial());
-      div_mesh_velocity = get<
-          ::Tags::PatchView<evolution::dg::dg_patch::Tags::DivMeshVelocity>>(
-          geometry.div_mesh_velocity());
-    }
-    const auto evolved_segment = meshes.segment(evolved_variables, m);
-    const auto primitives_segment = meshes.segment(primitives, m);
-    auto volume_dt_segment = meshes.segment(volume_dt_, m);
-    volume_terms_[m].apply(
-        exec, make_not_null(&volume_dt_segment), evolved_segment,
-        primitives_segment, inverse_jacobian,
-        get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Grid>>>(
-            geometry.logical_to_grid()),
-        get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Inertial>>>(
-            geometry.inertial()),
-        mesh_velocity, div_mesh_velocity, gaussian_sums_.device_array(),
-        constraint_damping_parameter_, atmosphere_density_);
+  // With several meshes, the geometry of all grid points (see
+  // `evolution::dg::dg_patch::PatchMeshes`), whose mesh doesn't move
+  const bool several_meshes = meshes.has_several_meshes();
+  const auto& inertial = several_meshes ? patch_elements_.inertial_of_all()
+                                        : patch_elements_.geometry().inertial();
+  const auto& logical_to_grid =
+      several_meshes ? patch_elements_.logical_to_grid_of_all()
+                     : patch_elements_.geometry().logical_to_grid();
+  const VolumeTermsOnDevice::InverseJacobianView inverse_jacobian =
+      Kokkos::subview(inertial.view(), Kokkos::ALL(),
+                      Kokkos::make_pair(first_inverse_jacobian_component,
+                                        first_inverse_jacobian_component + 9),
+                      Kokkos::ALL());
+  std::optional<VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::MeshVelocity>>
+      mesh_velocity{};
+  std::optional<
+      VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::DivMeshVelocity>>
+      div_mesh_velocity{};
+  if (patch_elements_.mesh_is_moving()) {
+    const auto& geometry = patch_elements_.geometry();
+    mesh_velocity =
+        get<::Tags::PatchView<::domain::Tags::MeshVelocityTensor<3>>>(
+            geometry.inertial());
+    div_mesh_velocity =
+        get<::Tags::PatchView<evolution::dg::dg_patch::Tags::DivMeshVelocity>>(
+            geometry.div_mesh_velocity());
+  }
+  // The coordinates as the steps at each grid point read them (with several
+  // meshes as one grid point per element)
+  volume_terms_.apply(
+      exec, make_not_null(&volume_dt_), evolved_variables, primitives,
+      inverse_jacobian,
+      get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Grid>>>(
+          meshes.points_as_elements(logical_to_grid)),
+      get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Inertial>>>(
+          meshes.points_as_elements(inertial)),
+      mesh_velocity, div_mesh_velocity, gaussian_sums_.device_array(),
+      constraint_damping_parameter_, atmosphere_density_);
 
-    stage.emplace("GhValenciaDivClean::dg_patch::package_faces");
-    for (size_t face = 0; face < face_directions.size(); ++face) {
-      const size_t dimension = face_directions[face].dimension();
-      auto packaged = meshes.face_segment(packaged_data_[face], dimension, m);
-      auto normals = meshes.face_segment(normals_[face], dimension, m);
-      package_data_on_faces_on_device(
-          exec, make_not_null(&packaged), make_not_null(&normals),
-          make_not_null(&use_hydro_speeds_[face][m]), meshes.mesh(m),
-          face_directions[face], evolved_segment, primitives_segment,
-          volume_terms_[m], inverse_jacobian, mesh_velocity,
-          boundary_correction_->valencia_correction(),
-          fixing_.equation_of_state());
-    }
+  // The packaged data on the faces
+  stage.emplace("GhValenciaDivClean::dg_patch::package_faces");
+  for (size_t face = 0; face < face_directions.size(); ++face) {
+    package_data_on_faces_on_device(
+        exec, make_not_null(&packaged_data_[face]),
+        make_not_null(&normals_[face]), make_not_null(&use_hydro_speeds_[face]),
+        meshes, face_directions[face], evolved_variables, primitives,
+        volume_terms_, inverse_jacobian, mesh_velocity,
+        boundary_correction_->valencia_correction(),
+        fixing_.equation_of_state());
   }
   // The data of the faces on external boundaries for their boundary
   // conditions, which the host applies after the wait below
   if (not boundary_faces_.empty()) {
-    boundary_faces_.gather(exec, evolved_variables, primitives,
-                           volume_terms_.front(), volume_dt_,
-                           patch_elements_.geometry().inertial());
+    boundary_faces_.gather(exec, evolved_variables, primitives, volume_terms_,
+                           volume_dt_, patch_elements_.geometry().inertial());
   }
   // The packaged data on the mortars onto which it's projected, which the
   // neighbors of exchanged faces read too
@@ -924,7 +921,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // `DgPatchElements`)
   if (not patch_elements_.has_several_meshes()) {
     fd_neighbor_faces_.gather(
-        exec, evolved_variables, primitives, volume_terms_.front().gammas(),
+        exec, evolved_variables, primitives, volume_terms_.gammas(),
         patch_elements_.geometry().inertial(), patch_elements_.mesh_is_moving(),
         normals_, packaged_data_, device_data_buffer_);
   }

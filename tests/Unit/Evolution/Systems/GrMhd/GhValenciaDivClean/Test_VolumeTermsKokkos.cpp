@@ -28,6 +28,7 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/PackageDataImpl.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/VolumeTermsImpl.tpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/PatchMeshesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/DampedHarmonic.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
@@ -503,6 +504,9 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
       tmpl::list<
           evolution::dg::Actions::detail::NormalVector<3>,
           evolution::dg::Actions::detail::OneOverNormalVectorMagnitude>>>;
+  // Both elements have the same mesh
+  const evolution::dg::dg_patch::PatchMeshes meshes{
+      std::vector<Mesh<3>>(2, mesh)};
   for (size_t d = 0; d < 3; ++d) {
     if (mesh.quadrature(d) != Spectral::Quadrature::GaussLobatto) {
       continue;
@@ -518,7 +522,7 @@ void test(const gsl::not_null<std::mt19937*> generator, const Mesh<3>& mesh,
       Kokkos::View<bool*> use_hydro_speeds_scratch{};
       package_data_on_faces_on_device(
           exec, make_not_null(&packaged), make_not_null(&normals),
-          make_not_null(&use_hydro_speeds_scratch), mesh, direction,
+          make_not_null(&use_hydro_speeds_scratch), meshes, direction,
           device_evolved, device_prims, volume_terms,
           device_inverse_jacobian.view(), device_mesh_velocity, hll,
           *equation_of_state);

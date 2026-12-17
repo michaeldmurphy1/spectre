@@ -104,7 +104,49 @@ class PatchMeshes {
     }
     return PatchVariables<TagsList>{segment(buffer.view(), mesh_index)};
   }
-  View segment(const View& buffer, size_t mesh_index) const;
+  template <typename ViewType>
+  ViewType segment(const ViewType& buffer, const size_t mesh_index) const {
+    if (not has_several_meshes()) {
+      return buffer;
+    }
+    ASSERT(buffer.extent(0) == number_of_points_ and buffer.extent(2) == 1,
+           "The buffer of "
+               << buffer.extent(0) << " points and " << buffer.extent(2)
+               << " elements isn't one of all points (" << number_of_points_
+               << ")");
+    const size_t points = mesh(mesh_index).number_of_grid_points();
+    return ViewType{
+        buffer.data() + offset(first_slot(mesh_index)),  // NOLINT
+        Kokkos::LayoutStride(points, 1, buffer.extent(1), buffer.stride(1),
+                             number_of_slots(mesh_index), points)};
+  }
+
+  /// A `buffer` of volume data of all grid points (with the patch's shape)
+  /// as one grid point per element, the same memory, e.g. for kernels at each
+  /// grid point that read data of their element (which then is the grid
+  /// point's), with one mesh the `buffer` itself
+  template <typename TagsList>
+  PatchVariables<TagsList> points_as_elements(
+      const PatchVariables<TagsList>& buffer) const {
+    if (not has_several_meshes()) {
+      return buffer;
+    }
+    return PatchVariables<TagsList>{points_as_elements(buffer.view())};
+  }
+  template <typename ViewType>
+  ViewType points_as_elements(const ViewType& buffer) const {
+    if (not has_several_meshes()) {
+      return buffer;
+    }
+    ASSERT(buffer.extent(0) == number_of_points_ and buffer.extent(2) == 1,
+           "The buffer of "
+               << buffer.extent(0) << " points and " << buffer.extent(2)
+               << " elements isn't one of all points (" << number_of_points_
+               << ")");
+    return ViewType{buffer.data(), Kokkos::LayoutStride(1, 1, buffer.extent(1),
+                                                        buffer.stride(1),
+                                                        number_of_points_, 1)};
+  }
 
   /// @{
   /// The most points of a face in `dimension`, and those of the faces of the

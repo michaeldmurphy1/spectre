@@ -366,6 +366,11 @@ DgPatchElements::DgPatchElements(
   by_direction(make_not_null(&nonconforming_and_fd_faces_in_direction_),
                nonconforming_and_fd_faces_);
   by_direction(make_not_null(&boundary_faces_in_direction_), boundary_faces_);
+  if (has_several_meshes() and mesh_is_moving()) {
+    ERROR("Patch " << patch
+                   << " has elements of different meshes and a moving mesh, "
+                      "which patches with several meshes don't support yet.");
+  }
   if (has_several_meshes() and
       not(nonconforming_and_fd_faces_.empty() and boundary_faces_.empty())) {
     ERROR("Patch " << patch
@@ -426,6 +431,16 @@ void DgPatchElements::update_geometry(
     geometries_.front().update(exec, device_maps(), mesh_is_moving());
     return;
   }
+  // The meshes don't move (see the constructor), so the geometry is that of
+  // the first update
+  if (inertial_of_all_.number_of_elements() > 0) {
+    return;
+  }
+  inertial_of_all_ = PatchVariables<::domain::inertial_geometry_tags<3, true>>{
+      exec, meshes_.number_of_points(), 1};
+  logical_to_grid_of_all_ =
+      PatchVariables<::domain::logical_to_grid_geometry_tags<3>>{
+          exec, meshes_.number_of_points(), 1};
   for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
     const size_t first = meshes_.first_slot(m);
     geometries_[m].update(
@@ -433,6 +448,12 @@ void DgPatchElements::update_geometry(
         Kokkos::subview(device_maps(),
                         std::pair{first, first + meshes_.number_of_slots(m)}),
         mesh_is_moving());
+    auto inertial_segment = meshes_.segment(inertial_of_all_, m);
+    deep_copy(exec, make_not_null(&inertial_segment),
+              geometries_[m].inertial());
+    auto logical_to_grid_segment = meshes_.segment(logical_to_grid_of_all_, m);
+    deep_copy(exec, make_not_null(&logical_to_grid_segment),
+              geometries_[m].logical_to_grid());
   }
 }
 

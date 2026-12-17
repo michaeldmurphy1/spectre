@@ -483,8 +483,7 @@ class Patch {
       gaussian_sums_{"GhValenciaDivClean DG patch damping functions"};
 
   // Scratch data
-  // The volume terms of the elements of each mesh
-  std::vector<VolumeTermsOnDevice> volume_terms_{};
+  VolumeTermsOnDevice volume_terms_{};
   // Whether the current substep completes a step, from `prepare_send()`
   bool step_complete_ = false;
   // The volume terms of the substep, computed before sending
@@ -495,8 +494,7 @@ class Patch {
   std::vector<PatchVariables<face_normal_tags>> normals_{};
   std::vector<PatchVariables<packaged_data_tags>> exterior_data_{};
   std::vector<PatchVariables<subcell::evolved_tags_on_device>> corrections_{};
-  // (of the elements of each mesh)
-  std::vector<std::vector<Kokkos::View<bool*>>> use_hydro_speeds_{};
+  std::vector<Kokkos::View<bool*>> use_hydro_speeds_{};
   // With several meshes, for each face direction the lifting factor of each
   // element's mesh (see `dg::lift_flux_factor`)
   std::vector<Kokkos::View<double*>> lift_factors_{};

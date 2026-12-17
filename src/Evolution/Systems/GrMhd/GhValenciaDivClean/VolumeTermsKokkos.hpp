@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <vector>
 
 #include "DataStructures/DataBox/PrefixHelpers.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
@@ -12,6 +13,7 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "Domain/Tags.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/PatchMeshesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
@@ -125,6 +127,25 @@ class VolumeTermsOnDevice {
       const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge);
 
   /*!
+   * \brief The same for the elements of a DG patch with the `meshes` (a
+   * prototype of patches with several meshes, see
+   * `evolution::dg::dg_patch::PatchMeshes`).
+   *
+   * \details With several meshes, the batches of `apply()` are those of all
+   * grid points: the derivatives and the divergence act on each mesh's
+   * segment, and the steps at each grid point act on all grid points at once
+   * (as one grid point per element, see
+   * `evolution::dg::dg_patch::PatchMeshes::points_as_elements()`), with
+   * whether each grid point's element is in the atmosphere. The results
+   * (e.g. `fluxes()` and `gh_cache()`) are batches of all grid points too:
+   * `gh_cache()` as one grid point per element.
+   */
+  VolumeTermsOnDevice(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const evolution::dg::dg_patch::PatchMeshes& meshes,
+      const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge);
+
+  /*!
    * \brief Compute the volume terms `dt_vars` of the time derivatives of a
    * batch of elements.
    *
@@ -197,9 +218,23 @@ class VolumeTermsOnDevice {
   Kokkos::View<const bool*> in_atmosphere() const { return in_atmosphere_; }
   /// @}
 
+  /// The meshes of the elements (with several meshes, see the constructor)
+  const evolution::dg::dg_patch::PatchMeshes& meshes() const { return meshes_; }
+
  private:
+  // Allocate the intermediate results, and the flags of the elements in the
+  // atmosphere (one per grid point with several meshes)
+  void allocate(const Kokkos::DefaultExecutionSpace& exec,
+                size_t number_of_points, size_t number_of_elements,
+                size_t number_of_atmosphere_flags);
+
   size_t number_of_elements_ = 0;
   Mesh<dim> mesh_{};
+  // With several meshes: the meshes, and the derivatives and divergence of
+  // each
+  evolution::dg::dg_patch::PatchMeshes meshes_{};
+  std::vector<DevicePartialDerivatives> mesh_partial_derivatives_{};
+  std::vector<DeviceDivergence> mesh_divergences_{};
   std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
   DevicePartialDerivatives partial_derivatives_{};
   DeviceDivergence divergence_{};

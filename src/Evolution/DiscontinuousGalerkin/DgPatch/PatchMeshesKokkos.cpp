@@ -122,26 +122,6 @@ size_t PatchMeshes::offset(const size_t slot) const {
   return offsets_[slot];
 }
 
-auto PatchMeshes::segment(const View& buffer, const size_t mesh_index) const
-    -> View {
-  if (not has_several_meshes()) {
-    return buffer;
-  }
-  ASSERT(buffer.extent(0) == number_of_points_ and buffer.extent(2) == 1,
-         "The buffer of " << buffer.extent(0) << " points and "
-                          << buffer.extent(2)
-                          << " elements isn't one of all points ("
-                          << number_of_points_ << ")");
-  const size_t points = mesh(mesh_index).number_of_grid_points();
-  const size_t first = offset(first_slot(mesh_index));
-  return View{
-      Kokkos::subview(buffer, std::pair{first, buffer.extent(0)}, Kokkos::ALL(),
-                      0)
-          .data(),
-      Kokkos::LayoutStride(points, 1, buffer.extent(1), buffer.stride(1),
-                           number_of_slots(mesh_index), points)};
-}
-
 size_t PatchMeshes::face_points(const size_t dimension) const {
   ASSERT(dimension < 3, "Dimension " << dimension << " is out of range");
   return gsl::at(face_points_, dimension);

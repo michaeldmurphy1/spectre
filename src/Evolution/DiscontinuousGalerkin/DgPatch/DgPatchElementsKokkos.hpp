@@ -181,6 +181,20 @@ class DgPatchElements : public evolution::patches::PatchElements {
   /// at the last `update_geometry()`
   const Geometry& geometry(size_t mesh_index) const;
 
+  /// @{
+  /// With several meshes, the geometry of all elements as batches of all grid
+  /// points (see `PatchMeshes`), as the `geometry()` of each mesh, whose mesh
+  /// doesn't move
+  const PatchVariables<::domain::logical_to_grid_geometry_tags<3>>&
+  logical_to_grid_of_all() const {
+    return logical_to_grid_of_all_;
+  }
+  const PatchVariables<::domain::inertial_geometry_tags<3, true>>&
+  inertial_of_all() const {
+    return inertial_of_all_;
+  }
+  /// @}
+
   /// Update the geometry to the `time` (see `Geometry::update()`). The maps
   /// are copied to the device asynchronously, so the previous call's copy
   /// must be done, e.g. because the patch waited for the device in between.
@@ -301,8 +315,12 @@ class DgPatchElements : public evolution::patches::PatchElements {
 
  private:
   PatchMeshes meshes_{};
-  // The geometry of the elements of each mesh
+  // The geometry of the elements of each mesh, and with several meshes of all
+  // grid points
   std::vector<Geometry> geometries_{};
+  PatchVariables<::domain::logical_to_grid_geometry_tags<3>>
+      logical_to_grid_of_all_{};
+  PatchVariables<::domain::inertial_geometry_tags<3, true>> inertial_of_all_{};
   std::vector<Direction<3>> face_directions_{};
   std::vector<GatheredFaces> gathered_faces_{};
   std::vector<std::pair<size_t, size_t>> nonconforming_and_fd_faces_{};

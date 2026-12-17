@@ -40,16 +40,21 @@ struct StageDescription {
 };
 
 // The stages of the logical derivatives in the three directions on a mesh
-// with `extents`, at most 3 per direction, with their matrices and scales in
-// `data`. `buffer_points` is the largest number of points of the
-// intermediate results of the stages.
-struct DerivativeStages {
+// with `extents`, at most 3 per direction, whose matrices and scales are in
+// some array (e.g. one array for the stages of several meshes).
+// `buffer_points` is the largest number of points of the intermediate results
+// of the stages.
+struct MeshStages {
   Kokkos::Array<StageDescription, 9> stages{};
   Kokkos::Array<uint32_t, 3> first_stage{};
   Kokkos::Array<uint32_t, 3> number_of_stages{};
   Kokkos::Array<uint32_t, 3> extents{};
   uint32_t number_of_points = 0;
   uint32_t buffer_points = 0;
+};
+
+// The stages of a mesh with their matrices and scales in `data`
+struct DerivativeStages : MeshStages {
   Kokkos::View<const double*> data{};
   DerivativeScratch scratch = DerivativeScratch::Automatic;
 };

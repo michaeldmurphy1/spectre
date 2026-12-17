@@ -26,7 +26,8 @@ namespace dg {
  * the quadrature in that dimension must include the boundary (e.g.
  * Gauss-Lobatto).
  */
-KOKKOS_FUNCTION inline size_t volume_point_on_face(const Index<3>& extents,
+template <typename Extents>
+KOKKOS_FUNCTION inline size_t volume_point_on_face(const Extents& extents,
                                                    const size_t dimension,
                                                    const bool upper,
                                                    const size_t face_point) {
@@ -75,5 +76,28 @@ void lift_flux_on_device(
     const Kokkos::View<const double**, Kokkos::LayoutStride>&
         magnitude_of_normal,
     const Kokkos::View<const bool*>& elements = {});
+
+/*!
+ * \brief Lift the boundary corrections on the faces in `direction` of the
+ * elements of a patch with several meshes into their time derivatives, as
+ * the other overload does for one mesh (a prototype).
+ *
+ * \details The time derivatives `dt_vars` are one batch of the grid points of
+ * all elements (one "element"): element `e` has the `extents(e)` and its
+ * first grid point at `offsets(e)`. The faces are padded to the most points
+ * of a face (only the first points of each element's face are lifted), and
+ * `factors(e)` is `lift_flux_factor()` of each element's mesh.
+ */
+void lift_flux_on_device(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& dt_vars,
+    size_t first_dt_component,
+    const Kokkos::View<const Kokkos::Array<size_t, 3>*>& extents,
+    const Kokkos::View<const size_t*>& offsets,
+    const Kokkos::View<const double*>& factors, const Direction<3>& direction,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>&
+        boundary_corrections,
+    const Kokkos::View<const double**, Kokkos::LayoutStride>&
+        magnitude_of_normal);
 }  // namespace dg
 #endif  // SPECTRE_KOKKOS

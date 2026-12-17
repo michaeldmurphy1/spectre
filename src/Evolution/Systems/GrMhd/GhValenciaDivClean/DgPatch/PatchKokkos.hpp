@@ -497,6 +497,9 @@ class Patch {
   std::vector<PatchVariables<subcell::evolved_tags_on_device>> corrections_{};
   // (of the elements of each mesh)
   std::vector<std::vector<Kokkos::View<bool*>>> use_hydro_speeds_{};
+  // With several meshes, for each face direction the lifting factor of each
+  // element's mesh (see `dg::lift_flux_factor`)
+  std::vector<Kokkos::View<double*>> lift_factors_{};
   // For each face direction, the faces whose boundary terms are computed at
   // the points of the faces: those with neighbors at the same points, with
   // FD or non-conforming neighbors, and the exchanged faces whose data isn't

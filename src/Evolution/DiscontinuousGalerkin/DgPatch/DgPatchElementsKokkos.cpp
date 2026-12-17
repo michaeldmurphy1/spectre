@@ -82,7 +82,7 @@ DgPatchElements::DgPatchElements(
     : evolution::patches::PatchElements(
           exec, domain, patch_table, patch, initial_refinement_levels,
           evolution::patches::Method::DiscontinuousGalerkin),
-      meshes_(slot_meshes()),
+      meshes_(exec, slot_meshes()),
       face_directions_(dg_patch::face_directions(
           has_several_meshes() ? slot_meshes().front() : dg_mesh())) {
   const size_t number_of_elements = this->number_of_elements();

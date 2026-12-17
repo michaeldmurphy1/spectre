@@ -98,7 +98,9 @@ void package_data_on_faces_on_device(
  * points, as computed by the neighbors (i.e. with their normals pointing out
  * of them). The `boundary_corrections` hold the corrections of the evolved
  * variables. If `elements` isn't empty, only the elements with `elements(e)`
- * true are computed. Enqueued on `exec`.
+ * true are computed, and if `points_of_elements` isn't empty, only the first
+ * `points_of_elements(e)` points of each element (e.g. of faces padded to more
+ * points, see `evolution::dg::dg_patch::PatchMeshes`). Enqueued on `exec`.
  */
 void boundary_terms_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
@@ -106,6 +108,7 @@ void boundary_terms_on_device(
         boundary_corrections,
     const PatchVariables<packaged_data_tags>& interior_packaged_data,
     const PatchVariables<packaged_data_tags>& exterior_packaged_data,
-    const Kokkos::View<const bool*>& elements = {});
+    const Kokkos::View<const bool*>& elements = {},
+    const Kokkos::View<const size_t*>& points_of_elements = {});
 }  // namespace grmhd::GhValenciaDivClean
 #endif  // SPECTRE_KOKKOS

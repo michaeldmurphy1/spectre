@@ -360,6 +360,18 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                 number_of_elements);
     corrections_.emplace_back(exec, number_of_face_points, number_of_elements);
     use_hydro_speeds_.emplace_back(meshes.number_of_meshes());
+    if (patch_elements_.has_several_meshes()) {
+      auto& factors = lift_factors_.emplace_back(
+          Kokkos::view_alloc(exec, "DG patch lift factors"),
+          number_of_elements);
+      const auto host_factors = Kokkos::create_mirror_view(factors);
+      for (size_t slot = 0; slot < number_of_elements; ++slot) {
+        host_factors(slot) = ::dg::lift_flux_factor(meshes.slot_mesh(slot),
+                                                    face_directions[face]);
+      }
+      Kokkos::deep_copy(exec, factors, host_factors);
+      exec.fence("DG patch lift factors");
+    }
     const auto& in_direction =
         patch_elements_.nonconforming_and_fd_faces_in_direction(face);
     // The faces whose boundary terms are computed at the points of the faces
@@ -1046,20 +1058,16 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     // The neighbors' data of the faces exchanged in device memory
     face_exchange_.gather(exec, exterior_data_[face].view(), face,
                           device_notices_);
-    // For the elements of each mesh, on their face points (the faces of
-    // patches with several meshes are padded, see
-    // `evolution::dg::dg_patch::PatchMeshes`)
+    // On the points of each element's face (the faces of patches with
+    // several meshes are padded, see `evolution::dg::dg_patch::PatchMeshes`)
     const size_t dimension = face_directions[face].dimension();
-    for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
-      const size_t first = meshes.first_slot(m);
-      auto corrections = meshes.face_segment(corrections_[face], dimension, m);
-      boundary_terms_on_device(
-          exec, make_not_null(&corrections),
-          meshes.face_segment(packaged_data_[face], dimension, m),
-          meshes.face_segment(exterior_data_[face], dimension, m),
-          Kokkos::subview(boundary_terms_at_face_points_[face],
-                          std::pair{first, first + meshes.number_of_slots(m)}));
-    }
+    boundary_terms_on_device(
+        exec, make_not_null(&corrections_[face]), packaged_data_[face],
+        exterior_data_[face], boundary_terms_at_face_points_[face],
+        meshes.has_several_meshes()
+            ? Kokkos::View<const size_t*>{meshes.device_tables()
+                                              .face_points[dimension]}
+            : Kokkos::View<const size_t*>{});
     // The faces with several mortars sum the corrections of their mortars
     if (multi_mortar_slots_[face].extent(0) > 0) {
       evolution::dg::dg_patch::zero_device_elements(
@@ -1115,13 +1123,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                                packaged_data_[face], exterior_data_[face],
                                boundary_faces_.mask(face));
     }
-    for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
+    if (meshes.has_several_meshes()) {
       ::dg::lift_flux_on_device(
-          exec, meshes.segment(dt_variables.view(), m), 0, meshes.mesh(m),
-          face_directions[face],
-          meshes.face_segment(corrections_[face].view(), dimension, m),
+          exec, dt_variables.view(), 0, meshes.device_tables().extents,
+          meshes.device_tables().offsets, lift_factors_[face],
+          face_directions[face], corrections_[face].view(),
           get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
-              meshes.face_segment(normals_[face], dimension, m))));
+              normals_[face])));
+    } else {
+      ::dg::lift_flux_on_device(
+          exec, dt_variables.view(), 0, meshes.mesh(0), face_directions[face],
+          corrections_[face].view(),
+          get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
+              normals_[face])));
     }
   }
   // The corrections of the boundary conditions at the points of the faces on

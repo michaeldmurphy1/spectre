@@ -42,8 +42,22 @@ class PatchMeshes {
 
   PatchMeshes() = default;
   /// The meshes of the elements in slot order, those of each mesh
-  /// consecutive
+  /// consecutive. With `exec`, also the tables of the elements on the
+  /// device (see `device_tables()`).
   explicit PatchMeshes(const std::vector<Mesh<3>>& slot_meshes);
+  PatchMeshes(const Kokkos::DefaultExecutionSpace& exec,
+              const std::vector<Mesh<3>>& slot_meshes);
+
+  /// The elements on the device, for kernels on elements of several meshes:
+  /// the first grid point of each slot among all grid points (and the number
+  /// of all grid points at the end), the extents of each slot's mesh, and
+  /// the points of each slot's faces in each dimension
+  struct DeviceTables {
+    Kokkos::View<const size_t*> offsets{};
+    Kokkos::View<const Kokkos::Array<size_t, 3>*> extents{};
+    Kokkos::Array<Kokkos::View<const size_t*>, 3> face_points{};
+  };
+  const DeviceTables& device_tables() const { return device_tables_; }
 
   size_t number_of_elements() const { return mesh_of_slot_.size(); }
   size_t number_of_meshes() const { return meshes_.size(); }
@@ -125,6 +139,7 @@ class PatchMeshes {
   std::vector<size_t> offsets_{};
   size_t number_of_points_ = 0;
   std::array<size_t, 3> face_points_{};
+  DeviceTables device_tables_{};
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

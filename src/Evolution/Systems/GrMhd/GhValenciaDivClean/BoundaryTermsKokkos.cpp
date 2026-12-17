@@ -445,7 +445,8 @@ void boundary_terms_on_device(
         boundary_corrections,
     const PatchVariables<packaged_data_tags>& interior_packaged_data,
     const PatchVariables<packaged_data_tags>& exterior_packaged_data,
-    const Kokkos::View<const bool*>& elements) {
+    const Kokkos::View<const bool*>& elements,
+    const Kokkos::View<const size_t*>& points_of_elements) {
   const size_t number_of_points =
       interior_packaged_data.number_of_grid_points();
   const size_t number_of_elements = interior_packaged_data.number_of_elements();
@@ -457,6 +458,10 @@ void boundary_terms_on_device(
       "The packaged data and the boundary corrections must have the same "
       "number of points and elements");
   const bool all_elements = elements.extent(0) == 0;
+  const bool all_points = points_of_elements.extent(0) == 0;
+  ASSERT(all_points or points_of_elements.extent(0) == number_of_elements,
+         "Got the points of " << points_of_elements.extent(0)
+                              << " elements instead of " << number_of_elements);
   using gh_evolved_tags = subcell::gh_tags_on_device;
   using hll_evolved_tags = ValenciaDivClean::subcell::evolved_tags_on_device;
   const auto gh_interior =
@@ -498,7 +503,8 @@ void boundary_terms_on_device(
       "GhValenciaDivClean::boundary_terms_on_device::gh",
       policy(exec, number_of_points, number_of_elements),
       KOKKOS_LAMBDA(const size_t f, const size_t e) {
-        if (not all_elements and not elements(e)) {
+        if ((not all_elements and not elements(e)) or
+            (not all_points and f >= points_of_elements(e))) {
           return;
         }
         const double weight_spacetime_metric_int =
@@ -559,7 +565,8 @@ void boundary_terms_on_device(
       "GhValenciaDivClean::boundary_terms_on_device::grmhd",
       policy(exec, number_of_points, number_of_elements),
       KOKKOS_LAMBDA(const size_t f, const size_t e) {
-        if (not all_elements and not elements(e)) {
+        if ((not all_elements and not elements(e)) or
+            (not all_points and f >= points_of_elements(e))) {
           return;
         }
         auto corrections = at_index(hll_evolved_tags{}, hll_corrections, f, e);

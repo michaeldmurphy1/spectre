@@ -41,6 +41,52 @@ PatchMeshes::PatchMeshes(const std::vector<Mesh<3>>& slot_meshes) {
   first_slots_.push_back(slot_meshes.size());
 }
 
+PatchMeshes::PatchMeshes(const Kokkos::DefaultExecutionSpace& exec,
+                         const std::vector<Mesh<3>>& slot_meshes)
+    : PatchMeshes(slot_meshes) {
+  const size_t number_of_elements = slot_meshes.size();
+  const Kokkos::View<size_t*> offsets{
+      Kokkos::view_alloc(exec, "PatchMeshes offsets"), number_of_elements + 1};
+  const Kokkos::View<Kokkos::Array<size_t, 3>*> extents{
+      Kokkos::view_alloc(exec, "PatchMeshes extents"), number_of_elements};
+  Kokkos::Array<Kokkos::View<size_t*>, 3> device_face_points{};
+  for (size_t d = 0; d < 3; ++d) {
+    device_face_points[d] = Kokkos::View<size_t*>{
+        Kokkos::view_alloc(exec, "PatchMeshes face points"),
+        number_of_elements};
+  }
+  const auto host_offsets = Kokkos::create_mirror_view(offsets);
+  const auto host_extents = Kokkos::create_mirror_view(extents);
+  std::array<decltype(Kokkos::create_mirror_view(device_face_points[0])), 3>
+      host_face_points{};
+  for (size_t d = 0; d < 3; ++d) {
+    gsl::at(host_face_points, d) =
+        Kokkos::create_mirror_view(device_face_points[d]);
+  }
+  for (size_t slot = 0; slot <= number_of_elements; ++slot) {
+    host_offsets(slot) = offsets_[slot];
+  }
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    for (size_t d = 0; d < 3; ++d) {
+      host_extents(slot)[d] = slot_meshes[slot].extents(d);
+      gsl::at(host_face_points, d)(slot) = face_points(d, slot);
+    }
+  }
+  Kokkos::deep_copy(exec, offsets, host_offsets);
+  Kokkos::deep_copy(exec, extents, host_extents);
+  for (size_t d = 0; d < 3; ++d) {
+    Kokkos::deep_copy(exec, device_face_points[d],
+                      gsl::at(host_face_points, d));
+  }
+  device_tables_.offsets = offsets;
+  device_tables_.extents = extents;
+  for (size_t d = 0; d < 3; ++d) {
+    device_tables_.face_points[d] = device_face_points[d];
+  }
+  // The host mirrors are freed when this returns
+  exec.fence("PatchMeshes");
+}
+
 const Mesh<3>& PatchMeshes::mesh(const size_t mesh_index) const {
   ASSERT(mesh_index < meshes_.size(), "Mesh " << mesh_index
                                               << " is out of range; there are "

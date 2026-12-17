@@ -35,9 +35,10 @@ Kokkos::pair<size_t, size_t> components_of(tmpl::list<Tags...> /*meta*/) {
 }
 }  // namespace
 
-Geometry::Geometry(const Kokkos::DefaultExecutionSpace& exec,
-                   const std::vector<ElementMap<3, Frame::Grid>>& element_maps,
-                   const Mesh<3>& mesh)
+Geometry::Geometry(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::span<const ElementMap<3, Frame::Grid>> element_maps,
+    const Mesh<3>& mesh)
     : mesh_(mesh),
       divergence_(mesh,
                   divergence_components<
@@ -45,7 +46,8 @@ Geometry::Geometry(const Kokkos::DefaultExecutionSpace& exec,
   const size_t number_of_points = mesh.number_of_grid_points();
   const size_t number_of_elements = element_maps.size();
   // As the compute tags of an element on the host
-  ElementMajorPatchVariables<::domain::logical_to_grid_geometry_tags<3>, Kokkos::HostSpace>
+  const ElementMajorPatchVariables<::domain::logical_to_grid_geometry_tags<3>,
+                                   Kokkos::HostSpace>
       host_logical_to_grid{number_of_points, number_of_elements};
   const auto logical_coordinates = ::logical_coordinates(mesh);
   for (size_t slot = 0; slot < number_of_elements; ++slot) {

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -156,11 +157,13 @@ size_t DeviceFaceExchange::write(const Kokkos::DefaultExecutionSpace& exec,
     const ConstView& source = batches[write.source];
     const auto faces = write.faces;
     const auto elements = write.elements;
+    // The faces of patches with several meshes are padded (see
+    // `PatchMeshes`), possibly to more points than the largest mortar
+    const size_t points = std::min(source.extent(0), points_per_face_);
     Kokkos::parallel_for(
         "evolution::dg::dg_patch::DeviceFaceExchange::write",
         Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
-            exec, {0, 0, 0},
-            {source.extent(0), outbox.extent(1), faces.extent(0)}),
+            exec, {0, 0, 0}, {points, outbox.extent(1), faces.extent(0)}),
         KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t j) {
           outbox(f, c, faces(j)) = source(f, c, elements(j));
         });
@@ -186,12 +189,15 @@ void DeviceFaceExchange::build_gathers(
     }
     return it->second;
   };
-  // The faces of each (neighbor patch, destination)
-  std::vector<std::pair<std::pair<size_t, size_t>, std::vector<size_t>>>
+  // The faces of each (neighbor patch, destination, number of points on the
+  // mortar)
+  std::vector<
+      std::pair<std::tuple<size_t, size_t, size_t>, std::vector<size_t>>>
       groups{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     const auto key =
-        std::pair{exchanged_faces_[k].neighbor_patch, destinations_[k].first};
+        std::tuple{exchanged_faces_[k].neighbor_patch, destinations_[k].first,
+                   exchanged_faces_[k].neighbor_points.size()};
     const auto group = std::ranges::find_if(
         groups, [&key](const auto& entry) { return entry.first == key; });
     if (group == groups.end()) {
@@ -206,9 +212,9 @@ void DeviceFaceExchange::build_gathers(
     // Both outboxes of the neighbor patch share the buffers
     const auto& first = exchanged_faces_[faces.front()];
     Gather gather{
-        .neighbor_patch = key.first,
-        .destination = key.second,
-        .buffers = outbox(key.first,
+        .neighbor_patch = std::get<0>(key),
+        .destination = std::get<1>(key),
+        .buffers = outbox(std::get<0>(key),
                           neighbor_block(first, face_ids_[faces.front()]).first)
                        .buffers,
         .points_per_face = 0,

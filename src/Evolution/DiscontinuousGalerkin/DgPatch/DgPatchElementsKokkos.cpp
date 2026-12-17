@@ -82,10 +82,26 @@ DgPatchElements::DgPatchElements(
     : evolution::patches::PatchElements(
           exec, domain, patch_table, patch, initial_refinement_levels,
           evolution::patches::Method::DiscontinuousGalerkin),
-      geometry_(exec, element_maps(), dg_mesh()),
-      face_directions_(dg_patch::face_directions(dg_mesh())) {
-  const Mesh<3>& mesh = dg_mesh();
+      meshes_(slot_meshes()),
+      face_directions_(dg_patch::face_directions(
+          has_several_meshes() ? slot_meshes().front() : dg_mesh())) {
   const size_t number_of_elements = this->number_of_elements();
+  // The geometry of the elements of each mesh
+  for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
+    if (dg_patch::face_directions(meshes_.mesh(m)) != face_directions_) {
+      ERROR("The meshes " << meshes_.mesh(0) << " and " << meshes_.mesh(m)
+                          << " of the elements of patch " << patch
+                          << " have faces in different directions.");
+    }
+    geometries_.emplace_back(
+        exec,
+        gsl::span<const ElementMap<3, Frame::Grid>>{element_maps()}.subspan(
+            meshes_.first_slot(m), meshes_.number_of_slots(m)),
+        meshes_.mesh(m));
+  }
+  if (meshes_.number_of_meshes() == 0) {
+    geometries_.emplace_back(exec, element_maps(), dg_mesh());
+  }
   const auto face_index = [this](const Direction<3>& direction) {
     const auto it = alg::find(face_directions_, direction);
     return it == face_directions_.end() ? face_directions_.size()
@@ -94,8 +110,11 @@ DgPatchElements::DgPatchElements(
   };
   for (size_t face = 0; face < face_directions_.size(); ++face) {
     const Direction<3>& direction = face_directions_[face];
-    const Mesh<2> face_mesh = mesh.slice_away(direction.dimension());
-    const size_t number_of_face_points = face_mesh.number_of_grid_points();
+    // Padded to the largest face in the direction's dimension
+    const size_t number_of_face_points =
+        meshes_.number_of_elements() == 0
+            ? 0
+            : meshes_.face_points(direction.dimension());
     GatheredFaces gathered_faces{};
     gathered_faces.neighbor_slot = Kokkos::View<int*>{
         Kokkos::view_alloc(exec, "DgPatchElements neighbor slot"),
@@ -117,8 +136,12 @@ DgPatchElements::DgPatchElements(
         Kokkos::create_mirror_view(gathered_faces.neighbor_point);
     const auto host_is_gathered =
         Kokkos::create_mirror_view(gathered_faces.is_gathered);
+    Kokkos::deep_copy(host_point, 0);
     for (size_t slot = 0; slot < number_of_elements; ++slot) {
       const Element<3>& element = elements()[slot];
+      const Mesh<3>& mesh = meshes_.slot_mesh(slot);
+      const size_t slot_face_points =
+          meshes_.face_points(direction.dimension(), slot);
       host_slot(slot) = -1;
       host_face(slot) = 0;
       host_is_gathered(slot) = false;
@@ -154,8 +177,8 @@ DgPatchElements::DgPatchElements(
             neighbors.orientation(neighbor_id);
         const Direction<3> neighbor_direction =
             orientation(direction).opposite();
-        const Mesh<3>& neighbor_mesh =
-            patch_table.dg_mesh(neighbor_location.patch);
+        const Mesh<3>& neighbor_mesh = patch_table.dg_mesh(
+            neighbor_location.patch, neighbor_location.slot);
         if (not alg::found(dg_patch::face_directions(neighbor_mesh),
                            neighbor_direction)) {
           return std::nullopt;
@@ -283,7 +306,8 @@ DgPatchElements::DgPatchElements(
       const OrientationMap<3>& neighbor_orientation =
           neighbor.neighbors().at(neighbor_direction).orientation(element.id());
       const Mesh<2> neighbor_face_mesh =
-          mesh.slice_away(neighbor_direction.dimension());
+          meshes_.slot_mesh(neighbor_slot)
+              .slice_away(neighbor_direction.dimension());
       DataVector neighbor_points{neighbor_face_mesh.number_of_grid_points()};
       for (size_t i = 0; i < neighbor_points.size(); ++i) {
         neighbor_points[i] = static_cast<double>(i);
@@ -291,14 +315,14 @@ DgPatchElements::DgPatchElements(
       const DataVector oriented_points = orient_variables_on_slice(
           neighbor_points, neighbor_face_mesh.extents(),
           neighbor_direction.dimension(), neighbor_orientation);
-      ASSERT(oriented_points.size() == number_of_face_points,
+      ASSERT(oriented_points.size() == slot_face_points,
              "The oriented face of the neighbor has " << oriented_points.size()
                                                       << " points instead of "
-                                                      << number_of_face_points);
+                                                      << slot_face_points);
       host_slot(slot) = static_cast<int>(neighbor_slot);
       host_face(slot) = face_index(neighbor_direction);
       host_is_gathered(slot) = true;
-      for (size_t f = 0; f < number_of_face_points; ++f) {
+      for (size_t f = 0; f < slot_face_points; ++f) {
         host_point(f, slot) =
             static_cast<size_t>(std::lround(oriented_points[f]));
       }
@@ -342,7 +366,30 @@ DgPatchElements::DgPatchElements(
   by_direction(make_not_null(&nonconforming_and_fd_faces_in_direction_),
                nonconforming_and_fd_faces_);
   by_direction(make_not_null(&boundary_faces_in_direction_), boundary_faces_);
+  if (has_several_meshes() and
+      not(nonconforming_and_fd_faces_.empty() and boundary_faces_.empty())) {
+    ERROR("Patch " << patch
+                   << " has elements of different meshes and faces with FD or "
+                      "non-conforming neighbors or on external boundaries, "
+                      "which patches with several meshes don't support yet.");
+  }
   update_geometry(exec, time, functions_of_time);
+}
+
+const Geometry& DgPatchElements::geometry() const {
+  if (has_several_meshes()) {
+    ERROR("Patch " << patch()
+                   << " has elements of different meshes, whose geometry is "
+                      "that of each mesh (see `geometry(mesh_index)`).");
+  }
+  return geometries_.front();
+}
+
+const Geometry& DgPatchElements::geometry(const size_t mesh_index) const {
+  ASSERT(mesh_index < geometries_.size(),
+         "Mesh " << mesh_index << " is out of range; there are "
+                 << geometries_.size() << " meshes.");
+  return geometries_[mesh_index];
 }
 
 void scatter_elements(
@@ -375,14 +422,26 @@ void DgPatchElements::update_geometry(
   region.emplace("dg_patch::DgPatchElements::update_device_maps");
   update_device_maps(exec, time, functions_of_time);
   region.emplace("dg_patch::Geometry::update");
-  geometry_.update(exec, device_maps(), mesh_is_moving());
+  if (not has_several_meshes()) {
+    geometries_.front().update(exec, device_maps(), mesh_is_moving());
+    return;
+  }
+  for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
+    const size_t first = meshes_.first_slot(m);
+    geometries_[m].update(
+        exec,
+        Kokkos::subview(device_maps(),
+                        std::pair{first, first + meshes_.number_of_slots(m)}),
+        mesh_is_moving());
+  }
 }
 
 auto DgPatchElements::host_inertial_geometry(
     const size_t slot, const double time,
     const ::domain::FunctionsOfTimeMap& functions_of_time) const
     -> HostGeometry {
-  return host_inertial_geometry(slot, time, functions_of_time, dg_mesh());
+  return host_inertial_geometry(slot, time, functions_of_time,
+                                slot_meshes()[slot]);
 }
 
 auto DgPatchElements::host_inertial_geometry(
@@ -473,7 +532,7 @@ void gather_device_elements(
     const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
     const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots) {
-  ASSERT(destination.extent(0) == source.extent(0) and
+  ASSERT(destination.extent(0) <= source.extent(0) and
              destination.extent(1) == source.extent(1) and
              destination.extent(2) == slots.extent(0),
          "The destination doesn't fit the slots of the source");
@@ -493,7 +552,7 @@ void scatter_device_elements(
     const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
     const Kokkos::View<const double***, Kokkos::LayoutStride>& source,
     const Kokkos::View<const size_t*>& slots, const bool add) {
-  ASSERT(destination.extent(0) == source.extent(0) and
+  ASSERT(source.extent(0) <= destination.extent(0) and
              destination.extent(1) == source.extent(1) and
              source.extent(2) == slots.extent(0),
          "The source doesn't fit the slots of the destination");

@@ -16,6 +16,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/PatchMeshesKokkos.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
@@ -56,7 +57,9 @@ std::vector<Direction<3>> face_directions(const Mesh<3>& mesh);
  * `neighbor_face(e)` is the index of the neighbor's face (in
  * `DgPatchElements::face_directions()`), and `neighbor_point(f, e)` the
  * neighbor's face point at the face point `f`, accounting for the
- * orientation of the neighbor.
+ * orientation of the neighbor. In a patch with several meshes, the faces are
+ * padded to the most points of a face in their dimension (see
+ * `PatchMeshes`), and `neighbor_point` of the padding is zero.
  */
 struct GatheredFaces {
   Kokkos::View<int*> neighbor_slot{};
@@ -90,7 +93,9 @@ void scatter_elements(
 /// Copy the elements `slots` of the batch `source` into the batch
 /// `destination`, whose element `k` is the element `slots(k)` of the
 /// `source`, and the reverse, between batches in device memory. With `add`,
-/// the scatter adds the `source` to the `destination`.
+/// the scatter adds the `source` to the `destination`. The batch of the
+/// elements `slots` may have fewer points than the other (e.g. faces padded
+/// to more points, see `PatchMeshes`): those are its elements' first points.
 void gather_device_elements(
     const Kokkos::DefaultExecutionSpace& exec,
     const Kokkos::View<double***, Kokkos::LayoutStride>& destination,
@@ -129,7 +134,8 @@ std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
  * `evolution::patches::PatchElements`), their geometry at the DG grid points,
  * and their faces.
  *
- * \details All elements have the same DG mesh, so the same
+ * \details The elements have the same DG mesh, or (a prototype) different
+ * meshes with the same bases and quadratures (see `meshes()`), so the same
  * `face_directions()`. Each face is one of:
  * - a face with a single conforming neighbor in the patch, without projection
  *   onto the mortar: the exterior data is gathered from the neighbor's
@@ -164,8 +170,16 @@ class DgPatchElements : public evolution::patches::PatchElements {
       const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
       double time, const ::domain::FunctionsOfTimeMap& functions_of_time);
 
-  /// The geometry of the elements at the last `update_geometry()`
-  const Geometry& geometry() const { return geometry_; }
+  /// The meshes of the elements and the layout of their data
+  const PatchMeshes& meshes() const { return meshes_; }
+
+  /// The geometry of the elements at the last `update_geometry()` (an ERROR
+  /// for a patch with several meshes)
+  const Geometry& geometry() const;
+
+  /// The geometry of the elements of the mesh `mesh_index` (see `meshes()`)
+  /// at the last `update_geometry()`
+  const Geometry& geometry(size_t mesh_index) const;
 
   /// Update the geometry to the `time` (see `Geometry::update()`). The maps
   /// are copied to the device asynchronously, so the previous call's copy
@@ -286,7 +300,9 @@ class DgPatchElements : public evolution::patches::PatchElements {
       size_t face) const;
 
  private:
-  Geometry geometry_{};
+  PatchMeshes meshes_{};
+  // The geometry of the elements of each mesh
+  std::vector<Geometry> geometries_{};
   std::vector<Direction<3>> face_directions_{};
   std::vector<GatheredFaces> gathered_faces_{};
   std::vector<std::pair<size_t, size_t>> nonconforming_and_fd_faces_{};

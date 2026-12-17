@@ -13,6 +13,7 @@
 #include "Domain/InertialGeometryKokkos.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -60,7 +61,7 @@ class Geometry {
   /// The geometry of the elements with the `element_maps` (in slot order) and
   /// the `mesh`, allocated on `exec`
   Geometry(const Kokkos::DefaultExecutionSpace& exec,
-           const std::vector<ElementMap<3, Frame::Grid>>& element_maps,
+           gsl::span<const ElementMap<3, Frame::Grid>> element_maps,
            const Mesh<3>& mesh);
 
   /// Enqueue mapping the geometry to the inertial frame with the

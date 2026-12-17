@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -206,16 +207,17 @@ element_filters(const db::DataBox<DbTagsList>& box,
   std::vector<std::unique_ptr<
       Filters::Filter<3, typename System::variables_tag::tags_list>>>
       result{};
-  for (const auto& element_id : patch_table.element_ids(patch)) {
+  const auto& element_ids = patch_table.element_ids(patch);
+  for (size_t slot = 0; slot < element_ids.size(); ++slot) {
     evolution::dg::Initialization::
         SpectralFilters<3, typename System::variables_tag::tags_list>::apply(
             make_not_null(&result.emplace_back()),
             db::get<Filters::Tags::SpectralFilters<
                 3, typename System::variables_tag::tags_list>>(box),
             domain::create_initial_element(
-                element_id, domain.blocks(),
+                element_ids[slot], domain.blocks(),
                 db::get<domain::Tags::InitialRefinementLevels<3>>(box)),
-            patch_table.dg_mesh(patch));
+            patch_table.dg_mesh(patch, slot));
   }
   return result;
 }
@@ -438,8 +440,26 @@ void print_patch(const evolution::patches::PatchTable<3>& patch_table,
                  const int array_index) {
   using Kind = evolution::patches::PatchTable<3>::Kind;
   const auto patch = static_cast<size_t>(array_index);
-  const Kind kind{patch_table.method(patch), patch_table.dg_mesh(patch)};
   const size_t number_of_elements = patch_table.element_ids(patch).size();
+  if (patch_table.has_several_meshes(patch)) {
+    size_t points = 0;
+    std::vector<Mesh<3>> meshes{};
+    for (size_t slot = 0; slot < number_of_elements; ++slot) {
+      const Mesh<3>& mesh = patch_table.dg_mesh(patch, slot);
+      points += mesh.number_of_grid_points();
+      if (meshes.empty() or meshes.back() != mesh) {
+        meshes.push_back(mesh);
+      }
+    }
+    Parallel::printf(
+        "Patch %zu: %s, %zu DG meshes, %zu elements, %zu points, partition "
+        "%zu, proc %zu, node %zu\n",
+        patch, get_output(patch_table.method(patch)), meshes.size(),
+        number_of_elements, points, patch_table.partition(patch),
+        Parallel::my_proc<size_t>(cache), Parallel::my_node<size_t>(cache));
+    return;
+  }
+  const Kind kind{patch_table.method(patch), patch_table.dg_mesh(patch)};
   const auto& extents = kind.dg_mesh.extents();
 #ifdef __linux__
   const long thread = static_cast<long>(gettid());
@@ -1032,7 +1052,6 @@ struct InitializePatch {
             const auto& initial_table =
                 db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(
                     box);
-            const Mesh<3>& dg_mesh = patch_elements.dg_mesh();
             const size_t number_of_elements =
                 patch_elements.number_of_elements();
             // The slots of the elements that start from the initial data on
@@ -1050,6 +1069,29 @@ struct InitializePatch {
             }
             std::vector<Variables<initial_data_tags>> initial_data(
                 number_of_elements);
+            if (patch_elements.has_several_meshes()) {
+              // The initial data on the grid of each mesh (patches with
+              // several meshes have only elements that start on DG)
+              if (not fd_slots.empty()) {
+                ERROR(
+                    "Patches with several meshes don't support elements "
+                    "that start on the FD grid.");
+              }
+              const auto& meshes = patch_elements.meshes();
+              for (size_t m = 0; m < meshes.number_of_meshes(); ++m) {
+                std::vector<size_t> slots(meshes.number_of_slots(m));
+                std::iota(slots.begin(), slots.end(), meshes.first_slot(m));
+                auto data = detail::initial_data_on_grid(
+                    box, cache, patch_elements,
+                    detail::initial_data_grid(patch, time, functions_of_time,
+                                              meshes.mesh(m), slots));
+                for (size_t i = 0; i < slots.size(); ++i) {
+                  initial_data[slots[i]] = std::move(data[i]);
+                }
+              }
+              return patch.initial_state(exec, initial_data);
+            }
+            const Mesh<3>& dg_mesh = patch_elements.dg_mesh();
             auto dg_data = detail::initial_data_on_grid(
                 box, cache, patch_elements,
                 detail::initial_data_grid(patch, time, functions_of_time,

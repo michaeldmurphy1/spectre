@@ -76,11 +76,12 @@ class PatchBase {
   FdPatchElements& patch_elements() { return patch_elements_; }
   /// @}
 
-  /// The number of grid points of the variables of each element for events
+  /// The number of grid points of the variables of all elements for events
   /// (those of `element_variables_without_values()`): the cells of the FD
-  /// mesh
+  /// meshes
   size_t element_variables_points() const {
-    return patch_elements_.subcell_mesh().number_of_grid_points();
+    return patch_elements_.subcell_mesh().number_of_grid_points() *
+           patch_elements_.number_of_elements();
   }
 
   /// Host variables of each element with the right size but no meaningful

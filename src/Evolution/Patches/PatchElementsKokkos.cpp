@@ -46,14 +46,29 @@ void gather_maps(
 }
 }  // namespace
 
+const Mesh<3>& PatchElements::dg_mesh() const {
+  if (has_several_meshes_) {
+    ERROR("The elements of patch " << patch_
+                                   << " have different DG meshes, so the "
+                                      "patch has no DG mesh.");
+  }
+  return dg_mesh_;
+}
+
 PatchElements::PatchElements(
     const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
     const PatchTable<3>& patch_table, const size_t patch,
     const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
     const Method method)
     : patch_(patch),
-      dg_mesh_(patch_table.dg_mesh(patch)),
+      dg_mesh_(patch_table.has_several_meshes(patch)
+                   ? patch_table.dg_mesh(patch, 0)
+                   : patch_table.dg_mesh(patch)),
+      has_several_meshes_(patch_table.has_several_meshes(patch)),
       element_ids_(patch_table.element_ids(patch)) {
+  for (size_t slot = 0; slot < element_ids_.size(); ++slot) {
+    slot_meshes_.push_back(patch_table.dg_mesh(patch, slot));
+  }
   if (patch_table.method(patch) != method) {
     ERROR("Patch " << patch << " is evolved with " << patch_table.method(patch)
                    << ", but its elements are set "
@@ -205,7 +220,7 @@ std::string PatchElements::element_description(const size_t slot) const {
 }
 
 TimeSteppers::DeviceHistory<> PatchElements::initial_history(
-    const TimeStepper& time_stepper, const size_t number_of_values) const {
+    const TimeStepper& time_stepper, const size_t number_of_values) {
   // The order that needs no past steps, as
   // `Initialization::TimeStepperHistory`
   const size_t starting_order =

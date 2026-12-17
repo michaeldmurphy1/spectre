@@ -297,9 +297,11 @@ class Patch {
                         const TimeDelta& time_step);
   /// @}
 
-  /// The number of grid points of the variables of each element for events
+  /// The number of grid points of the variables of all elements for events
   /// (those of `element_variables_without_values()`): the DG grid points
-  size_t element_variables_points() const { return number_of_grid_points(); }
+  size_t element_variables_points() const {
+    return patch_elements_.meshes().number_of_points();
+  }
 
   /// @{
   /// The variables of each element for events: without values (with the right
@@ -346,7 +348,7 @@ class Patch {
     auto element_box = evolution::dg::dg_patch::make_element_box<
         Metavariables, patches::element_variables_tags,
         patches::element_box_compute_tags>(
-        cache, element, patch_elements_.dg_mesh(),
+        cache, element, patch_elements_.slot_meshes()[slot],
         ElementMap<3, Frame::Grid>{element.id(),
                                    domain.blocks()[element.id().block_id()]},
         patch_elements_.grid_to_inertial_map(slot).get_clone(), time,
@@ -421,8 +423,13 @@ class Patch {
       const Kokkos::DefaultExecutionSpace& exec,
       const EvolvedVariables& evolved_variables,
       const PrimitiveVariables& primitives);
+  // The shape of the patch's batches of volume data (see
+  // `evolution::dg::dg_patch::PatchMeshes`)
   size_t number_of_grid_points() const {
-    return patch_elements_.dg_mesh().number_of_grid_points();
+    return patch_elements_.meshes().buffer_points();
+  }
+  size_t number_of_batch_elements() const {
+    return patch_elements_.meshes().buffer_elements();
   }
   // The Jacobians for the TensorYlm filters of a moving mesh (else none)
   std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
@@ -465,6 +472,9 @@ class Patch {
   // The spectral filters of groups of elements: TensorYlm filters
   // (SphericalShell) and the others
   std::vector<evolution::dg::dg_patch::DeviceFilter> filters_{};
+  // The mesh (see `evolution::dg::dg_patch::PatchMeshes`) of the elements of
+  // each of the `filters_`, which act on that mesh's segment of the data
+  std::vector<size_t> filter_meshes_{};
   std::vector<evolution::dg::dg_patch::DeviceShellFilter> shell_filters_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
@@ -473,7 +483,8 @@ class Patch {
       gaussian_sums_{"GhValenciaDivClean DG patch damping functions"};
 
   // Scratch data
-  VolumeTermsOnDevice volume_terms_{};
+  // The volume terms of the elements of each mesh
+  std::vector<VolumeTermsOnDevice> volume_terms_{};
   // Whether the current substep completes a step, from `prepare_send()`
   bool step_complete_ = false;
   // The volume terms of the substep, computed before sending
@@ -484,7 +495,8 @@ class Patch {
   std::vector<PatchVariables<face_normal_tags>> normals_{};
   std::vector<PatchVariables<packaged_data_tags>> exterior_data_{};
   std::vector<PatchVariables<subcell::evolved_tags_on_device>> corrections_{};
-  std::vector<Kokkos::View<bool*>> use_hydro_speeds_{};
+  // (of the elements of each mesh)
+  std::vector<std::vector<Kokkos::View<bool*>>> use_hydro_speeds_{};
   // For each face direction, the faces whose boundary terms are computed at
   // the points of the faces: those with neighbors at the same points, with
   // FD or non-conforming neighbors, and the exchanged faces whose data isn't

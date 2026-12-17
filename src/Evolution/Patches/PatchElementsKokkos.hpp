@@ -85,8 +85,16 @@ class PatchElements {
   }
   /// @}
 
-  /// The DG mesh of the elements
-  const Mesh<3>& dg_mesh() const { return dg_mesh_; }
+  /// The DG mesh of the elements (an ERROR for a patch whose elements have
+  /// different meshes, see `has_several_meshes()`)
+  const Mesh<3>& dg_mesh() const;
+
+  /// Whether the elements have different DG meshes (see
+  /// `PatchTable::has_several_meshes()`)
+  bool has_several_meshes() const { return has_several_meshes_; }
+
+  /// The DG mesh of each element, in slot order
+  const std::vector<Mesh<3>>& slot_meshes() const { return slot_meshes_; }
 
   /// The map from the grid to the inertial frame of the element in `slot`
   const ::domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>&
@@ -147,12 +155,14 @@ class PatchElements {
   /// `TimeSteppers::history_values_of_batches`), empty and at the starting
   /// order of the `time_stepper`, as `Initialization::TimeStepperHistory` sets
   /// it up for an element
-  TimeSteppers::DeviceHistory<> initial_history(const TimeStepper& time_stepper,
-                                                size_t number_of_values) const;
+  static TimeSteppers::DeviceHistory<> initial_history(
+      const TimeStepper& time_stepper, size_t number_of_values);
 
  private:
   size_t patch_ = 0;
   Mesh<3> dg_mesh_{};
+  bool has_several_meshes_ = false;
+  std::vector<Mesh<3>> slot_meshes_{};
   std::vector<ElementId<3>> element_ids_{};
   std::vector<Element<3>> elements_{};
   std::vector<ElementMap<3, Frame::Grid>> element_maps_{};

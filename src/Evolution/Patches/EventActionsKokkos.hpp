@@ -89,7 +89,7 @@ void observe_time_step(const Event& event, const db::DataBox<DbTagsList>& box,
               components += Tag::type::number_of_independent_components;
             });
         derived_event->contribute(
-            element_ids.size() * patch.element_variables_points() * components,
+            patch.element_variables_points() * components,
             db::get<::Tags::TimeStep>(box), cache, element_ids.front(),
             static_cast<const ParallelComponent*>(nullptr), observation_value);
       });

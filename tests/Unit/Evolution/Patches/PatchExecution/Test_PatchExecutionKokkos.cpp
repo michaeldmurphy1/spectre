@@ -3006,25 +3006,26 @@ void meshes_experiment(const gsl::not_null<Recorder*> recorder,
       }
       Parallel::printf("meshes %s:%s\n", case_name, histogram.str());
 
-      // The per-mesh variants of a kernel `per_mesh(exec, m)`
+      // The per-mesh variants of a kernel `per_mesh(exec, m)`, which keep
+      // copies of it (it is often a temporary)
       const auto per_mesh_variants =
-          [&](const std::function<void(const Exec&, size_t)>& per_mesh) {
+          [&](const std::function<void(const Exec&, size_t)> per_mesh) {
             std::vector<Variant> variants{};
             variants.push_back(
-                {"per_mesh_seq", timed([&per_mesh, &exec, meshes]() {
+                {"per_mesh_seq", timed([per_mesh, &exec, meshes]() {
                    for (size_t m = 0; m < meshes; ++m) {
                      per_mesh(exec, m);
                    }
                  })});
             variants.push_back(
-                {"per_mesh_streams", timed([&per_mesh, &instances, meshes]() {
+                {"per_mesh_streams", timed([per_mesh, &instances, meshes]() {
                    for (size_t m = 0; m < meshes; ++m) {
                      per_mesh(instances[m % instances.size()], m);
                    }
                    fence_all(instances);
                  })});
             variants.push_back(
-                {"per_mesh_threads", [&per_mesh, &threads, meshes]() {
+                {"per_mesh_threads", [per_mesh, &threads, meshes]() {
                    return threads.run(
                        [&per_mesh, &threads, meshes](const size_t t,
                                                      const Exec& instance) {

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,11 @@
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Tags.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/MakeWithRandomValues.hpp"
+#include "NumericalAlgorithms/LinearOperators/LogicalDerivativeStagesKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
+#include "NumericalAlgorithms/Spectral/Basis.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "Parallel/Printf/Printf.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/Hydro/Tags.hpp"
@@ -141,6 +147,38 @@
 // The segment sets are uniform (`GRAPH_SEGMENTS` x `GRAPH_POINTS`) and
 // "meshes_M64". The capture and instantiation times are printed.
 //
+// Experiment "meshes" (several meshes in one patch, as p refinement makes
+// them; all of the same basis, Legendre Gauss-Lobatto, with different
+// extents): the elements of a mix, sorted by mesh, in an arena of segments
+// (one per mesh, as the segments of a flat `PatchVariables`). The kernels:
+// - "partial_derivatives": the derivatives of `MIX_COMPONENTS` components
+//   with an inverse Jacobian (as GH's), launched
+//   - "production_seq": the production `DevicePartialDerivatives` once per
+//     mesh on one stream (the reference of the check);
+//   - "variable": one launch over all elements, each team (a component of an
+//     element) reading its element's mesh from a table (the same work of a
+//     team as the production kernel's, `partial_derivatives_of_source`, but
+//     with the data indexed through the element's offset), with the scratch
+//     memory of the largest mesh for every team;
+//   - "per_mesh_seq", "per_mesh_streams", "per_mesh_threads": that kernel
+//     once per mesh, all on one stream, on `MIX_STREAMS` streams from one
+//     thread, or from a thread per mesh (up to 64, each with its stream, as
+//     one patch per mesh does today);
+//   - "variable_shared": the same, each team first copying its mesh's stages
+//     into shared memory;
+//   - "binned": one such launch per bin of meshes whose points round up to
+//     the same power of two (so each launch's scratch fits its meshes);
+//   - "variable_null": "variable" again, the noise of the comparisons;
+// - "face_slice": a copy of the face points of all components through a
+//   table of their volume points (as the patches' gathers), "per_mesh_*" or
+//   one launch ("variable", "variable_null").
+// The mixes of `MIX_ELEMENTS` elements (each extent between the two
+// `MIX_EXTENTS`): "uniform_<n>" (all n^3, n in `MIX_UNIFORM`), "random"
+// (each extent of each element random, so almost every element has its own
+// mesh, as with free p refinement), the same elements rounded up to even
+// extents ("even") or to the isotropic mesh of their largest extent ("iso"),
+// and "bimodal" (half the elements of the smallest, half of the largest mesh).
+//
 // Every configuration checks that all variants give bitwise the same results
 // (the results are set to NaN before each variant's check run). The ctest run
 // only does this on tiny sizes. The benchmarks run if the environment variable
@@ -241,6 +279,14 @@ struct Settings {
   std::vector<size_t> graph_points{size_t{1} << 16, size_t{1} << 18};
   size_t graph_repeats = 10;
   size_t graph_streams = 8;
+  // Experiment "meshes": the numbers of elements, the smallest and largest
+  // extent of the mixes, the extents of the uniform mixes, the components
+  // and the streams of the "per_mesh_streams" variant
+  std::vector<size_t> mix_elements{256, 1024, 4096};
+  std::array<size_t, 2> mix_extents{6, 12};
+  std::vector<size_t> mix_uniform_extents{6, 7, 8, 9, 10, 11, 12};
+  size_t mix_components = 50;
+  size_t mix_streams = 16;
   // 128 MiB, more than twice the L2 cache of a GH200
   size_t flush_doubles = size_t{1} << 24;
   std::string output = "patch_execution.csv";
@@ -320,6 +366,22 @@ Settings benchmark_settings() {
       number("GRAPH_REPEATS", static_cast<double>(settings.graph_repeats)));
   settings.graph_streams = static_cast<size_t>(
       number("GRAPH_STREAMS", static_cast<double>(settings.graph_streams)));
+  settings.mix_elements = numbers("MIX_ELEMENTS", settings.mix_elements);
+  const auto mix_extents = numbers(
+      "MIX_EXTENTS", {settings.mix_extents[0], settings.mix_extents[1]});
+  if (mix_extents.size() != 2 or mix_extents[0] < 2 or
+      mix_extents[1] < mix_extents[0]) {
+    ERROR(
+        "SPECTRE_PATCH_EXECUTION_MIX_EXTENTS must be two extents (at least "
+        "2, the smallest first)");
+  }
+  settings.mix_extents = {mix_extents[0], mix_extents[1]};
+  settings.mix_uniform_extents =
+      numbers("MIX_UNIFORM", settings.mix_uniform_extents);
+  settings.mix_components = static_cast<size_t>(
+      number("MIX_COMPONENTS", static_cast<double>(settings.mix_components)));
+  settings.mix_streams = static_cast<size_t>(
+      number("MIX_STREAMS", static_cast<double>(settings.mix_streams)));
   const auto lattice =
       numbers("LATTICE",
               {settings.lattice[0], settings.lattice[1], settings.lattice[2]});
@@ -360,6 +422,11 @@ Settings check_settings() {
   settings.graph_points = {301};
   settings.graph_repeats = 2;
   settings.graph_streams = 2;
+  settings.mix_elements = {7};
+  settings.mix_extents = {2, 4};
+  settings.mix_uniform_extents = {3};
+  settings.mix_components = 2;
+  settings.mix_streams = 2;
   settings.flush_doubles = 1024;
   settings.output = "";
   return settings;
@@ -2144,7 +2211,7 @@ void exchange_experiment(const gsl::not_null<Recorder*> recorder,
 // threads), as CUDA graphs (captured once, then launched with one call), or
 // as one launch per kernel over an arena (the batched ideal)
 
-#if defined(KOKKOS_ENABLE_CUDA)
+#ifdef KOKKOS_ENABLE_CUDA
 // A CUDA graph captured from launches on streams, and its executable form
 class CudaGraph {
  public:
@@ -2314,7 +2381,7 @@ void graphs_experiment(const gsl::not_null<Recorder*> recorder,
                             }
                           }
                         })});
-#if defined(KOKKOS_ENABLE_CUDA)
+#ifdef KOKKOS_ENABLE_CUDA
     // Captured once (after the warmup of the launches above, e.g. of
     // Kokkos' first-launch setup), on a stream of its own
     std::shared_ptr<CudaGraph> serial_graph{};
@@ -2425,6 +2492,732 @@ void graphs_experiment(const gsl::not_null<Recorder*> recorder,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Experiment "meshes": kernels on elements of different meshes in one patch
+
+using PartialDerivativesKokkos_detail::MeshStages;
+using DerivativeMember = PartialDerivativesKokkos_detail::Member;
+
+// The extents of each element of a mix of meshes (in any order)
+struct MeshMix {
+  std::string name;
+  std::vector<std::array<size_t, 3>> extents;
+};
+
+// The mixes of `elements` elements (see the experiment's description). The
+// random draws depend only on the number of elements, so each pass and each
+// derived mix has the same elements.
+std::vector<MeshMix> mesh_mixes(const Settings& settings,
+                                const size_t elements) {
+  const auto [lowest, highest] = settings.mix_extents;
+  std::vector<MeshMix> result{};
+  result.reserve(settings.mix_uniform_extents.size() + 4);
+  for (const size_t n : settings.mix_uniform_extents) {
+    result.push_back({"uniform_" + std::to_string(n),
+                      std::vector<std::array<size_t, 3>>(elements, {n, n, n})});
+  }
+  std::mt19937 generator{
+      static_cast<std::mt19937::result_type>(1234567 + elements)};
+  std::uniform_int_distribution<size_t> extent{lowest, highest};
+  std::vector<std::array<size_t, 3>> random(elements);
+  for (auto& element : random) {
+    element = {extent(generator), extent(generator), extent(generator)};
+  }
+  const std::string range =
+      std::to_string(lowest) + "_" + std::to_string(highest);
+  result.push_back({"random_" + range, random});
+  // Rounded up to even extents (at most `highest + 1`)
+  std::vector<std::array<size_t, 3>> even = random;
+  for (auto& element : even) {
+    for (size_t& n : element) {
+      n += n % 2;
+    }
+  }
+  result.push_back({"even_" + range, std::move(even)});
+  // Isotropic, the largest extent of each element
+  std::vector<std::array<size_t, 3>> isotropic = random;
+  for (auto& element : isotropic) {
+    const size_t n = *std::ranges::max_element(element);
+    element = {n, n, n};
+  }
+  result.push_back({"iso_" + range, std::move(isotropic)});
+  // Half the elements of the smallest and half of the largest mesh
+  std::vector<std::array<size_t, 3>> bimodal(elements);
+  for (size_t e = 0; e < elements; ++e) {
+    const size_t n = e % 2 == 0 ? lowest : highest;
+    bimodal[e] = {n, n, n};
+  }
+  result.push_back({"bimodal_" + range, std::move(bimodal)});
+  return result;
+}
+
+// A value in [-1, 1) that looks random, of the index `k`
+KOKKOS_FUNCTION double hashed_value(const size_t k) {
+  uint64_t x = (static_cast<uint64_t>(k) + 1) * 0x9E3779B97F4A7C15ULL;
+  x ^= x >> 29;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 32;
+  return static_cast<double>(x >> 11) * 0x1.0p-52 - 1.0;
+}
+
+struct FillHashed {
+  Unmanaged1D values;
+  double offset;
+  double scale;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    values(k) = offset + scale * hashed_value(k);
+  }
+};
+
+// The elements of a mix in one patch: sorted by mesh (the distinct meshes
+// sorted by their number of points), each mesh's elements one after the other
+// in a segment of an arena (each segment starting at a multiple of 16
+// points) with one component stride for all, as the segments of a flat
+// `PatchVariables`. Also the points of the faces of all elements (each
+// element's 6 faces one after the other, in the order of the elements) and
+// the arena point of each face point.
+class MeshElements {
+ public:
+  MeshElements(const Exec& exec, const MeshMix& mix) {
+    std::vector<std::array<size_t, 3>> sorted = mix.extents;
+    const auto points_of = [](const std::array<size_t, 3>& extents) {
+      return extents[0] * extents[1] * extents[2];
+    };
+    std::ranges::sort(sorted, [&points_of](const auto& a, const auto& b) {
+      return points_of(a) != points_of(b) ? points_of(a) < points_of(b) : a < b;
+    });
+    number_of_elements_ = sorted.size();
+    std::vector<uint32_t> element_mesh(number_of_elements_);
+    std::vector<size_t> element_offset(number_of_elements_);
+    for (size_t e = 0; e < number_of_elements_; ++e) {
+      if (e == 0 or sorted[e] != sorted[e - 1]) {
+        meshes_.emplace_back(sorted[e], Spectral::Basis::Legendre,
+                             Spectral::Quadrature::GaussLobatto);
+        first_element_.push_back(e);
+        element_count_.push_back(0);
+        points_ = aligned(points_);
+        segment_offset_.push_back(points_);
+      }
+      ++element_count_.back();
+      element_mesh[e] = static_cast<uint32_t>(meshes_.size() - 1);
+      element_offset[e] = points_;
+      points_ += points_of(sorted[e]);
+      element_points_ += points_of(sorted[e]);
+    }
+    stride_ = component_stride(points_);
+    // The faces in the order of the elements
+    std::vector<size_t> face_volume_point{};
+    for (size_t e = 0; e < number_of_elements_; ++e) {
+      if (e == 0 or element_mesh[e] != element_mesh[e - 1]) {
+        face_first_.push_back(face_volume_point.size());
+      }
+      const auto& n = sorted[e];
+      for (size_t d = 0; d < 3; ++d) {
+        const size_t d1 = (d + 1) % 3;
+        const size_t d2 = (d + 2) % 3;
+        for (const size_t side : {size_t{0}, gsl::at(n, d) - 1}) {
+          for (size_t j = 0; j < gsl::at(n, d2); ++j) {
+            for (size_t i = 0; i < gsl::at(n, d1); ++i) {
+              std::array<size_t, 3> index{};
+              gsl::at(index, d) = side;
+              gsl::at(index, d1) = i;
+              gsl::at(index, d2) = j;
+              face_volume_point.push_back(element_offset[e] + index[0] +
+                                          n[0] * (index[1] + n[1] * index[2]));
+            }
+          }
+        }
+      }
+    }
+    face_first_.push_back(face_volume_point.size());
+    face_points_ = face_volume_point.size();
+    face_stride_ = component_stride(face_points_);
+    element_mesh_ = to_device(exec, "mesh elements meshes", element_mesh);
+    element_offset_ = to_device(exec, "mesh elements offsets", element_offset);
+    face_volume_point_ =
+        to_device(exec, "mesh elements face points", face_volume_point);
+    exec.fence("mesh elements");
+  }
+
+  size_t number_of_elements() const { return number_of_elements_; }
+  size_t number_of_meshes() const { return meshes_.size(); }
+  const Mesh<3>& mesh(const size_t m) const { return meshes_[m]; }
+  size_t first_element(const size_t m) const { return first_element_[m]; }
+  size_t element_count(const size_t m) const { return element_count_[m]; }
+  // The arena point of the first point of mesh `m`'s first element
+  size_t segment_offset(const size_t m) const { return segment_offset_[m]; }
+  // The points of the arena (with the padding between the segments) and of
+  // the elements
+  size_t points() const { return points_; }
+  size_t element_points() const { return element_points_; }
+  size_t stride() const { return stride_; }
+  // The first face point of mesh `m`'s elements (and the number of face
+  // points at `m = number_of_meshes()`)
+  size_t face_first(const size_t m) const { return face_first_[m]; }
+  size_t face_points() const { return face_points_; }
+  size_t face_stride() const { return face_stride_; }
+  const Kokkos::View<uint32_t*>& element_mesh() const { return element_mesh_; }
+  const Kokkos::View<size_t*>& element_offset() const {
+    return element_offset_;
+  }
+  const Kokkos::View<size_t*>& face_volume_point() const {
+    return face_volume_point_;
+  }
+
+  // The segment of mesh `m` of `components` components in the arena `data`
+  // (with this stride), indexed (point, component, element)
+  Strided3D segment(const Kokkos::View<double*>& data, const size_t m,
+                    const size_t components) const {
+    const size_t n = meshes_[m].number_of_grid_points();
+    return Strided3D{
+        Kokkos::subview(data, std::pair{segment_offset_[m], data.extent(0)})
+            .data(),
+        Kokkos::LayoutStride(n, 1, components, stride_, element_count_[m], n)};
+  }
+
+ private:
+  template <typename T>
+  static Kokkos::View<T*> to_device(const Exec& exec, const std::string& label,
+                                    const std::vector<T>& values) {
+    const Kokkos::View<T*> result{Kokkos::view_alloc(exec, label),
+                                  values.size()};
+    const auto host = Kokkos::create_mirror_view(result);
+    for (size_t k = 0; k < values.size(); ++k) {
+      host(k) = values[k];
+    }
+    Kokkos::deep_copy(exec, result, host);
+    exec.fence("mesh elements");
+    return result;
+  }
+
+  size_t number_of_elements_ = 0;
+  std::vector<Mesh<3>> meshes_{};
+  std::vector<size_t> first_element_{};
+  std::vector<size_t> element_count_{};
+  std::vector<size_t> segment_offset_{};
+  size_t points_ = 0;
+  size_t element_points_ = 0;
+  size_t stride_ = 0;
+  std::vector<size_t> face_first_{};
+  size_t face_points_ = 0;
+  size_t face_stride_ = 0;
+  Kokkos::View<uint32_t*> element_mesh_{};
+  Kokkos::View<size_t*> element_offset_{};
+  Kokkos::View<size_t*> face_volume_point_{};
+};
+
+// The partial derivatives of the elements `first_element` on (one team per
+// source component and element) with each element's mesh from the table:
+// the same work of a team as `DevicePartialDerivatives` (see
+// `partial_derivatives_of_source`), with the data in the arena. With
+// `shared_stages`, each team first copies its mesh's stages into shared
+// memory.
+struct VariableDerivatives {
+  Kokkos::View<const MeshStages*> meshes;
+  Kokkos::View<const double*> data;
+  Kokkos::View<const uint32_t*> element_mesh;
+  Kokkos::View<const size_t*> element_offset;
+  Kokkos::View<const int**> results_of_source;
+  Kokkos::Array<size_t, 9> jacobian_components;
+  ConstUnmanaged1D u;
+  ConstUnmanaged1D inverse_jacobian;
+  Unmanaged1D derivatives;
+  size_t stride = 0;
+  size_t number_of_sources = 0;
+  size_t first_element = 0;
+  int level = 0;
+  bool shared_stages = false;
+
+  KOKKOS_FUNCTION void operator()(const DerivativeMember& team) const {
+    const auto league_rank = static_cast<size_t>(team.league_rank());
+    const size_t source = league_rank % number_of_sources;
+    const size_t e = first_element + league_rank / number_of_sources;
+    const size_t offset = element_offset(e);
+    const MeshStages* stages = &meshes(element_mesh(e));
+    if (shared_stages) {
+      auto* const copy = static_cast<MeshStages*>(
+          team.team_scratch(0).get_shmem(sizeof(MeshStages)));
+      Kokkos::single(Kokkos::PerTeam(team), [&]() { *copy = *stages; });
+      team.team_barrier();
+      stages = copy;
+    }
+    PartialDerivativesKokkos_detail::partial_derivatives_of_source(
+        team, *stages, data, level, source, results_of_source,
+        jacobian_components,
+        [&](const uint32_t p) { return u(source * stride + offset + p); },
+        [&](const uint32_t p, const size_t component) {
+          return inverse_jacobian(component * stride + offset + p);
+        },
+        [&](const uint32_t p, const size_t c, const double value) {
+          derivatives(c * stride + offset + p) = value;
+        });
+  }
+};
+
+// Copies the face points `first` on of all components from the volume, each
+// thread one face point (as the gathers of the patches, through a table)
+struct FaceSlice {
+  ConstUnmanaged1D u;
+  Unmanaged1D faces;
+  Kokkos::View<const size_t*> face_volume_point;
+  size_t stride = 0;
+  size_t face_stride = 0;
+  size_t components = 0;
+  size_t first = 0;
+  KOKKOS_FUNCTION void operator()(const size_t k) const {
+    const size_t point = face_volume_point(first + k);
+    for (size_t c = 0; c < components; ++c) {
+      faces(c * face_stride + first + k) = u(c * stride + point);
+    }
+  }
+};
+
+// The largest difference between the element points of two arenas of the
+// `elements` (NaN counts as infinitely different)
+double max_difference(const Exec& exec, const MeshElements& elements,
+                      const size_t components, const Kokkos::View<double*>& a,
+                      const Kokkos::View<double*>& b) {
+  double result = 0.0;
+  for (size_t m = 0; m < elements.number_of_meshes(); ++m) {
+    const ConstStrided3D segment_a = elements.segment(a, m, components);
+    const ConstStrided3D segment_b = elements.segment(b, m, components);
+    double difference = 0.0;
+    Kokkos::parallel_reduce(
+        "patch execution mesh difference",
+        Policy(exec, 0,
+               segment_a.extent(0) * segment_a.extent(1) * segment_a.extent(2)),
+        MaxDifference3D{.a = segment_a, .b = segment_b},
+        Kokkos::Max<double>(difference));
+    result = std::max(result, difference);
+  }
+  return result;
+}
+
+// The derivative kernels of a mix: `per_mesh(exec, m)` launches the
+// production `DevicePartialDerivatives` of mesh `m` on its segment, and
+// `variable(exec, first_mesh, end_mesh, shared_stages)` one launch over the
+// elements of those meshes with the table of meshes
+class MixDerivatives {
+ public:
+  MixDerivatives(const Exec& exec, const MeshElements& elements,
+                 const size_t sources)
+      : elements_(&elements), sources_(sources) {
+    std::vector<std::array<size_t, 2>> components{};
+    for (size_t source = 0; source < sources; ++source) {
+      for (size_t d = 0; d < 3; ++d) {
+        components.push_back({d, source});
+      }
+    }
+    const size_t stride = elements.stride();
+    u_ = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "mix u"),
+        stride * sources};
+    inverse_jacobian_ = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "mix inverse jacobian"),
+        stride * 9};
+    derivatives_ = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "mix derivatives"),
+        stride * 3 * sources};
+    Kokkos::parallel_for(
+        "patch execution mix fill", Policy(exec, 0, u_.extent(0)),
+        FillHashed{.values = Unmanaged1D{u_.data(), u_.extent(0)},
+                   .offset = 0.0,
+                   .scale = 1.0});
+    // Inverse Jacobians in [0.5, 1.5)
+    Kokkos::parallel_for(
+        "patch execution mix fill",
+        Policy(exec, 0, inverse_jacobian_.extent(0)),
+        FillHashed{.values = Unmanaged1D{inverse_jacobian_.data(),
+                                         inverse_jacobian_.extent(0)},
+                   .offset = 1.0,
+                   .scale = 0.5});
+    // The production derivatives of each mesh, and the table of all meshes'
+    // stages with their matrices in one array
+    std::vector<MeshStages> host_stages{};
+    std::vector<double> data{};
+    buffer_points_.clear();
+    for (size_t m = 0; m < elements.number_of_meshes(); ++m) {
+      per_mesh_.emplace_back(elements.mesh(m), components);
+      const DeviceLogicalDerivatives logical{elements.mesh(m)};
+      MeshStages stages = static_cast<const MeshStages&>(logical.stages());
+      const auto base = static_cast<uint32_t>(data.size());
+      const auto host_data = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace{}, logical.stages().data);
+      for (size_t k = 0; k < host_data.extent(0); ++k) {
+        data.push_back(host_data(k));
+      }
+      const uint32_t number_of_stages = stages.number_of_stages[0] +
+                                        stages.number_of_stages[1] +
+                                        stages.number_of_stages[2];
+      for (uint32_t s = 0; s < number_of_stages; ++s) {
+        stages.stages[s].matrix_offset += base;
+        if (stages.stages[s].scale_offset >= 0) {
+          stages.stages[s].scale_offset += static_cast<int32_t>(base);
+        }
+      }
+      buffer_points_.push_back(stages.buffer_points);
+      host_stages.push_back(stages);
+    }
+    const Kokkos::View<MeshStages*> meshes{
+        Kokkos::view_alloc(exec, "mix stages"), host_stages.size()};
+    const auto host_meshes = Kokkos::create_mirror_view(meshes);
+    for (size_t m = 0; m < host_stages.size(); ++m) {
+      host_meshes(m) = host_stages[m];
+    }
+    Kokkos::deep_copy(exec, meshes, host_meshes);
+    meshes_ = meshes;
+    const Kokkos::View<double*> device_data{
+        Kokkos::view_alloc(exec, "mix stage data"), data.size()};
+    const auto host_device_data = Kokkos::create_mirror_view(device_data);
+    for (size_t k = 0; k < data.size(); ++k) {
+      host_device_data(k) = data[k];
+    }
+    Kokkos::deep_copy(exec, device_data, host_device_data);
+    data_ = device_data;
+    // As the production derivatives' table
+    const Kokkos::View<int**> results{"mix results of source", sources, 3};
+    const auto host_results = Kokkos::create_mirror_view(results);
+    for (size_t c = 0; c < components.size(); ++c) {
+      host_results(components[c][1], components[c][0]) = static_cast<int>(c);
+    }
+    Kokkos::deep_copy(exec, results, host_results);
+    results_of_source_ = results;
+    exec.fence("mix derivatives");
+  }
+
+  size_t sources() const { return sources_; }
+  const Kokkos::View<double*>& derivative_view() const { return derivatives_; }
+
+  void per_mesh(const Exec& exec, const size_t m) {
+    per_mesh_[m].apply(exec, elements_->segment(derivatives_, m, 3 * sources_),
+                       elements_->segment(u_, m, sources_),
+                       elements_->segment(inverse_jacobian_, m, 9));
+  }
+
+  // With the `element_mesh` table (default: the elements')
+  void variable(const Exec& exec, const size_t first_mesh,
+                const size_t end_mesh, const bool shared_stages,
+                const std::optional<Kokkos::View<uint32_t*>>& element_mesh =
+                    std::nullopt) const {
+    const size_t first_element = elements_->first_element(first_mesh);
+    const size_t end_element = end_mesh == elements_->number_of_meshes()
+                                   ? elements_->number_of_elements()
+                                   : elements_->first_element(end_mesh);
+    uint32_t buffer_points = 0;
+    for (size_t m = first_mesh; m < end_mesh; ++m) {
+      buffer_points = std::max(buffer_points, buffer_points_[m]);
+    }
+    const auto [policy, level] = PartialDerivativesKokkos_detail::team_policy(
+        exec, sources_ * (end_element - first_element), buffer_points,
+        DerivativeScratch::Automatic,
+        PartialDerivativesKokkos_detail::partial_derivatives_buffers,
+        shared_stages ? sizeof(MeshStages) + 64 : 0);
+    const size_t stride = elements_->stride();
+    Kokkos::parallel_for(
+        "patch execution variable derivatives", policy,
+        VariableDerivatives{
+            .meshes = meshes_,
+            .data = data_,
+            .element_mesh = element_mesh.value_or(elements_->element_mesh()),
+            .element_offset = elements_->element_offset(),
+            .results_of_source = results_of_source_,
+            .jacobian_components =
+                PartialDerivativesKokkos_detail::inverse_jacobian_components(),
+            .u = ConstUnmanaged1D{u_.data(), u_.extent(0)},
+            .inverse_jacobian = ConstUnmanaged1D{inverse_jacobian_.data(),
+                                                 inverse_jacobian_.extent(0)},
+            .derivatives =
+                Unmanaged1D{derivatives_.data(), derivatives_.extent(0)},
+            .stride = stride,
+            .number_of_sources = sources_,
+            .first_element = first_element,
+            .level = level,
+            .shared_stages = shared_stages});
+  }
+
+  // The bytes the kernel must move at least: the sources and the inverse
+  // Jacobian read, the derivatives written
+  double bytes() const {
+    return static_cast<double>((4 * sources_ + 9) *
+                               elements_->element_points() * sizeof(double));
+  }
+
+ private:
+  const MeshElements* elements_;
+  size_t sources_;
+  Kokkos::View<double*> u_{};
+  Kokkos::View<double*> inverse_jacobian_{};
+  Kokkos::View<double*> derivatives_{};
+  std::vector<DevicePartialDerivatives> per_mesh_{};
+  std::vector<uint32_t> buffer_points_{};
+  Kokkos::View<const MeshStages*> meshes_{};
+  Kokkos::View<const double*> data_{};
+  Kokkos::View<const int**> results_of_source_{};
+};
+
+// The bins of meshes (sorted by points) whose number of points rounds up to
+// the same power of two: the first mesh of each bin, and the number of meshes
+std::vector<size_t> mesh_bins(const MeshElements& elements) {
+  std::vector<size_t> result{};
+  size_t previous_bin = 0;
+  for (size_t m = 0; m < elements.number_of_meshes(); ++m) {
+    const size_t bin = std::bit_ceil(elements.mesh(m).number_of_grid_points());
+    if (m == 0 or bin != previous_bin) {
+      result.push_back(m);
+    }
+    previous_bin = bin;
+  }
+  result.push_back(elements.number_of_meshes());
+  return result;
+}
+
+void meshes_experiment(const gsl::not_null<Recorder*> recorder,
+                       const Settings& settings,
+                       const gsl::not_null<Streams*> streams,
+                       const Exec& exec) {
+  for (const size_t number_of_elements : settings.mix_elements) {
+    for (const auto& mix : mesh_mixes(settings, number_of_elements)) {
+      if (not settings.case_selected(mix.name)) {
+        continue;
+      }
+      const MeshElements elements{exec, mix};
+      const size_t meshes = elements.number_of_meshes();
+      const auto& instances =
+          streams->instances(std::min(settings.mix_streams, meshes));
+      LaunchThreads& threads = streams->threads(std::min(meshes, size_t{64}));
+      const std::vector<size_t> bins = mesh_bins(elements);
+      const auto timed = [](const auto& run) {
+        return [run]() {
+          const auto start = std::chrono::steady_clock::now();
+          run();
+          return milliseconds_since(start);
+        };
+      };
+      const auto case_name =
+          mix.name + "_E" + std::to_string(number_of_elements);
+      // The meshes of the mix, for the summary's estimate of its time
+      std::stringstream histogram{};
+      for (size_t m = 0; m < meshes; ++m) {
+        const auto& extents = elements.mesh(m).extents();
+        histogram << ' ' << extents[0] << 'x' << extents[1] << 'x' << extents[2]
+                  << ':' << elements.element_count(m);
+      }
+      Parallel::printf("meshes %s:%s\n", case_name, histogram.str());
+
+      // The per-mesh variants of a kernel `per_mesh(exec, m)`
+      const auto per_mesh_variants =
+          [&](const std::function<void(const Exec&, size_t)>& per_mesh) {
+            std::vector<Variant> variants{};
+            variants.push_back(
+                {"per_mesh_seq", timed([&per_mesh, &exec, meshes]() {
+                   for (size_t m = 0; m < meshes; ++m) {
+                     per_mesh(exec, m);
+                   }
+                 })});
+            variants.push_back(
+                {"per_mesh_streams", timed([&per_mesh, &instances, meshes]() {
+                   for (size_t m = 0; m < meshes; ++m) {
+                     per_mesh(instances[m % instances.size()], m);
+                   }
+                   fence_all(instances);
+                 })});
+            variants.push_back(
+                {"per_mesh_threads", [&per_mesh, &threads, meshes]() {
+                   return threads.run(
+                       [&per_mesh, &threads, meshes](const size_t t,
+                                                     const Exec& instance) {
+                         for (size_t m = t; m < meshes; m += threads.size()) {
+                           per_mesh(instance, m);
+                         }
+                       });
+                 }});
+            return variants;
+          };
+      // Checks (on the elements' points) each variant against the first,
+      // with the results set to NaN before each run
+      const auto differences_of = [&](const std::vector<Variant>& variants,
+                                      const Kokkos::View<double*>& results_view,
+                                      const Kokkos::View<double*>& reference,
+                                      const size_t components) {
+        std::vector<double> differences(variants.size(), 0.0);
+        if (not settings.check) {
+          return differences;
+        }
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        for (size_t v = 0; v < variants.size(); ++v) {
+          Kokkos::deep_copy(exec, results_view, nan);
+          Kokkos::fence("patch execution check");
+          variants[v].run();
+          Kokkos::fence("patch execution check");
+          if (v == 0) {
+            Kokkos::deep_copy(exec, reference, results_view);
+          }
+          differences[v] = max_difference(exec, elements, components,
+                                          results_view, reference);
+        }
+        exec.fence("patch execution check");
+        return differences;
+      };
+      // The first variant (the reference) and the selected ones
+      const auto keep_selected = [&settings](std::vector<Variant>* variants) {
+        const std::string reference = variants->front().name;
+        std::erase_if(*variants,
+                      [&settings, &reference](const Variant& variant) {
+                        return variant.name != reference and
+                               not settings.variant_selected(variant.name);
+                      });
+      };
+
+      if (settings.kernel_selected("partial_derivatives")) {
+        MixDerivatives derivatives{exec, elements, settings.mix_components};
+        // The production kernel once per mesh (the reference of the check),
+        // then the benchmark's kernel (the same work of a team) launched per
+        // mesh or once
+        std::vector<Variant> variants{};
+        variants.push_back(
+            {"production_seq", timed([&derivatives, &exec, meshes]() {
+               for (size_t m = 0; m < meshes; ++m) {
+                 derivatives.per_mesh(exec, m);
+               }
+             })});
+        for (auto& variant : per_mesh_variants(
+                 [&derivatives](const Exec& local_exec, const size_t m) {
+                   derivatives.variable(local_exec, m, m + 1, false);
+                 })) {
+          variants.push_back(std::move(variant));
+        }
+        variants.push_back({"variable", timed([&derivatives, &exec, meshes]() {
+                              derivatives.variable(exec, 0, meshes, false);
+                            })});
+        variants.push_back(
+            {"variable_shared", timed([&derivatives, &exec, meshes]() {
+               derivatives.variable(exec, 0, meshes, true);
+             })});
+        variants.push_back({"binned", timed([&derivatives, &exec, &bins]() {
+                              for (size_t b = 0; b + 1 < bins.size(); ++b) {
+                                derivatives.variable(exec, bins[b], bins[b + 1],
+                                                     false);
+                              }
+                            })});
+        variants.push_back(
+            {"variable_null", timed([&derivatives, &exec, meshes]() {
+               derivatives.variable(exec, 0, meshes, false);
+             })});
+        keep_selected(&variants);
+        const size_t components = 3 * derivatives.sources();
+        const Kokkos::View<double*> reference{
+            Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                               "mix reference"),
+            derivatives.derivative_view().extent(0)};
+        const auto differences = differences_of(
+            variants, derivatives.derivative_view(), reference, components);
+        if (settings.check and meshes > 1) {
+          // The check notices an element with the wrong mesh: the last
+          // element (of the largest mesh) gets the first (smallest) mesh
+          const Kokkos::View<uint32_t*> mutated{
+              Kokkos::view_alloc(exec, "mix mutated meshes"),
+              elements.number_of_elements()};
+          Kokkos::deep_copy(exec, mutated, elements.element_mesh());
+          Kokkos::deep_copy(
+              exec, Kokkos::subview(mutated, elements.number_of_elements() - 1),
+              uint32_t{0});
+          Kokkos::deep_copy(exec, derivatives.derivative_view(),
+                            std::numeric_limits<double>::quiet_NaN());
+          derivatives.variable(exec, 0, meshes, false, mutated);
+          exec.fence("patch execution mutation");
+          CAPTURE(case_name);
+          CHECK(max_difference(exec, elements, components,
+                               derivatives.derivative_view(), reference) > 0.0);
+        }
+        recorder->time({.experiment = "meshes",
+                        .kernel = "partial_derivatives",
+                        .case_name = case_name,
+                        .segments = meshes,
+                        .points = elements.element_points(),
+                        .streams = instances.size(),
+                        .bytes = derivatives.bytes()},
+                       variants, differences);
+      }
+
+      if (settings.kernel_selected("face_slice")) {
+        const size_t components = settings.mix_components;
+        const Kokkos::View<double*> u{
+            Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "mix u"),
+            elements.stride() * components};
+        Kokkos::parallel_for(
+            "patch execution mix fill", Policy(exec, 0, u.extent(0)),
+            FillHashed{.values = Unmanaged1D{u.data(), u.extent(0)},
+                       .offset = 0.0,
+                       .scale = 1.0});
+        const Kokkos::View<double*> faces{
+            Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "mix faces"),
+            elements.face_stride() * components};
+        const auto slice = [&elements, &u, &faces, components](
+                               const Exec& local_exec, const size_t first_mesh,
+                               const size_t end_mesh) {
+          const size_t first = elements.face_first(first_mesh);
+          Kokkos::parallel_for(
+              "patch execution face slice",
+              Policy(local_exec, 0, elements.face_first(end_mesh) - first),
+              FaceSlice{.u = ConstUnmanaged1D{u.data(), u.extent(0)},
+                        .faces = Unmanaged1D{faces.data(), faces.extent(0)},
+                        .face_volume_point = elements.face_volume_point(),
+                        .stride = elements.stride(),
+                        .face_stride = elements.face_stride(),
+                        .components = components,
+                        .first = first});
+        };
+        auto variants =
+            per_mesh_variants([&slice](const Exec& local_exec, const size_t m) {
+              slice(local_exec, m, m + 1);
+            });
+        variants.push_back({"variable", timed([&slice, &exec, meshes]() {
+                              slice(exec, 0, meshes);
+                            })});
+        variants.push_back({"variable_null", timed([&slice, &exec, meshes]() {
+                              slice(exec, 0, meshes);
+                            })});
+        keep_selected(&variants);
+        // The faces are compared as one segment of all face points
+        std::vector<double> differences(variants.size(), 0.0);
+        if (settings.check) {
+          const Kokkos::View<double*> reference{
+              Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                                 "mix face reference"),
+              faces.extent(0)};
+          const Kokkos::LayoutStride layout(elements.face_points(), 1,
+                                            components, elements.face_stride());
+          for (size_t v = 0; v < variants.size(); ++v) {
+            Kokkos::deep_copy(exec, faces,
+                              std::numeric_limits<double>::quiet_NaN());
+            Kokkos::fence("patch execution check");
+            variants[v].run();
+            Kokkos::fence("patch execution check");
+            if (v == 0) {
+              Kokkos::deep_copy(exec, reference, faces);
+            }
+            differences[v] =
+                max_difference(exec, ConstStrided2D{faces.data(), layout},
+                               ConstStrided2D{reference.data(), layout});
+          }
+          exec.fence("patch execution check");
+        }
+        recorder->time({.experiment = "meshes",
+                        .kernel = "face_slice",
+                        .case_name = case_name,
+                        .segments = meshes,
+                        .points = elements.element_points(),
+                        .streams = instances.size(),
+                        .bytes = static_cast<double>(
+                            (2 * components * sizeof(double) + sizeof(size_t)) *
+                            elements.face_points())},
+                       variants, differences);
+      }
+    }
+  }
+}
 void run_experiments(const Settings& settings) {
   // NaNs and overflow in the synthetic data don't matter for the timing
   const ScopedFpeState disable_fpes{false};
@@ -2447,6 +3240,10 @@ void run_experiments(const Settings& settings) {
     if (settings.runs("exchange")) {
       exchange_experiment(make_not_null(&recorder), settings,
                           make_not_null(&streams), exec);
+    }
+    if (settings.runs("meshes")) {
+      meshes_experiment(make_not_null(&recorder), settings,
+                        make_not_null(&streams), exec);
     }
   }
 }

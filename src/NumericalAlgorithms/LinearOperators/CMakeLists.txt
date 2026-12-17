@@ -30,6 +30,7 @@ spectre_target_headers(
   Divergence.tpp
   IndefiniteIntegral.hpp
   Linearize.hpp
+  LogicalDerivativeStagesKokkos.hpp
   MeanValue.hpp
   PartialDerivatives.hpp
   PartialDerivatives.tpp

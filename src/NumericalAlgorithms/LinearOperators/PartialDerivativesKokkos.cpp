@@ -19,6 +19,7 @@
 #include "DataStructures/Index.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
+#include "NumericalAlgorithms/LinearOperators/LogicalDerivativeStagesKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/CollocationPoints.hpp"
 #include "NumericalAlgorithms/Spectral/DifferentiationMatrix.hpp"
@@ -34,9 +35,56 @@
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
+namespace PartialDerivativesKokkos_detail {
+Kokkos::Array<size_t, 9> inverse_jacobian_components() {
+  Kokkos::Array<size_t, 9> result{};
+  for (size_t logical = 0; logical < 3; ++logical) {
+    for (size_t i = 0; i < 3; ++i) {
+      result[logical * 3 + i] =
+          InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                          Frame::Inertial>::get_storage_index(logical, i);
+    }
+  }
+  return result;
+}
+
+std::pair<TeamPolicy, int> team_policy(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t league_size,
+    const uint32_t buffer_points, const DerivativeScratch scratch,
+    const size_t number_of_buffers, const size_t extra_shared_bytes) {
+  // With room for the alignment of each buffer
+  const size_t bytes =
+      number_of_buffers * (buffer_points * sizeof(double) + 64);
+  const auto shared_bytes =
+      static_cast<size_t>(std::max(TeamPolicy::scratch_size_max(0), 0));
+  const int level = scratch == DerivativeScratch::Automatic and
+                            bytes + extra_shared_bytes <= shared_bytes
+                        ? 0
+                        : 1;
+  TeamPolicy policy{exec, static_cast<int>(league_size), Kokkos::AUTO};
+  if (level == 0) {
+    policy.set_scratch_size(0, Kokkos::PerTeam(extra_shared_bytes + bytes));
+  } else {
+    policy.set_scratch_size(1, Kokkos::PerTeam(bytes));
+    if (extra_shared_bytes > 0) {
+      policy.set_scratch_size(0, Kokkos::PerTeam(extra_shared_bytes));
+    }
+  }
+  return {policy, level};
+}
+}  // namespace PartialDerivativesKokkos_detail
+
 namespace {
 using PartialDerivativesKokkos_detail::DerivativeStages;
+using PartialDerivativesKokkos_detail::inverse_jacobian_components;
+using PartialDerivativesKokkos_detail::logical_derivative;
+using PartialDerivativesKokkos_detail::Member;
+using PartialDerivativesKokkos_detail::partial_derivatives_buffers;
+using PartialDerivativesKokkos_detail::partial_derivatives_of_source;
+using PartialDerivativesKokkos_detail::scratch_buffer;
+using PartialDerivativesKokkos_detail::ScratchView;
 using PartialDerivativesKokkos_detail::StageDescription;
+using PartialDerivativesKokkos_detail::team_policy;
 using Stage = DeviceMatrixStages::Stage;
 
 // The stages of the derivatives in each dimension
@@ -111,20 +159,6 @@ HostDerivativeStages filled_cylinder_stages(const Mesh<3>& mesh) {
   result[1] = {Stage{1, {fourier_differentiation(number_of_phi_points)}}};
   result[2] = {
       Stage{2, {Spectral::differentiation_matrix(mesh.slice_through(2))}}};
-  return result;
-}
-
-// The storage indices of the components (logical index, spatial index) of the
-// inverse Jacobian, at `logical * 3 + spatial`
-Kokkos::Array<size_t, 9> inverse_jacobian_components() {
-  Kokkos::Array<size_t, 9> result{};
-  for (size_t logical = 0; logical < 3; ++logical) {
-    for (size_t i = 0; i < 3; ++i) {
-      result[logical * 3 + i] =
-          InverseJacobian<DataVector, 3, Frame::ElementLogical,
-                          Frame::Inertial>::get_storage_index(logical, i);
-    }
-  }
   return result;
 }
 
@@ -318,109 +352,6 @@ DerivativeStages device_stages(const HostDerivativeStages& stages,
   return result;
 }
 
-using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
-using Member = TeamPolicy::member_type;
-
-// A buffer of a team in scratch memory
-using ScratchView =
-    Kokkos::View<double*, Kokkos::DefaultExecutionSpace::scratch_memory_space,
-                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-
-// Apply the `stage` (with its matrices and scale in `data`) to `in` (with
-// `extents`, updated to those of `out`), writing `out`, with the threads of
-// the `team`
-KOKKOS_FUNCTION void apply_stage(const Member& team,
-                                 const StageDescription& stage,
-                                 const Kokkos::View<const double*>& data,
-                                 const ScratchView& in, const ScratchView& out,
-                                 Kokkos::Array<uint32_t, 3>& extents) {
-  Kokkos::Array<uint32_t, 3> out_extents = extents;
-  out_extents[stage.dimension] = stage.rows;
-  const uint32_t number_of_points =
-      out_extents[0] * out_extents[1] * out_extents[2];
-  uint32_t stride = 1;
-  if (stage.dimension == 1) {
-    stride = extents[0];
-  } else if (stage.dimension == 2) {
-    stride = extents[0] * extents[1];
-  }
-  const uint32_t in_extent_0 = extents[0];
-  const uint32_t in_extent_1 = extents[1];
-  Kokkos::parallel_for(
-      Kokkos::TeamThreadRange(team, number_of_points), [&](const uint32_t p) {
-        Kokkos::Array<uint32_t, 3> index{p % out_extents[0],
-                                         (p / out_extents[0]) % out_extents[1],
-                                         p / (out_extents[0] * out_extents[1])};
-        const uint32_t row = index[stage.dimension];
-        const uint32_t matrix =
-            stage.number_of_matrices == 1 ? 0 : index[stage.mode_dimension];
-        const uint32_t scale_index = index[stage.scale_dimension];
-        // The input point with index 0 in the stage's dimension
-        index[stage.dimension] = 0;
-        const uint32_t first =
-            index[0] + in_extent_0 * (index[1] + in_extent_1 * index[2]);
-        const size_t matrix_row =
-            stage.matrix_offset +
-            static_cast<size_t>(matrix * stage.rows + row) * stage.columns;
-        double result = 0.0;
-        for (uint32_t column = 0; column < stage.columns; ++column) {
-          result += data(matrix_row + column) * in(first + column * stride);
-        }
-        if (stage.scale_offset >= 0) {
-          result *= data(static_cast<size_t>(stage.scale_offset) + scale_index);
-        }
-        out(p) = result;
-      });
-  team.team_barrier();
-  extents = out_extents;
-}
-
-// The logical derivative in direction `d` of `source` into `result` (both
-// with all points), with the two `buffers` for intermediate results
-KOKKOS_FUNCTION void logical_derivative(
-    const Member& team, const DerivativeStages& stages, const size_t d,
-    const ScratchView& source, const ScratchView& buffer_0,
-    const ScratchView& buffer_1, const ScratchView& result) {
-  Kokkos::Array<uint32_t, 3> extents = stages.extents;
-  const uint32_t number_of_stages = stages.number_of_stages[d];
-  ScratchView in = source;
-  for (uint32_t s = 0; s < number_of_stages; ++s) {
-    ScratchView out = result;
-    if (s + 1 < number_of_stages) {
-      out = s % 2 == 0 ? buffer_0 : buffer_1;
-    }
-    apply_stage(team, stages.stages[stages.first_stage[d] + s], stages.data, in,
-                out, extents);
-    in = out;
-  }
-}
-
-// A team policy of `league_size` teams, each with `number_of_buffers` scratch
-// buffers of `stages.buffer_points` points, in level 0 scratch (the GPU's
-// shared memory) if they fit, otherwise in level 1 (global memory). Returns
-// the policy and the level.
-std::pair<TeamPolicy, int> team_policy(
-    const Kokkos::DefaultExecutionSpace& exec, const size_t league_size,
-    const DerivativeStages& stages, const size_t number_of_buffers) {
-  // With room for the alignment of each buffer
-  const size_t bytes =
-      number_of_buffers * (stages.buffer_points * sizeof(double) + 64);
-  const auto shared_bytes =
-      static_cast<size_t>(std::max(TeamPolicy::scratch_size_max(0), 0));
-  const int level =
-      stages.scratch == DerivativeScratch::Automatic and bytes <= shared_bytes
-          ? 0
-          : 1;
-  TeamPolicy policy{exec, static_cast<int>(league_size), Kokkos::AUTO};
-  policy.set_scratch_size(level, Kokkos::PerTeam(bytes));
-  return {policy, level};
-}
-
-// A scratch buffer of `points` points of the team
-KOKKOS_FUNCTION ScratchView scratch_buffer(const Member& team, const int level,
-                                           const uint32_t points) {
-  return ScratchView{team.team_scratch(level), points};
-}
 // The divergence with a team for each of its nine terms of each component and
 // element, written to `terms` (indexed by point, term and component, and
 // element), then summed in the order of the host, for meshes whose buffers
@@ -440,7 +371,8 @@ void divergence_by_terms(
   // Each term `J^d_i \partial_d F^i` of each component and element, with
   // term index `3 i + d`
   const auto [policy, level] =
-      team_policy(exec, 9 * number_of_results * number_of_elements, stages, 4);
+      team_policy(exec, 9 * number_of_results * number_of_elements,
+                  stages.buffer_points, stages.scratch, 4);
   Kokkos::parallel_for(
       "DeviceDivergence::terms", policy, KOKKOS_LAMBDA(const Member& team) {
         const auto league_rank = static_cast<size_t>(team.league_rank());
@@ -461,7 +393,8 @@ void divergence_by_terms(
             Kokkos::TeamThreadRange(team, points),
             [&](const uint32_t p) { flux(p) = fluxes(p, source, e); });
         team.team_barrier();
-        logical_derivative(team, stages, d, flux, buffer_0, buffer_1, logical);
+        logical_derivative(team, stages, stages.data, d, flux, buffer_0,
+                           buffer_1, logical);
         Kokkos::parallel_for(
             Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
               terms(p, term * number_of_results + c, e) =
@@ -519,7 +452,8 @@ void DeviceLogicalDerivatives::apply(const Kokkos::DefaultExecutionSpace& exec,
              << mesh_);
   const auto stages = stages_;
   const auto [policy, level] =
-      team_policy(exec, number_of_components * number_of_elements, stages, 4);
+      team_policy(exec, number_of_components * number_of_elements,
+                  stages.buffer_points, stages.scratch, 4);
   Kokkos::parallel_for(
       "DeviceLogicalDerivatives", policy, KOKKOS_LAMBDA(const Member& team) {
         const auto league_rank = static_cast<size_t>(team.league_rank());
@@ -536,8 +470,8 @@ void DeviceLogicalDerivatives::apply(const Kokkos::DefaultExecutionSpace& exec,
                              [&](const uint32_t p) { source(p) = u(p, c, e); });
         team.team_barrier();
         for (size_t d = 0; d < 3; ++d) {
-          logical_derivative(team, stages, d, source, buffer_0, buffer_1,
-                             result);
+          logical_derivative(team, stages, stages.data, d, source, buffer_0,
+                             buffer_1, result);
           Kokkos::parallel_for(
               Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
                 logical_derivatives(p, d * number_of_components + c, e) =
@@ -593,50 +527,23 @@ void DevicePartialDerivatives::apply(const Kokkos::DefaultExecutionSpace& exec,
   const Kokkos::Array<size_t, 9> jacobian_components =
       inverse_jacobian_components();
   const auto& stages = logical_derivatives_.stages();
-  const auto [policy, level] =
-      team_policy(exec, number_of_sources * number_of_elements, stages, 6);
+  const auto [policy, level] = team_policy(
+      exec, number_of_sources * number_of_elements, stages.buffer_points,
+      stages.scratch, partial_derivatives_buffers);
   Kokkos::parallel_for(
       "DevicePartialDerivatives", policy, KOKKOS_LAMBDA(const Member& team) {
         const auto league_rank = static_cast<size_t>(team.league_rank());
         const size_t source = league_rank % number_of_sources;
         const size_t e = league_rank / number_of_sources;
-        const uint32_t points = stages.number_of_points;
-        const ScratchView u_of_source = scratch_buffer(team, level, points);
-        const ScratchView buffer_0 =
-            scratch_buffer(team, level, stages.buffer_points);
-        const ScratchView buffer_1 =
-            scratch_buffer(team, level, stages.buffer_points);
-        Kokkos::Array<ScratchView, 3> logical{};
-        for (size_t d = 0; d < 3; ++d) {
-          logical[d] = scratch_buffer(team, level, points);
-        }
-        Kokkos::parallel_for(
-            Kokkos::TeamThreadRange(team, points),
-            [&](const uint32_t p) { u_of_source(p) = u(p, source, e); });
-        team.team_barrier();
-        for (size_t d = 0; d < 3; ++d) {
-          logical_derivative(team, stages, d, u_of_source, buffer_0, buffer_1,
-                             logical[d]);
-        }
-        Kokkos::parallel_for(
-            Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {
-              for (size_t d = 0; d < 3; ++d) {
-                const int c = results_of_source(source, d);
-                if (c < 0) {
-                  continue;
-                }
-                // As `partial_derivatives_impl` on the host
-                double result = inverse_jacobian(p, jacobian_components[d], e) *
-                                logical[0](p);
-                for (size_t logical_index = 1; logical_index < 3;
-                     ++logical_index) {
-                  result +=
-                      inverse_jacobian(
-                          p, jacobian_components[logical_index * 3 + d], e) *
-                      logical[logical_index](p);
-                }
-                derivatives(p, static_cast<size_t>(c), e) = result;
-              }
+        partial_derivatives_of_source(
+            team, stages, stages.data, level, source, results_of_source,
+            jacobian_components,
+            [&](const uint32_t p) { return u(p, source, e); },
+            [&](const uint32_t p, const size_t component) {
+              return inverse_jacobian(p, component, e);
+            },
+            [&](const uint32_t p, const size_t c, const double value) {
+              derivatives(p, c, e) = value;
             });
       });
 }
@@ -677,7 +584,8 @@ void DeviceDivergence::apply(const Kokkos::DefaultExecutionSpace& exec,
       inverse_jacobian_components();
   const auto& stages = logical_derivatives_.stages();
   const auto [policy, level] =
-      team_policy(exec, number_of_results * number_of_elements, stages, 5);
+      team_policy(exec, number_of_results * number_of_elements,
+                  stages.buffer_points, stages.scratch, 5);
   if (level == 1) {
     // The buffers of an element don't fit in shared memory, so a team per
     // component and element would be few teams working in global memory:
@@ -716,8 +624,8 @@ void DeviceDivergence::apply(const Kokkos::DefaultExecutionSpace& exec,
               [&](const uint32_t p) { flux(p) = fluxes(p, source, e); });
           team.team_barrier();
           for (size_t d = 0; d < 3; ++d) {
-            logical_derivative(team, stages, d, flux, buffer_0, buffer_1,
-                               logical);
+            logical_derivative(team, stages, stages.data, d, flux, buffer_0,
+                               buffer_1, logical);
             const bool first = flux_index == 0 and d == 0;
             Kokkos::parallel_for(
                 Kokkos::TeamThreadRange(team, points), [&](const uint32_t p) {

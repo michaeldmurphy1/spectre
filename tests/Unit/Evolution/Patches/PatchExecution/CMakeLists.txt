@@ -18,6 +18,8 @@ target_link_libraries(
   GeneralRelativity
   GhValenciaDivClean
   Hydro
+  LinearOperators
+  Spectral
   Utilities
   ValenciaDivClean
   )

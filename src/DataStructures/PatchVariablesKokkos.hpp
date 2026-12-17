@@ -280,6 +280,24 @@ class PatchVariablesWithLayout<tmpl::list<Tags...>, Space, Layout> {
     set_patch_views();
   }
 
+  /*!
+   * \brief A patch that refers to the data of the `view` (indexed by grid
+   * point, tensor component and element, with any strides), e.g. some
+   * elements of a larger patch, or the first points of elements whose data is
+   * padded to more points. Shares the data as copies of the `view` do.
+   *
+   * Only the values of the patch are its data: `is_block()` is false unless
+   * the strides are those of the `Layout`.
+   */
+  explicit PatchVariablesWithLayout(storage_type view)
+    requires(Layout == PatchLayout::Flat)
+      : storage_(std::move(view)) {
+    ASSERT(storage_.extent(1) == number_of_independent_components,
+           "The view has " << storage_.extent(1) << " components instead of "
+                           << number_of_independent_components);
+    set_patch_views();
+  }
+
   size_t number_of_grid_points() const { return storage_.extent(0); }
   size_t number_of_elements() const { return storage_.extent(2); }
   static constexpr PatchLayout layout() { return Layout; }
@@ -558,28 +576,28 @@ template <typename Tags, typename ExecSpace, typename DestinationTags,
           typename DestinationSpace, PatchLayout DestinationLayout,
           typename SourceTags, typename SourceSpace, PatchLayout SourceLayout>
   requires Kokkos::is_execution_space_v<ExecSpace>
-void copy_tensors(
-    const ExecSpace& exec,
-    const gsl::not_null<PatchVariablesWithLayout<
-        DestinationTags, DestinationSpace, DestinationLayout>*>
-        destination,
-    const PatchVariablesWithLayout<SourceTags, SourceSpace, SourceLayout>&
-        source) {
-  ASSERT(destination->number_of_grid_points() ==
-                 source.number_of_grid_points() and
-             destination->number_of_elements() == source.number_of_elements(),
-         "Can't copy tensors of a patch of "
-             << source.number_of_elements() << " elements with "
-             << source.number_of_grid_points() << " grid points into one of "
-             << destination->number_of_elements() << " elements with "
-             << destination->number_of_grid_points());
+void copy_tensors(const ExecSpace& exec,
+                  const gsl::not_null<PatchVariablesWithLayout<
+                      DestinationTags, DestinationSpace, DestinationLayout>*>
+                      destination,
+                  const PatchVariablesWithLayout<SourceTags, SourceSpace,
+                                                 SourceLayout>& source) {
+  ASSERT(
+      destination->number_of_grid_points() == source.number_of_grid_points() and
+          destination->number_of_elements() == source.number_of_elements(),
+      "Can't copy tensors of a patch of "
+          << source.number_of_elements() << " elements with "
+          << source.number_of_grid_points() << " grid points into one of "
+          << destination->number_of_elements() << " elements with "
+          << destination->number_of_grid_points());
   constexpr bool as_blocks = DestinationLayout == PatchLayout::Flat and
                              SourceLayout == PatchLayout::Flat;
   const size_t size =
       source.number_of_grid_points() * source.number_of_elements();
   tmpl::for_each<Tags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
     const auto& from = get<::Tags::PatchView<Tag, SourceSpace>>(source);
-    const auto& to = get<::Tags::PatchView<Tag, DestinationSpace>>(*destination);
+    const auto& to =
+        get<::Tags::PatchView<Tag, DestinationSpace>>(*destination);
     for (size_t component = 0; component < from.size(); ++component) {
       if constexpr (as_blocks) {
         Kokkos::deep_copy(
@@ -639,9 +657,9 @@ void copy_element_to_host(
     host_element->initialize(number_of_grid_points);
   }
   for (size_t component = 0;
-       component < PatchVariablesWithLayout<
-                       tmpl::list<Tags...>, Space,
-                       Layout>::number_of_independent_components;
+       component <
+       PatchVariablesWithLayout<tmpl::list<Tags...>, Space,
+                                Layout>::number_of_independent_components;
        ++component) {
     Kokkos::deep_copy(
         exec,

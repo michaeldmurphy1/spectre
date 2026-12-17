@@ -53,8 +53,7 @@ static_assert(HasVariables<PatchVariables<tags>>);
 static_assert(not HasElements<PatchVariables<tags>>);
 static_assert(HasElements<ElementMajorPatchVariables<tags>>);
 static_assert(not HasVariables<ElementMajorPatchVariables<tags>>);
-static_assert(std::is_same_v<PatchVariables<tags>,
-                             Patch<PatchLayout::Flat>>);
+static_assert(std::is_same_v<PatchVariables<tags>, Patch<PatchLayout::Flat>>);
 static_assert(
     std::is_same_v<ElementMajorPatchVariables<tags>,
                    Patch<PatchLayout::ElementMajor, Kokkos::HostSpace>>);
@@ -223,9 +222,8 @@ void test_deep_copy() {
       deep_copy(exec, make_not_null(&back_on_device), host_copy);
       exec.fence();
       check_values(back_on_device);
-      static_assert(
-          decltype(create_host_copy<destination_layout>(source))::layout() ==
-          destination_layout);
+      static_assert(decltype(create_host_copy<destination_layout>(
+                        source))::layout() == destination_layout);
     });
   });
 }
@@ -278,7 +276,6 @@ void test_host_elements() {
   deep_copy(exec, make_not_null(&device_patch), host_patch);
   exec.fence();
   check_values(device_patch);
-
 }
 
 // The data of a flat patch as a `Variables` whose grid points are those of all
@@ -473,6 +470,40 @@ void test_segments() {
 #endif  // SPECTRE_DEBUG
 }
 
+// A patch can refer to any strided part of another, e.g. the first points of
+// some of its elements (as faces padded to more points)
+void test_strided_view() {
+  constexpr size_t total_elements = 4;
+  constexpr size_t points = 3;
+  const PatchVariables<tags> whole{num_points, total_elements};
+  fill_on_device(whole);
+  const PatchVariables<tags> part{
+      Kokkos::subview(whole.view(), std::pair{size_t{0}, points}, Kokkos::ALL(),
+                      std::pair{size_t{1}, total_elements})};
+  CHECK(part.number_of_grid_points() == points);
+  CHECK(part.number_of_elements() == total_elements - 1);
+  CHECK_FALSE(part.is_block());
+  CHECK(part.strides().component == whole.strides().component);
+  CHECK(part.strides().element == num_points);
+  CHECK(get<Tags::PatchView<VectorTag>>(part).get(1).data() ==
+        Kokkos::subview(part.view(), Kokkos::ALL(), 2, Kokkos::ALL()).data());
+  const auto host_whole =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, whole.view());
+  const auto host_part =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, part.view());
+  for (size_t e = 0; e + 1 < total_elements; ++e) {
+    for (size_t c = 0; c < num_components; ++c) {
+      for (size_t i = 0; i < points; ++i) {
+        CHECK(host_part(i, c, e) == host_whole(i, c, e + 1));
+      }
+    }
+  }
+#ifdef SPECTRE_DEBUG
+  CHECK_THROWS_WITH(part.span_view(), Catch::Matchers::ContainsSubstring(
+                                          "holds data of other patches"));
+#endif  // SPECTRE_DEBUG
+}
+
 // Serialization copies the data through the host into new memory
 void test_serialization() {
   for_each_layout([](const auto layout_v) {
@@ -503,5 +534,6 @@ SPECTRE_TEST_CASE("Unit.DataStructures.PatchVariables",
   test_host_elements();
   test_variables();
   test_segments();
+  test_strided_view();
   test_serialization();
 }

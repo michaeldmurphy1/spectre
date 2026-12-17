@@ -5,6 +5,7 @@ set(LIBRARY "Test_DgPatch")
 
 set(LIBRARY_SOURCES
   Test_DgPatchKokkos.cpp
+  Test_PatchMeshesKokkos.cpp
   )
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")

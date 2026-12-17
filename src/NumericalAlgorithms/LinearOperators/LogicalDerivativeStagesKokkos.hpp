@@ -6,8 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
+#include "DataStructures/Index.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -37,6 +41,14 @@ std::pair<TeamPolicy, int> team_policy(
     const Kokkos::DefaultExecutionSpace& exec, size_t league_size,
     uint32_t buffer_points, DerivativeScratch scratch, size_t number_of_buffers,
     size_t extra_shared_bytes = 0);
+
+// The `stages` applied in order to data with the `extents` (which they must
+// keep), as the stages of direction 0 of a `MeshStages` (e.g. for
+// `logical_derivative` in direction 0), with their matrices and scales
+// appended to `data`
+MeshStages stage_sequence(const std::vector<DeviceMatrixStages::Stage>& stages,
+                          const Index<3>& extents,
+                          gsl::not_null<std::vector<double>*> data);
 
 // A scratch buffer of `points` points of the team
 KOKKOS_INLINE_FUNCTION ScratchView scratch_buffer(const Member& team,

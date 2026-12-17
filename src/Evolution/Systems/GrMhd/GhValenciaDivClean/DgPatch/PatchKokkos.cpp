@@ -168,6 +168,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       group->second.push_back(local_slot);
     }
   }
+  // The filter of each of the `filters_`
+  std::vector<const Filters::Filter<3, FilterTags>*> filter_of_device_filters{};
   for (auto& [filter_and_mesh, slots] : filter_groups) {
     const auto& [filter, mesh_index] = filter_and_mesh;
     if (const auto* const shell =
@@ -184,6 +186,29 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           *filter, meshes.mesh(mesh_index), patch_elements_.face_directions(),
           std::move(slots), meshes.number_of_slots(mesh_index)));
       filter_meshes_.push_back(mesh_index);
+      filter_of_device_filters.push_back(filter);
+    }
+  }
+  // With several meshes, the filters of the same filter on all meshes
+  if (patch_elements_.has_several_meshes()) {
+    std::vector<bool> done(filters_.size(), false);
+    for (size_t k = 0; k < filters_.size(); ++k) {
+      if (done[k]) {
+        continue;
+      }
+      std::vector<const evolution::dg::dg_patch::DeviceFilter*> same_filter{};
+      std::vector<size_t> mesh_indices{};
+      for (size_t j = k; j < filters_.size(); ++j) {
+        if (not done[j] and filter_of_device_filters[j]->is_equal(
+                                *filter_of_device_filters[k])) {
+          same_filter.push_back(&filters_[j]);
+          mesh_indices.push_back(filter_meshes_[j]);
+          done[j] = true;
+        }
+      }
+      several_meshes_filters_.emplace_back(exec, meshes,
+                                           patch_elements_.face_directions(),
+                                           same_filter, mesh_indices);
     }
   }
 
@@ -1094,12 +1119,17 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       boundary_faces_.zero_corrections(exec, corrections_[face].view(), face);
     }
     // As `ApplyBoundaryCorrections` filters the corrections before lifting
-    for (size_t k = 0; k < filters_.size(); ++k) {
-      if (filters_[k].filters_faces(step_complete_)) {
-        filters_[k].apply_on_face(
-            exec, face,
-            meshes.face_segment(corrections_[face].view(), dimension,
-                                filter_meshes_[k]));
+    if (meshes.has_several_meshes()) {
+      for (const auto& filter : several_meshes_filters_) {
+        if (filter.filters_faces(step_complete_)) {
+          filter.apply_on_face(exec, face, corrections_[face].view());
+        }
+      }
+    } else {
+      for (auto& filter : filters_) {
+        if (filter.filters_faces(step_complete_)) {
+          filter.apply_on_face(exec, face, corrections_[face].view());
+        }
       }
     }
     for (auto& filter : shell_filters_) {
@@ -1160,12 +1190,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
   history->clean(time_stepper);
   // As `dg::Actions::SpectralFilter` after the update
   const bool step_complete = next_time_step_id.substep() == 0;
-  for (size_t k = 0; k < filters_.size(); ++k) {
-    if (filters_[k].filters_volume(step_complete)) {
-      region.emplace("GhValenciaDivClean::dg_patch::filter");
-      filters_[k].apply_in_volume(
-          exec, patch_elements_.meshes().segment(evolved_variables->view(),
-                                                 filter_meshes_[k]));
+  if (patch_elements_.has_several_meshes()) {
+    for (const auto& filter : several_meshes_filters_) {
+      if (filter.filters_volume(step_complete)) {
+        region.emplace("GhValenciaDivClean::dg_patch::filter");
+        filter.apply_in_volume(exec, evolved_variables->view());
+      }
+    }
+  } else {
+    for (auto& filter : filters_) {
+      if (filter.filters_volume(step_complete)) {
+        region.emplace("GhValenciaDivClean::dg_patch::filter");
+        filter.apply_in_volume(exec, evolved_variables->view());
+      }
     }
   }
   for (auto& filter : shell_filters_) {

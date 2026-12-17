@@ -36,6 +36,7 @@
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/MakeString.hpp"
 
 namespace PartialDerivativesKokkos_detail {
 Kokkos::Array<size_t, 9> inverse_jacobian_components() {
@@ -73,6 +74,34 @@ std::pair<TeamPolicy, int> team_policy(
     }
   }
   return {policy, level};
+}
+}  // namespace PartialDerivativesKokkos_detail
+
+namespace {
+using PartialDerivativesKokkos_detail::MeshStages;
+void append_stages(const std::vector<DeviceMatrixStages::Stage>& stages,
+                   const Index<3>& extents, const std::string& what,
+                   gsl::not_null<MeshStages*> result,
+                   gsl::not_null<uint32_t*> stage_index,
+                   gsl::not_null<std::vector<double>*> data);
+}  // namespace
+
+namespace PartialDerivativesKokkos_detail {
+MeshStages stage_sequence(const std::vector<DeviceMatrixStages::Stage>& stages,
+                          const Index<3>& extents,
+                          const gsl::not_null<std::vector<double>*> data) {
+  MeshStages result{};
+  result.number_of_points = static_cast<uint32_t>(extents.product());
+  result.buffer_points = result.number_of_points;
+  for (size_t d = 0; d < 3; ++d) {
+    result.extents[d] = static_cast<uint32_t>(extents[d]);
+  }
+  uint32_t stage_index = 0;
+  append_stages(stages, extents, "a sequence of stages", make_not_null(&result),
+                make_not_null(&stage_index), data);
+  result.first_stage[0] = 0;
+  result.number_of_stages[0] = stage_index;
+  return result;
 }
 }  // namespace PartialDerivativesKokkos_detail
 
@@ -276,6 +305,65 @@ HostDerivativeStages spherical_shell_stages(const Mesh<3>& mesh) {
   return result;
 }
 
+// Append the descriptions of the `stages`, applied in order to data with the
+// `extents` (which they must keep), to `result` from `*stage_index` on, with
+// their matrices and scales in `data`, naming `what` in errors
+void append_stages(const std::vector<Stage>& stages, const Index<3>& extents,
+                   const std::string& what,
+                   const gsl::not_null<MeshStages*> result,
+                   const gsl::not_null<uint32_t*> stage_index,
+                   const gsl::not_null<std::vector<double>*> data) {
+  Index<3> stage_extents = extents;
+  for (const Stage& stage : stages) {
+    if (*stage_index >= result->stages.size()) {
+      ERROR("Too many stages (" << *stage_index + 1 << ") for " << what);
+    }
+    // Checked as `DeviceMatrixStages` checks them
+    const size_t rows = stage.matrices.front().rows();
+    const size_t columns = stage.matrices.front().columns();
+    if (stage.dimension > 2 or columns != stage_extents[stage.dimension] or
+        (stage.matrices.size() > 1 and
+         (not stage.mode_dimension.has_value() or
+          *stage.mode_dimension == stage.dimension or
+          stage.matrices.size() != stage_extents[*stage.mode_dimension]))) {
+      ERROR("A stage of " << what << " doesn't fit the extents "
+                          << stage_extents);
+    }
+    StageDescription description{};
+    description.dimension = static_cast<uint32_t>(stage.dimension);
+    description.mode_dimension =
+        static_cast<uint32_t>(stage.mode_dimension.value_or(0));
+    description.scale_dimension = static_cast<uint32_t>(stage.scale_dimension);
+    description.rows = static_cast<uint32_t>(rows);
+    description.columns = static_cast<uint32_t>(columns);
+    description.number_of_matrices =
+        static_cast<uint32_t>(stage.matrices.size());
+    description.matrix_offset = static_cast<uint32_t>(data->size());
+    for (const Matrix& matrix : stage.matrices) {
+      if (matrix.rows() != rows or matrix.columns() != columns) {
+        ERROR("The matrices of a stage must have the same size");
+      }
+      for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < columns; ++column) {
+          data->push_back(matrix(row, column));
+        }
+      }
+    }
+    stage_extents[stage.dimension] = rows;
+    if (not stage.scale.empty()) {
+      description.scale_offset = static_cast<int32_t>(data->size());
+      data->insert(data->end(), stage.scale.begin(), stage.scale.end());
+    }
+    result->stages[(*stage_index)++] = description;
+    result->buffer_points = std::max(
+        result->buffer_points, static_cast<uint32_t>(stage_extents.product()));
+  }
+  if (stage_extents != extents) {
+    ERROR(what << " changes the extents " << extents << " to "
+               << stage_extents);
+  }
+}
+
 // The device description of the `stages` on a mesh with `extents`
 DerivativeStages device_stages(const HostDerivativeStages& stages,
                                const Index<3>& extents) {
@@ -295,54 +383,10 @@ DerivativeStages device_stages(const HostDerivativeStages& stages,
     }
     result.first_stage[d] = stage_index;
     result.number_of_stages[d] = static_cast<uint32_t>(direction_stages.size());
-    Index<3> stage_extents = extents;
-    for (const Stage& stage : direction_stages) {
-      // Checked as `DeviceMatrixStages` checks them
-      const size_t rows = stage.matrices.front().rows();
-      const size_t columns = stage.matrices.front().columns();
-      if (stage.dimension > 2 or columns != stage_extents[stage.dimension] or
-          (stage.matrices.size() > 1 and
-           (not stage.mode_dimension.has_value() or
-            *stage.mode_dimension == stage.dimension or
-            stage.matrices.size() != stage_extents[*stage.mode_dimension]))) {
-        ERROR("A stage of the derivative in direction "
-              << d << " doesn't fit the extents " << stage_extents);
-      }
-      StageDescription description{};
-      description.dimension = static_cast<uint32_t>(stage.dimension);
-      description.mode_dimension =
-          static_cast<uint32_t>(stage.mode_dimension.value_or(0));
-      description.scale_dimension =
-          static_cast<uint32_t>(stage.scale_dimension);
-      description.rows = static_cast<uint32_t>(rows);
-      description.columns = static_cast<uint32_t>(columns);
-      description.number_of_matrices =
-          static_cast<uint32_t>(stage.matrices.size());
-      description.matrix_offset = static_cast<uint32_t>(data.size());
-      for (const Matrix& matrix : stage.matrices) {
-        if (matrix.rows() != rows or matrix.columns() != columns) {
-          ERROR("The matrices of a stage must have the same size");
-        }
-        for (size_t row = 0; row < rows; ++row) {
-          for (size_t column = 0; column < columns; ++column) {
-            data.push_back(matrix(row, column));
-          }
-        }
-      }
-      stage_extents[stage.dimension] = rows;
-      if (not stage.scale.empty()) {
-        description.scale_offset = static_cast<int32_t>(data.size());
-        data.insert(data.end(), stage.scale.begin(), stage.scale.end());
-      }
-      result.stages[stage_index++] = description;
-      result.buffer_points = std::max(
-          result.buffer_points, static_cast<uint32_t>(stage_extents.product()));
-    }
-    if (stage_extents != extents) {
-      ERROR("The derivative in direction " << d << " changes the extents "
-                                           << extents << " to "
-                                           << stage_extents);
-    }
+    append_stages(direction_stages, extents,
+                  MakeString{} << "the derivative in direction " << d,
+                  make_not_null(&result), make_not_null(&stage_index),
+                  make_not_null(&data));
   }
   const Kokkos::View<double*> device_data{"DerivativeStages data", data.size()};
   const auto host_data = Kokkos::create_mirror_view(device_data);

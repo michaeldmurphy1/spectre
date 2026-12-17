@@ -475,6 +475,9 @@ class Patch {
   // The mesh (see `evolution::dg::dg_patch::PatchMeshes`) of the elements of
   // each of the `filters_`, which act on that mesh's segment of the data
   std::vector<size_t> filter_meshes_{};
+  // With several meshes, each filter on all its meshes at once
+  std::vector<evolution::dg::dg_patch::DeviceFiltersOfSeveralMeshes>
+      several_meshes_filters_{};
   std::vector<evolution::dg::dg_patch::DeviceShellFilter> shell_filters_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>

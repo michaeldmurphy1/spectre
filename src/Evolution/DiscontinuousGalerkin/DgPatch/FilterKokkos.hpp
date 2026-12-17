@@ -14,6 +14,8 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Index.hpp"
 #include "Domain/Structure/Direction.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/PatchMeshesKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
@@ -121,6 +123,20 @@ class DeviceFilter {
   /// The slots of the elements that the filter acts on
   const std::vector<size_t>& slots() const { return slots_; }
 
+  /// @{
+  /// When the filter acts, and its stages in the volume and on each face (as
+  /// the constructor got them)
+  const Schedule& schedule() const { return schedule_; }
+  const std::optional<std::vector<DeviceMatrixStages::Stage>>& volume_stages()
+      const {
+    return volume_stages_;
+  }
+  const std::optional<std::vector<std::vector<DeviceMatrixStages::Stage>>>&
+  face_stages() const {
+    return face_stages_;
+  }
+  /// @}
+
   /// Whether the filter acts in the volume (on the faces) in a substep that
   /// completes a step or not
   bool filters_volume(bool step_complete) const;
@@ -142,6 +158,9 @@ class DeviceFilter {
              DeviceMatrixStages& stages, const View& data);
 
   Schedule schedule_{};
+  std::optional<std::vector<DeviceMatrixStages::Stage>> volume_stages_{};
+  std::optional<std::vector<std::vector<DeviceMatrixStages::Stage>>>
+      face_stages_{};
   std::optional<DeviceMatrixStages> volume_{};
   std::vector<DeviceMatrixStages> faces_{};
   std::vector<size_t> slots_{};
@@ -150,6 +169,66 @@ class DeviceFilter {
   // The data of the filter's elements and the filtered data, reused while
   // their sizes don't grow
   std::array<Kokkos::View<double*>, 2> buffers_{};
+};
+
+/*!
+ * \brief The same filter on the elements of several meshes of a DG patch (a
+ * prototype of patches with several meshes, see `PatchMeshes`), with one
+ * launch in the volume and one on each face.
+ *
+ * \details `filters[k]` is the filter (see `DeviceFilter`) of the elements of
+ * the mesh `mesh_indices[k]` of the patch with the `meshes`, with their slots
+ * relative to the mesh's first slot, all with the same schedule. The volume
+ * data are batches of all grid points, and the faces' data is padded (see
+ * `PatchMeshes`). Each team of threads filters a component of an element in
+ * scratch memory with its mesh's stages, as `DeviceMatrixStages` does, so the
+ * results are the same.
+ */
+class DeviceFiltersOfSeveralMeshes {
+ public:
+  using View = DeviceFilter::View;
+
+  DeviceFiltersOfSeveralMeshes() = default;
+  DeviceFiltersOfSeveralMeshes(const Kokkos::DefaultExecutionSpace& exec,
+                               const PatchMeshes& meshes,
+                               const std::vector<Direction<3>>& face_directions,
+                               const std::vector<const DeviceFilter*>& filters,
+                               const std::vector<size_t>& mesh_indices);
+
+  /// As those of `DeviceFilter`
+  bool filters_volume(bool step_complete) const;
+  bool filters_faces(bool step_complete) const;
+
+  /// Filter the batches of all grid points of the `variables`, enqueued on
+  /// `exec`
+  void apply_in_volume(const Kokkos::DefaultExecutionSpace& exec,
+                       const View& variables) const;
+
+  /// Filter the (padded) `corrections` on the face `face` (an index into the
+  /// `face_directions`), enqueued on `exec`
+  void apply_on_face(const Kokkos::DefaultExecutionSpace& exec, size_t face,
+                     const View& corrections) const;
+
+ private:
+  // The stages of each filter in the volume or on a face, with their
+  // matrices in `data`, and the largest buffer
+  struct Operator {
+    Kokkos::View<const PartialDerivativesKokkos_detail::MeshStages*> stages{};
+    Kokkos::View<const double*> data{};
+    uint32_t buffer_points = 0;
+  };
+  void apply(const Kokkos::DefaultExecutionSpace& exec,
+             const Operator& filter_operator, const View& data,
+             bool volume) const;
+
+  DeviceFilter::Schedule schedule_{};
+  // The slots of the filtered elements, the filter of each and the first grid
+  // point of each slot
+  Kokkos::View<const size_t*> slots_{};
+  Kokkos::View<const uint32_t*> filter_of_element_{};
+  Kokkos::View<const size_t*> offsets_{};
+  std::optional<Operator> volume_{};
+  std::vector<Operator> faces_{};
 };
 
 /*!

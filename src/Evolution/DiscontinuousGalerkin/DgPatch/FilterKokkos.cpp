@@ -19,6 +19,7 @@
 #include "DataStructures/Index.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "Domain/Structure/Direction.hpp"
+#include "NumericalAlgorithms/LinearOperators/LogicalDerivativeStagesKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/ModalToNodalMatrix.hpp"
@@ -291,6 +292,55 @@ void scatter(const Kokkos::DefaultExecutionSpace& exec,
         destination(p, c, element_slots(e)) = source(p, c, e);
       });
 }
+
+// Each team filters a component of an element in scratch memory (see
+// `DeviceFiltersOfSeveralMeshes`)
+struct FilterOfSeveralMeshes {
+  using Member = PartialDerivativesKokkos_detail::Member;
+  using ScratchView = PartialDerivativesKokkos_detail::ScratchView;
+
+  KOKKOS_FUNCTION void operator()(const Member& team) const {
+    const auto league_rank = static_cast<size_t>(team.league_rank());
+    const size_t c = league_rank % number_of_components;
+    const size_t k = league_rank / number_of_components;
+    const size_t slot = slots(k);
+    const auto& filter_stages = stages(filter_of_element(k));
+    const uint32_t points = filter_stages.number_of_points;
+    const ScratchView source =
+        PartialDerivativesKokkos_detail::scratch_buffer(team, level, points);
+    const ScratchView buffer_0 =
+        PartialDerivativesKokkos_detail::scratch_buffer(
+            team, level, filter_stages.buffer_points);
+    const ScratchView buffer_1 =
+        PartialDerivativesKokkos_detail::scratch_buffer(
+            team, level, filter_stages.buffer_points);
+    const ScratchView result =
+        PartialDerivativesKokkos_detail::scratch_buffer(team, level, points);
+    // In the volume, the element's grid points among all grid points; on a
+    // face, the first points of the element's padded face
+    const size_t offset = volume ? offsets(slot) : 0;
+    const size_t element = volume ? 0 : slot;
+    Kokkos::parallel_for(
+        Kokkos::TeamThreadRange(team, points),
+        [&](const uint32_t p) { source(p) = data(offset + p, c, element); });
+    team.team_barrier();
+    PartialDerivativesKokkos_detail::logical_derivative(
+        team, filter_stages, matrices, 0, source, buffer_0, buffer_1, result);
+    Kokkos::parallel_for(
+        Kokkos::TeamThreadRange(team, points),
+        [&](const uint32_t p) { data(offset + p, c, element) = result(p); });
+  }
+
+  size_t number_of_components{};
+  int level{};
+  bool volume{};
+  Kokkos::View<const size_t*> slots{};
+  Kokkos::View<const uint32_t*> filter_of_element{};
+  Kokkos::View<const size_t*> offsets{};
+  Kokkos::View<const PartialDerivativesKokkos_detail::MeshStages*> stages{};
+  Kokkos::View<const double*> matrices{};
+  Kokkos::View<double***, Kokkos::LayoutStride> data{};
+};
 }  // namespace
 }  // namespace FilterKokkos_detail
 
@@ -301,7 +351,10 @@ DeviceFilter::DeviceFilter(
         face_stages,
     const Schedule schedule, std::vector<size_t> slots,
     const size_t number_of_elements)
-    : schedule_(schedule), slots_(std::move(slots)) {
+    : schedule_(schedule),
+      volume_stages_(volume_stages),
+      face_stages_(face_stages),
+      slots_(std::move(slots)) {
   if (volume_stages.has_value()) {
     volume_.emplace(*volume_stages, mesh.extents());
   }
@@ -378,6 +431,131 @@ void DeviceFilter::apply(const Kokkos::DefaultExecutionSpace& exec,
   FilterKokkos_detail::gather(exec, gathered, data, device_slots_);
   stages.apply(exec, filtered, gathered);
   FilterKokkos_detail::scatter(exec, data, filtered, device_slots_);
+}
+DeviceFiltersOfSeveralMeshes::DeviceFiltersOfSeveralMeshes(
+    const Kokkos::DefaultExecutionSpace& exec, const PatchMeshes& meshes,
+    const std::vector<Direction<3>>& face_directions,
+    const std::vector<const DeviceFilter*>& filters,
+    const std::vector<size_t>& mesh_indices) {
+  using PartialDerivativesKokkos_detail::MeshStages;
+  using PartialDerivativesKokkos_detail::stage_sequence;
+  ASSERT(filters.size() == mesh_indices.size() and not filters.empty(),
+         "Got " << filters.size() << " filters of " << mesh_indices.size()
+                << " meshes");
+  schedule_ = filters.front()->schedule();
+  // The filtered elements and the filter of each
+  std::vector<size_t> slots{};
+  std::vector<uint32_t> filter_of_element{};
+  for (size_t k = 0; k < filters.size(); ++k) {
+    const size_t first_slot = meshes.first_slot(mesh_indices[k]);
+    for (const size_t local_slot : filters[k]->slots()) {
+      slots.push_back(first_slot + local_slot);
+      filter_of_element.push_back(static_cast<uint32_t>(k));
+    }
+  }
+  const auto to_device = [&exec]<typename T>(const std::vector<T>& values,
+                                             const std::string& label) {
+    Kokkos::View<T*> result{Kokkos::view_alloc(exec, label), values.size()};
+    const auto host = Kokkos::create_mirror_view(result);
+    for (size_t i = 0; i < values.size(); ++i) {
+      host(i) = values[i];
+    }
+    Kokkos::deep_copy(exec, result, host);
+    exec.fence("DeviceFiltersOfSeveralMeshes");
+    return result;
+  };
+  slots_ = to_device(slots, "DeviceFiltersOfSeveralMeshes slots");
+  filter_of_element_ =
+      to_device(filter_of_element, "DeviceFiltersOfSeveralMeshes filters");
+  offsets_ = meshes.device_tables().offsets;
+  // The stages of each filter on its mesh's extents (or faces)
+  const auto make_operator =
+      [&](const auto& stages_of_filter,
+          const std::optional<size_t>& face) -> Operator {
+    std::vector<MeshStages> stages{};
+    std::vector<double> data{};
+    Operator result{};
+    for (size_t k = 0; k < filters.size(); ++k) {
+      Index<3> extents = meshes.mesh(mesh_indices[k]).extents();
+      if (face.has_value()) {
+        extents[face_directions[*face].dimension()] = 1;
+      }
+      stages.push_back(stage_sequence(stages_of_filter(*filters[k]), extents,
+                                      make_not_null(&data)));
+      result.buffer_points =
+          std::max(result.buffer_points, stages.back().buffer_points);
+    }
+    result.stages = to_device(stages, "DeviceFiltersOfSeveralMeshes stages");
+    result.data = to_device(data, "DeviceFiltersOfSeveralMeshes data");
+    return result;
+  };
+  if (filters.front()->volume_stages().has_value()) {
+    volume_ = make_operator(
+        [](const DeviceFilter& filter) -> const auto& {
+          return *filter.volume_stages();
+        },
+        std::nullopt);
+  }
+  if (filters.front()->face_stages().has_value()) {
+    for (size_t face = 0; face < face_directions.size(); ++face) {
+      faces_.push_back(make_operator(
+          [face](const DeviceFilter& filter) -> const auto& {
+            return (*filter.face_stages())[face];
+          },
+          face));
+    }
+  }
+}
+
+bool DeviceFiltersOfSeveralMeshes::filters_volume(
+    const bool step_complete) const {
+  return volume_.has_value() and (schedule_.volume_on_substep or
+                                  (step_complete and schedule_.volume_on_step));
+}
+
+bool DeviceFiltersOfSeveralMeshes::filters_faces(
+    const bool step_complete) const {
+  return not faces_.empty() and
+         (schedule_.boundary_on_substep or
+          (step_complete and schedule_.boundary_on_step));
+}
+
+void DeviceFiltersOfSeveralMeshes::apply_in_volume(
+    const Kokkos::DefaultExecutionSpace& exec, const View& variables) const {
+  ASSERT(volume_.has_value(), "The filter doesn't act in the volume");
+  apply(exec, *volume_, variables, true);
+}
+
+void DeviceFiltersOfSeveralMeshes::apply_on_face(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const View& corrections) const {
+  ASSERT(face < faces_.size(), "The filter doesn't act on the face " << face);
+  apply(exec, faces_[face], corrections, false);
+}
+
+void DeviceFiltersOfSeveralMeshes::apply(
+    const Kokkos::DefaultExecutionSpace& exec, const Operator& filter_operator,
+    const View& data, const bool volume) const {
+  const size_t number_of_components = data.extent(1);
+  const size_t number_of_elements = slots_.extent(0);
+  if (number_of_elements == 0) {
+    return;
+  }
+  const auto [policy, level] = PartialDerivativesKokkos_detail::team_policy(
+      exec, number_of_components * number_of_elements,
+      filter_operator.buffer_points, DerivativeScratch::Automatic, 4);
+  Kokkos::parallel_for(
+      "DeviceFiltersOfSeveralMeshes", policy,
+      FilterKokkos_detail::FilterOfSeveralMeshes{
+          .number_of_components = number_of_components,
+          .level = level,
+          .volume = volume,
+          .slots = slots_,
+          .filter_of_element = filter_of_element_,
+          .offsets = offsets_,
+          .stages = filter_operator.stages,
+          .matrices = filter_operator.data,
+          .data = data});
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

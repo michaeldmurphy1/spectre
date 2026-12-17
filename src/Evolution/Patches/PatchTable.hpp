@@ -77,6 +77,13 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * in the Z-curve order. The elements of a patch (its slots) are sorted by
  * `ElementId`.
  *
+ * With `multi_mesh_dg_patches` (a prototype), the DG kinds whose meshes have
+ * the same bases and quadratures form one kind of patch, so a DG patch may
+ * hold elements of different meshes (e.g. of p refinement). The slots of such
+ * a patch (one with more than one mesh, see `has_several_meshes()`) are
+ * sorted by the number of points of their mesh, then by the mesh's extents
+ * and then by `ElementId`, so the elements of each mesh are consecutive.
+ *
  * As long as the `PatchKind` depends only on the element, every process
  * computes the same table.
  *
@@ -130,7 +137,8 @@ class PatchTable {
       const PatchKind& patch_kind,
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
-      size_t number_of_partitions = 1, const PatchTable* layout = nullptr);
+      size_t number_of_partitions = 1, const PatchTable* layout = nullptr,
+      bool multi_mesh_dg_patches = false);
 
   /// The number of points of an element of the `kind`: FD cells (on the
   /// subcell grid) or DG grid points
@@ -167,8 +175,16 @@ class PatchTable {
   /// The elements of the `patch`, in slot order
   const std::vector<ElementId<Dim>>& element_ids(size_t patch) const;
 
-  /// The DG mesh shared by all elements of the `patch`
+  /// The DG mesh shared by all elements of the `patch` (an ERROR for a patch
+  /// with several meshes, see `has_several_meshes()`)
   const Mesh<Dim>& dg_mesh(size_t patch) const;
+
+  /// Whether the elements of the `patch` have different DG meshes (only with
+  /// `multi_mesh_dg_patches`, see the class description)
+  bool has_several_meshes(size_t patch) const;
+
+  /// The DG mesh of the element in `slot` of the `patch`
+  const Mesh<Dim>& dg_mesh(size_t patch, size_t slot) const;
 
   /// How the elements of the `patch` are evolved
   Method method(size_t patch) const;
@@ -216,6 +232,9 @@ class PatchTable {
   std::optional<size_t> max_elements_per_dg_patch_{};
   std::vector<double> partition_costs_{};
   std::array<size_t, 2> neighbor_pairs_{};
+  // The mesh of each slot of the patches with several meshes, empty for the
+  // others
+  std::vector<std::vector<Mesh<Dim>>> slot_meshes_{};
 };
 
 /*!

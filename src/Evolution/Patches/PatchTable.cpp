@@ -253,7 +253,8 @@ PatchTable<Dim>::PatchTable(
     const PatchKind& patch_kind,
     const std::optional<size_t>& max_elements_per_patch,
     const std::optional<size_t>& max_elements_per_dg_patch,
-    const size_t number_of_partitions, const PatchTable* const layout)
+    const size_t number_of_partitions, const PatchTable* const layout,
+    const bool multi_mesh_dg_patches)
     : max_elements_per_patch_(max_elements_per_patch),
       max_elements_per_dg_patch_(max_elements_per_dg_patch) {
   if ((max_elements_per_patch.has_value() and *max_elements_per_patch == 0) or
@@ -263,6 +264,9 @@ PatchTable<Dim>::PatchTable(
   }
   if (number_of_partitions == 0) {
     ERROR("The number of partitions must be positive.");
+  }
+  if (multi_mesh_dg_patches and layout != nullptr) {
+    ERROR("Patches with several DG meshes don't support a layout yet.");
   }
   // The distinct kinds, in order of their first element, and the elements
   // with their kinds, centers, costs and neighbors
@@ -329,6 +333,10 @@ PatchTable<Dim>::PatchTable(
   }
   partition_costs_.assign(number_of_partitions, 0.0);
   std::unordered_map<ElementId<Dim>, size_t> partition_of_ids{};
+  std::unordered_map<ElementId<Dim>, size_t> kind_of_id{};
+  for (const auto& element : patch_elements) {
+    kind_of_id.emplace(element.id, element.kind);
+  }
   for (size_t element = 0; element < number_of_patch_elements; ++element) {
     partition_costs_[partition_of_elements[element]] += costs[element];
     partition_of_ids.emplace(patch_elements[element].id,
@@ -374,13 +382,42 @@ PatchTable<Dim>::PatchTable(
       std::vector<ElementId<Dim>> patch_element_ids(piece_boundary(piece),
                                                     piece_boundary(piece + 1));
       std::ranges::sort(patch_element_ids);
+      // The meshes of the elements, if they differ: the slots sorted by mesh
+      std::vector<Mesh<Dim>> meshes{};
+      if (multi_mesh_dg_patches and
+          kind.method == Method::DiscontinuousGalerkin) {
+        const auto mesh_of = [&](const ElementId<Dim>& id) -> const Mesh<Dim>& {
+          return kinds[kind_of_id.at(id)].dg_mesh;
+        };
+        const auto key = [&](const ElementId<Dim>& id) {
+          const Mesh<Dim>& mesh = mesh_of(id);
+          std::array<size_t, Dim> extents{};
+          for (size_t d = 0; d < Dim; ++d) {
+            gsl::at(extents, d) = mesh.extents(d);
+          }
+          return std::pair{mesh.number_of_grid_points(), extents};
+        };
+        std::ranges::stable_sort(
+            patch_element_ids,
+            [&](const auto& a, const auto& b) { return key(a) < key(b); });
+        for (const auto& id : patch_element_ids) {
+          meshes.push_back(mesh_of(id));
+        }
+        if (alg::all_of(meshes, [&meshes](const Mesh<Dim>& mesh) {
+              return mesh == meshes.front();
+            })) {
+          meshes.clear();
+        }
+      }
       const size_t patch = element_ids_.size();
       for (size_t slot = 0; slot < patch_element_ids.size(); ++slot) {
         locations_.emplace(patch_element_ids[slot], Location{patch, slot});
       }
       element_ids_.push_back(std::move(patch_element_ids));
-      kinds_.push_back(kind);
+      kinds_.push_back(meshes.empty() ? kind
+                                      : Kind{kind.method, meshes.front()});
       partitions_.push_back(partition);
+      slot_meshes_.push_back(std::move(meshes));
     }
   };
   if (layout != nullptr) {
@@ -417,18 +454,47 @@ PatchTable<Dim>::PatchTable(
     }
     return;
   }
+  // The kinds that form one kind of patch: each kind alone, or with
+  // `multi_mesh_dg_patches` the DG kinds whose meshes have the same bases and
+  // quadratures together
+  std::vector<std::vector<size_t>> patch_kinds{};
   for (size_t kind = 0; kind < kinds.size(); ++kind) {
+    const auto same_family = [&](const std::vector<size_t>& group) {
+      const Kind& other = kinds[group.front()];
+      return multi_mesh_dg_patches and
+             kinds[kind].method == Method::DiscontinuousGalerkin and
+             other.method == Method::DiscontinuousGalerkin and
+             kinds[kind].dg_mesh.basis() == other.dg_mesh.basis() and
+             kinds[kind].dg_mesh.quadrature() == other.dg_mesh.quadrature();
+    };
+    const auto group = alg::find_if(patch_kinds, same_family);
+    if (group == patch_kinds.end()) {
+      patch_kinds.push_back({kind});
+    } else {
+      group->push_back(kind);
+    }
+  }
+  for (const auto& group : patch_kinds) {
+    const Kind& kind = kinds[group.front()];
     const std::optional<size_t>& max_elements =
-        kinds[kind].method == Method::DiscontinuousGalerkin and
+        kind.method == Method::DiscontinuousGalerkin and
                 max_elements_per_dg_patch.has_value()
             ? max_elements_per_dg_patch
             : max_elements_per_patch;
     for (size_t partition = 0; partition < number_of_partitions; ++partition) {
-      const auto element_ids = elements_of(kind, partition);
+      // The elements of the group's kinds, in the order of the blocks and
+      // along the Z-curves
+      std::vector<ElementId<Dim>> element_ids{};
+      for (size_t element = 0; element < number_of_patch_elements; ++element) {
+        if (alg::found(group, patch_elements[element].kind) and
+            partition_of_elements[element] == partition) {
+          element_ids.push_back(patch_elements[element].id);
+        }
+      }
       if (element_ids.empty()) {
         continue;
       }
-      add_patches(kinds[kind], partition, element_ids,
+      add_patches(kind, partition, element_ids,
                   max_elements.has_value()
                       ? (element_ids.size() + *max_elements - 1) / *max_elements
                       : 1);
@@ -450,7 +516,29 @@ const Mesh<Dim>& PatchTable<Dim>::dg_mesh(const size_t patch) const {
   ASSERT(patch < number_of_patches(),
          "Patch " << patch << " is out of range; there are "
                   << number_of_patches() << " patches.");
+  if (has_several_meshes(patch)) {
+    ERROR("The elements of patch " << patch
+                                   << " have different DG meshes, so the "
+                                      "patch has no DG mesh.");
+  }
   return kinds_[patch].dg_mesh;
+}
+
+template <size_t Dim>
+bool PatchTable<Dim>::has_several_meshes(const size_t patch) const {
+  ASSERT(patch < number_of_patches(),
+         "Patch " << patch << " is out of range; there are "
+                  << number_of_patches() << " patches.");
+  return not slot_meshes_[patch].empty();
+}
+
+template <size_t Dim>
+const Mesh<Dim>& PatchTable<Dim>::dg_mesh(const size_t patch,
+                                          const size_t slot) const {
+  ASSERT(patch < number_of_patches() and slot < element_ids_[patch].size(),
+         "Slot " << slot << " of patch " << patch << " is out of range.");
+  return has_several_meshes(patch) ? slot_meshes_[patch][slot]
+                                   : kinds_[patch].dg_mesh;
 }
 
 template <size_t Dim>
@@ -489,6 +577,7 @@ void PatchTable<Dim>::pup(PUP::er& p) {
   p | max_elements_per_dg_patch_;
   p | partition_costs_;
   p | neighbor_pairs_;
+  p | slot_meshes_;
 }
 
 template <size_t Dim>

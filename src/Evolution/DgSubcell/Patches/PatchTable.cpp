@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,6 +29,16 @@
 #include "Utilities/GenerateInstantiations.hpp"
 
 namespace evolution::dg::subcell::patches {
+namespace {
+// Whether DG patches may hold elements of different meshes (a prototype,
+// switched on by the environment variable `SPECTRE_MULTI_MESH_DG_PATCHES=1`)
+bool multi_mesh_dg_patches() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const value = std::getenv("SPECTRE_MULTI_MESH_DG_PATCHES");
+  return value != nullptr and std::string{value} == "1";
+}
+}  // namespace
+
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<Block<Dim>>& blocks,
@@ -118,7 +130,9 @@ evolution::patches::PatchTable<Dim> patch_table(
       },
       max_elements_per_patch,
       max_elements_per_dg_patch,
-      number_of_partitions};
+      number_of_partitions,
+      nullptr,
+      multi_mesh_dg_patches()};
 }
 
 template <size_t Dim>

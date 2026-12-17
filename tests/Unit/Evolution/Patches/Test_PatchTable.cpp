@@ -446,10 +446,79 @@ void test_procs() {
   CHECK(two_partitions.procs(cache, {}) == std::vector<size_t>{0, 1, 2, 3});
   CHECK(two_partitions.procs(cache, {1}) == std::vector<size_t>{0, 0, 2, 3});
 }
+
+// With `multi_mesh_dg_patches`, DG elements whose meshes differ only in their
+// extents share patches, with their slots sorted by mesh
+void test_multi_mesh() {
+  const auto domain = two_blocks();
+  const std::vector<std::array<size_t, 2>> refinement(2, {{1, 1}});
+  const auto mesh_a = mesh<2>(4);
+  const Mesh<2> mesh_b{
+      {{4, 5}}, Spectral::Basis::Legendre, Spectral::Quadrature::GaussLobatto};
+  const auto mesh_c = mesh<2>(6);
+  const Mesh<2> chebyshev{4, Spectral::Basis::Chebyshev,
+                          Spectral::Quadrature::GaussLobatto};
+  // Block 0 in FD patches; in block 1 (DG) the lower left element has mesh c,
+  // the lower right mesh a, the upper left mesh b and the upper right a
+  // Chebyshev basis
+  const auto patch_kind = [&](const Element<2>& element) {
+    if (element.id().block_id() == 0) {
+      return Kind<2>{Method::FiniteDifference, mesh_c};
+    }
+    const size_t x = element.id().segment_id(0).index();
+    const size_t y = element.id().segment_id(1).index();
+    if (y == 0) {
+      return Kind<2>{Method::DiscontinuousGalerkin, x == 0 ? mesh_c : mesh_a};
+    }
+    return Kind<2>{Method::DiscontinuousGalerkin, x == 0 ? mesh_b : chebyshev};
+  };
+  const evolution::patches::PatchTable<2> single{domain.blocks(), refinement,
+                                                 patch_kind};
+  CHECK(single.number_of_patches() == 5);
+  for (size_t patch = 0; patch < 5; ++patch) {
+    CHECK_FALSE(single.has_several_meshes(patch));
+  }
+  const evolution::patches::PatchTable<2> table{
+      domain.blocks(), refinement, patch_kind, std::nullopt,
+      std::nullopt,    1,          nullptr,    true};
+  // FD (block 0), the Legendre DG elements, the Chebyshev element
+  REQUIRE(table.number_of_patches() == 3);
+  check_locations(table);
+  CHECK_FALSE(table.has_several_meshes(0));
+  CHECK(table.dg_mesh(0) == mesh_c);
+  CHECK(table.has_several_meshes(1));
+  CHECK_FALSE(table.has_several_meshes(2));
+  CHECK(table.dg_mesh(2) == chebyshev);
+  CHECK(table.method(1) == Method::DiscontinuousGalerkin);
+  // Sorted by points: a (16), b (20), c (36)
+  CHECK(table.element_ids(1) ==
+        std::vector<ElementId<2>>{
+            ElementId<2>{1, {{SegmentId{1, 1}, SegmentId{1, 0}}}},
+            ElementId<2>{1, {{SegmentId{1, 0}, SegmentId{1, 1}}}},
+            ElementId<2>{1, {{SegmentId{1, 0}, SegmentId{1, 0}}}}});
+  CHECK(table.dg_mesh(1, 0) == mesh_a);
+  CHECK(table.dg_mesh(1, 1) == mesh_b);
+  CHECK(table.dg_mesh(1, 2) == mesh_c);
+  CHECK(table.dg_mesh(2, 0) == chebyshev);
+  CHECK(table.dg_mesh(0, 3) == mesh_c);
+  CHECK_THROWS_WITH(table.dg_mesh(1),
+                    Catch::Matchers::ContainsSubstring(
+                        "have different DG meshes, so the patch has no DG "
+                        "mesh"));
+  CHECK(serialize_and_deserialize(table) == table);
+  CHECK(table != single);
+  // A layout isn't supported yet
+  CHECK_THROWS_WITH(
+      (evolution::patches::PatchTable<2>{domain.blocks(), refinement,
+                                         patch_kind, std::nullopt, std::nullopt,
+                                         1, &table, true}),
+      Catch::Matchers::ContainsSubstring("don't support a layout"));
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Evolution.Patches.PatchTable", "[Evolution][Unit]") {
   test_kinds();
+  test_multi_mesh();
   test_split();
   test_3d();
   test_procs();

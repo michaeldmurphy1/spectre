@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -75,19 +76,22 @@ DeviceFaceExchange::DeviceFaceExchange(
   if (number_of_faces_ == 0) {
     return;
   }
-  // The faces of each source batch
+  // The faces of each source batch whose data is written to the outbox
   std::vector<std::pair<size_t, std::vector<size_t>>> source_faces{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     const auto& face = exchanged_faces_[k];
     face_ids_.emplace_back(elements.face_directions()[face.face],
                            elements.elements()[face.slot].id());
-    // The patch reads its own outbox without notices
-    if (face.neighbor_patch != patch_ and
+    local_.push_back(face.neighbor_patch == patch_);
+    if (not local_.back() and
         not alg::found(neighbor_patches_, face.neighbor_patch)) {
       neighbor_patches_.push_back(face.neighbor_patch);
     }
     points_per_face_ =
         std::max(points_per_face_, face.mortar_mesh.number_of_grid_points());
+    if (local_.back()) {
+      continue;
+    }
     const auto group = std::ranges::find_if(
         source_faces,
         [&](const auto& entry) { return entry.first == sources[k].first; });
@@ -98,6 +102,7 @@ DeviceFaceExchange::DeviceFaceExchange(
     }
   }
   std::ranges::sort(neighbor_patches_);
+  build_local_gathers(exec, sources);
   for (const auto& [source, faces] : source_faces) {
     std::vector<size_t> source_elements{};
     source_elements.reserve(faces.size());
@@ -135,6 +140,97 @@ DeviceFaceExchange::DeviceFaceExchange(
                                             std::move(faces_outbox));
   evolution::patches::publish_device_outbox(patch_, mortars_outbox_name,
                                             std::move(mortars_outbox));
+}
+
+void DeviceFaceExchange::build_local_gathers(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::vector<std::pair<size_t, size_t>>& sources) {
+  // The exchanged faces of each face of the patch's elements
+  std::unordered_map<DirectionalId<3>, std::vector<size_t>> faces_of_id{};
+  for (size_t k = 0; k < number_of_faces_; ++k) {
+    faces_of_id[face_ids_[k]].push_back(k);
+  }
+  // The faces of each (destination, source batch) whose neighbor is in the
+  // patch, with the neighbor's exchanged face (whose data the neighbor would
+  // write to the outbox, see `neighbor_block()`)
+  std::vector<std::pair<std::pair<size_t, size_t>,
+                        std::vector<std::pair<size_t, size_t>>>>
+      groups{};
+  for (size_t k = 0; k < number_of_faces_; ++k) {
+    if (not local_[k]) {
+      continue;
+    }
+    const auto& face = exchanged_faces_[k];
+    const auto neighbor_faces = faces_of_id.find(
+        DirectionalId<3>{face.neighbor_direction, face.neighbor});
+    const auto neighbor_face =
+        neighbor_faces == faces_of_id.end()
+            ? std::vector<size_t>::const_iterator{}
+            : std::ranges::find_if(
+                  neighbor_faces->second, [&](const size_t neighbor_k) {
+                    return exchanged_faces_[neighbor_k].neighbor ==
+                           face_ids_[k].id();
+                  });
+    if (neighbor_faces == faces_of_id.end() or
+        neighbor_face == neighbor_faces->second.end()) {
+      ERROR("The patch " << patch_ << " doesn't exchange the face of "
+                         << face.neighbor << " in the direction "
+                         << face.neighbor_direction << " with its face "
+                         << face_ids_[k]);
+    }
+    const auto key =
+        std::pair{destinations_[k].first, sources[*neighbor_face].first};
+    const auto group = std::ranges::find_if(
+        groups, [&key](const auto& entry) { return entry.first == key; });
+    const std::pair face_and_neighbor{k, *neighbor_face};
+    if (group == groups.end()) {
+      groups.emplace_back(key, std::vector{face_and_neighbor});
+    } else {
+      group->second.push_back(face_and_neighbor);
+    }
+  }
+  for (const auto& [key, faces] : groups) {
+    size_t number_of_points = 0;
+    bool same_points = true;
+    for (const auto& [k, neighbor_k] : faces) {
+      const size_t points = exchanged_faces_[k].neighbor_points.size();
+      same_points =
+          same_points and
+          points ==
+              exchanged_faces_[faces.front().first].neighbor_points.size();
+      number_of_points = std::max(number_of_points, points);
+    }
+    std::vector<size_t> destination_elements{};
+    std::vector<size_t> source_elements{};
+    std::vector<size_t> points_of_faces{};
+    const Kokkos::View<size_t**> points{
+        Kokkos::view_alloc(exec, "DeviceFaceExchange local gather"),
+        number_of_points, faces.size()};
+    const auto host_points = Kokkos::create_mirror_view(points);
+    for (size_t j = 0; j < faces.size(); ++j) {
+      const auto& [k, neighbor_k] = faces[j];
+      const auto& neighbor_points = exchanged_faces_[k].neighbor_points;
+      destination_elements.push_back(destinations_[k].second);
+      source_elements.push_back(sources[neighbor_k].second);
+      points_of_faces.push_back(neighbor_points.size());
+      for (size_t f = 0; f < number_of_points; ++f) {
+        host_points(f, j) = f < neighbor_points.size() ? neighbor_points[f] : 0;
+      }
+    }
+    Kokkos::deep_copy(exec, points, host_points);
+    local_gathers_.push_back(LocalGather{
+        .destination = key.first,
+        .source = key.second,
+        .elements = to_device(exec, destination_elements,
+                              "DeviceFaceExchange local gather"),
+        .source_elements =
+            to_device(exec, source_elements, "DeviceFaceExchange local gather"),
+        .points = points,
+        .number_of_points =
+            same_points ? Kokkos::View<size_t*>{}
+                        : to_device(exec, points_of_faces,
+                                    "DeviceFaceExchange local gather")});
+  }
 }
 
 size_t DeviceFaceExchange::write(const Kokkos::DefaultExecutionSpace& exec,
@@ -192,6 +288,10 @@ void DeviceFaceExchange::build_gathers(
   std::vector<std::pair<std::pair<size_t, size_t>, std::vector<size_t>>>
       groups{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
+    // Faces whose neighbors are in the patch are read from the batches
+    if (local_[k]) {
+      continue;
+    }
     const auto key =
         std::pair{exchanged_faces_[k].neighbor_patch, destinations_[k].first};
     const auto group = std::ranges::find_if(
@@ -295,10 +395,43 @@ void DeviceFaceExchange::build_gathers(
 
 void DeviceFaceExchange::gather(
     const Kokkos::DefaultExecutionSpace& exec, const View& exterior,
-    const size_t destination,
+    const size_t destination, const std::vector<ConstView>& batches,
     const std::vector<std::pair<size_t, size_t>>& notices) {
   if (number_of_faces_ == 0) {
     return;
+  }
+  // The faces whose neighbors are in the patch, from the source batches
+  for (const LocalGather& gather : local_gathers_) {
+    if (gather.destination != destination) {
+      continue;
+    }
+    if (gather.source >= batches.size()) {
+      ERROR("No source batch " << gather.source << " among " << batches.size());
+    }
+    const ConstView& source = batches[gather.source];
+    const auto elements = gather.elements;
+    const auto source_elements = gather.source_elements;
+    const auto points = gather.points;
+    const auto number_of_points = gather.number_of_points;
+    const bool same_points = number_of_points.extent(0) == 0;
+    const size_t points_per_face = points.extent(0);
+    const size_t number_of_components = exterior.extent(1);
+    Kokkos::parallel_for(
+        "evolution::dg::dg_patch::DeviceFaceExchange::gather_local",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                            Kokkos::IndexType<size_t>>(
+            exec, 0,
+            points_per_face * number_of_components * elements.extent(0)),
+        KOKKOS_LAMBDA(const size_t index) {
+          const size_t f = index % points_per_face;
+          const size_t c = (index / points_per_face) % number_of_components;
+          const size_t j = index / (points_per_face * number_of_components);
+          if (not same_points and f >= number_of_points(j)) {
+            return;
+          }
+          exterior(f, c, elements(j)) =
+              source(points(f, j), c, source_elements(j));
+        });
   }
   if (not gathers_built_) {
     build_gathers(exec);

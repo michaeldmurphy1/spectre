@@ -1281,6 +1281,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
   const auto& meshes = patch_elements_.meshes();
   const auto& face_directions = patch_elements_.face_directions();
+  // The data that the exchanged faces whose neighbors are in the patch read
+  const auto exchanged = exchange_batches();
   std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>> packaged{};
   packaged.reserve(packaged_data_.size());
   for (const auto& face_data : packaged_data_) {
@@ -1302,7 +1304,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       nonconforming_faces_.apply(exec, face, exterior_data_[face].view());
     }
     // The neighbors' data of the faces exchanged in device memory
-    face_exchange_.gather(exec, exterior_data_[face].view(), face,
+    face_exchange_.gather(exec, exterior_data_[face].view(), face, exchanged,
                           device_notices_);
     // On the points of each element's face (the faces of patches with
     // several meshes are padded, see `evolution::dg::dg_patch::PatchMeshes`)
@@ -1328,7 +1330,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       }
       // The data on the mortars is that of the last `prepare_send()`
       face_exchange_.gather(exec, faces.exterior.view(),
-                            face_directions.size() + g, device_notices_);
+                            face_directions.size() + g, exchanged,
+                            device_notices_);
       boundary_terms_on_device(exec, make_not_null(&faces.corrections),
                                faces.packaged_on_mortar, faces.exterior);
       faces.from_mortar.apply(exec, faces.corrections_on_face.view(),
@@ -1345,7 +1348,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       }
       face_exchange_.gather(exec, batch.exterior.view(),
                             face_directions.size() + mortar_faces_.size() + b,
-                            device_notices_);
+                            exchanged, device_notices_);
       boundary_terms_on_device(exec, make_not_null(&batch.corrections),
                                batch.packaged_on_mortar, batch.exterior, {},
                                batch.mortar_points);

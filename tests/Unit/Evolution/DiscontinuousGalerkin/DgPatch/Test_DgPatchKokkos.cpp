@@ -451,12 +451,15 @@ void test_exchanged_faces() {
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       CAPTURE(patch);
       const auto& patch_packaged = gsl::at(packaged, substep)[patch];
+      // The batches of the faces whose neighbors are in the patch
+      const std::vector<evolution::dg::dg_patch::DeviceFaceExchange::ConstView>
+          batches(patch_packaged.begin(), patch_packaged.end());
       for (size_t face = 0; face < 6; ++face) {
         CAPTURE(elements[patch].face_directions()[face]);
         const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
             "exterior", patch_packaged[face].extent(0), 3, 1};
         Kokkos::deep_copy(exterior, 7.0);
-        exchanges[patch].gather(exec, exterior, face,
+        exchanges[patch].gather(exec, exterior, face, batches,
                                 gsl::at(notices, substep)[patch]);
         const auto host_exterior =
             Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
@@ -573,7 +576,9 @@ void test_exchanged_projected_faces() {
       const size_t mortar_points = face.mortar_mesh.number_of_grid_points();
       const Kokkos::View<double***, Kokkos::LayoutLeft> exterior{
           "exterior", mortar_points, 3, 1};
-      exchanges[patch].gather(exec, exterior, k, notices[patch]);
+      exchanges[patch].gather(exec, exterior, k,
+                              {sources[patch].begin(), sources[patch].end()},
+                              notices[patch]);
       const auto host_exterior =
           Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exterior);
 

@@ -45,12 +45,17 @@ void constraint_gammas_on_device(
                                     << number_of_elements << " elements");
   }
 #endif  // SPECTRE_DEBUG
+  // A flat range over the grid points of all elements, the grid point index
+  // fastest, which keeps all threads busy for any shape of the batches (e.g.
+  // one grid point per element in DG patches with several meshes)
   Kokkos::parallel_for(
       "gh::constraint_gammas_on_device",
-      Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<2>,
-                            Kokkos::IndexType<size_t>>(
-          exec, {0, 0}, {number_of_points, number_of_elements}),
-      KOKKOS_LAMBDA(const size_t point, const size_t element) {
+      Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                          Kokkos::IndexType<size_t>>(
+          exec, 0, number_of_points * number_of_elements),
+      KOKKOS_LAMBDA(const size_t index) {
+        const size_t point = index % number_of_points;
+        const size_t element = index / number_of_points;
         const std::array<double, 3> x{coordinates[0](point, element),
                                       coordinates[1](point, element),
                                       coordinates[2](point, element)};

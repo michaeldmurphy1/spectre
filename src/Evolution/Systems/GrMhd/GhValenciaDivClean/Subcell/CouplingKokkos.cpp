@@ -40,11 +40,15 @@ KOKKOS_FORCEINLINE_FUNCTION void write_at(const BatchTensor& batch,
   }
 }
 
-Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<2>,
-                      Kokkos::IndexType<size_t>>
+// A flat range over the grid points of all elements, with index
+// `i + number_of_points * e` for grid point `i` of element `e`. Unlike a
+// range over (grid point, element), it keeps all threads busy for any shape of
+// the batches, e.g. for one grid point per element (DG patches with several
+// meshes) or one element.
+Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>
 policy(const Kokkos::DefaultExecutionSpace& exec, const size_t number_of_points,
        const size_t number_of_elements) {
-  return {exec, {0, 0}, {number_of_points, number_of_elements}};
+  return {exec, 0, number_of_points * number_of_elements};
 }
 }  // namespace
 
@@ -81,7 +85,9 @@ void grmhd_spacetime_on_device(
   Kokkos::parallel_for(
       "grmhd::GhValenciaDivClean::subcell::grmhd_spacetime_on_device",
       policy(exec, number_of_points, number_of_elements),
-      KOKKOS_LAMBDA(const size_t i, const size_t e) {
+      KOKKOS_LAMBDA(const size_t index) {
+        const size_t i = index % number_of_points;
+        const size_t e = index / number_of_points;
         const auto g = make_at_index(spacetime_metric, i, e);
         const auto pi_i = make_at_index(pi, i, e);
         const auto phi_i = make_at_index(phi, i, e);
@@ -210,7 +216,9 @@ void fixing_metric_on_device(
   Kokkos::parallel_for(
       "grmhd::GhValenciaDivClean::subcell::fixing_metric_on_device",
       policy(exec, number_of_points, number_of_elements),
-      KOKKOS_LAMBDA(const size_t i, const size_t e) {
+      KOKKOS_LAMBDA(const size_t index) {
+        const size_t i = index % number_of_points;
+        const size_t e = index / number_of_points;
         const auto g = make_at_index(spacetime_metric, i, e);
         const tnsr::ii<double, 3> spatial_metric =
             gr::device::spatial_metric(g);
@@ -243,7 +251,9 @@ void add_stress_energy_to_dt_pi_on_device(
       "grmhd::GhValenciaDivClean::subcell::"
       "add_stress_energy_to_dt_pi_on_device",
       policy(exec, number_of_points, number_of_elements),
-      KOKKOS_LAMBDA(const size_t i, const size_t e) {
+      KOKKOS_LAMBDA(const size_t index) {
+        const size_t i = index % number_of_points;
+        const size_t e = index / number_of_points;
         if (skip_some and skipped_elements(e)) {
           return;
         }

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -122,17 +123,32 @@ void zero_device_elements(
  * `::dg::project_to_mortar` and `::dg::project_from_mortar` do, as device
  * operators on batches of faces.
  *
- * \details The operators act on the points of the faces and mortars as one
- * dimension (extents \f$(1, n, 1)\f$), with dense matrices extracted from
- * the host projections by projecting delta functions.
+ * \details Where the projections are tensor products (see
+ * `mortar_projection_matrices_in_dimensions()`), the operators apply the
+ * matrices of the dimensions that project, the first dimension first, to the
+ * points of the faces and mortars (extents \f$(n_0, n_1, 1)\f$). Otherwise
+ * (spherical-harmonic bases) they act on the points as one dimension
+ * (extents \f$(1, n, 1)\f$), with dense matrices extracted from the host
+ * projections by projecting delta functions
+ * (`mortar_projection_matrices()`).
  */
 std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
     const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
     const std::array<Spectral::SegmentSize, 2>& mortar_size);
 
-/// The dense matrices of `device_mortar_projections()`: onto the mortar
-/// (mortar points by face points) and back (face points by mortar points)
+/// The dense matrices of the projections onto the mortar (mortar points by
+/// face points) and back (face points by mortar points)
 std::pair<Matrix, Matrix> mortar_projection_matrices(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size);
+
+/// The matrices of the projections onto the mortar and back in each dimension
+/// of the face, as `Spectral::projection_matrices()` gives them to
+/// `::dg::project_to_mortar` and `::dg::project_from_mortar` (empty in
+/// dimensions without projection), or `std::nullopt` if the projections
+/// aren't tensor products (spherical-harmonic bases)
+std::optional<std::pair<std::array<Matrix, 2>, std::array<Matrix, 2>>>
+mortar_projection_matrices_in_dimensions(
     const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
     const std::array<Spectral::SegmentSize, 2>& mortar_size);
 

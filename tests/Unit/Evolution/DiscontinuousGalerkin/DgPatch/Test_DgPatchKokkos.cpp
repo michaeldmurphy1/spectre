@@ -977,6 +977,9 @@ void test_mortar_projections() {
   };
   check(Mesh<2>{{{4, 5}}, Basis::Legendre, Quadrature::GaussLobatto},
         Mesh<2>{{{6, 5}}, Basis::Legendre, Quadrature::GaussLobatto});
+  // Projections in both dimensions
+  check(Mesh<2>{{{4, 7}}, Basis::Legendre, Quadrature::GaussLobatto},
+        Mesh<2>{{{6, 8}}, Basis::Legendre, Quadrature::GaussLobatto});
   check(Mesh<2>{{{13, 7}},
                 {{Basis::Fourier, Basis::Legendre}},
                 {{Quadrature::Equiangular, Quadrature::GaussLobatto}}},

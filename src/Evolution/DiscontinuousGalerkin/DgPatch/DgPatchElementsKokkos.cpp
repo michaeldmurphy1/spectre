@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <tuple>
@@ -46,6 +47,7 @@
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/MakeArray.hpp"
 
 namespace evolution::dg::dg_patch {
 std::vector<Direction<3>> face_directions(const Mesh<3>& mesh) {
@@ -607,15 +609,62 @@ void zero_device_elements(
 std::pair<DeviceMatrixStages, DeviceMatrixStages> device_mortar_projections(
     const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
     const std::array<Spectral::SegmentSize, 2>& mortar_size) {
+  using Stage = DeviceMatrixStages::Stage;
+  if (const auto in_dimensions = mortar_projection_matrices_in_dimensions(
+          face_mesh, mortar_mesh, mortar_size);
+      in_dimensions.has_value()) {
+    const auto stages = [](const std::array<Matrix, 2>& matrices) {
+      std::vector<Stage> result{};
+      for (size_t d = 0; d < 2; ++d) {
+        if (gsl::at(matrices, d).rows() != 0) {
+          result.push_back(
+              Stage{.dimension = d, .matrices = {gsl::at(matrices, d)}});
+        }
+      }
+      return result;
+    };
+    auto to_mortar = stages(in_dimensions->first);
+    auto from_mortar = stages(in_dimensions->second);
+    if (not to_mortar.empty() and not from_mortar.empty()) {
+      return {
+          DeviceMatrixStages{to_mortar, Index<3>{face_mesh.extents(0),
+                                                 face_mesh.extents(1), 1}},
+          DeviceMatrixStages{from_mortar, Index<3>{mortar_mesh.extents(0),
+                                                   mortar_mesh.extents(1), 1}}};
+    }
+  }
   auto [to_mortar, from_mortar] =
       mortar_projection_matrices(face_mesh, mortar_mesh, mortar_size);
   const size_t face_points = face_mesh.number_of_grid_points();
   const size_t mortar_points = mortar_mesh.number_of_grid_points();
-  using Stage = DeviceMatrixStages::Stage;
   return {DeviceMatrixStages{{Stage{1, {std::move(to_mortar)}}},
                              Index<3>{1, face_points, 1}},
           DeviceMatrixStages{{Stage{1, {std::move(from_mortar)}}},
                              Index<3>{1, mortar_points, 1}}};
+}
+
+std::optional<std::pair<std::array<Matrix, 2>, std::array<Matrix, 2>>>
+mortar_projection_matrices_in_dimensions(
+    const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
+    const std::array<Spectral::SegmentSize, 2>& mortar_size) {
+  // As `Spectral::project`, which projects spherical-harmonic meshes with
+  // Spherepack
+  for (const auto& mesh : {face_mesh, mortar_mesh}) {
+    if (alg::any_of(mesh.basis(), [](const Spectral::Basis basis) {
+          return basis == Spectral::Basis::SphericalHarmonic;
+        })) {
+      return std::nullopt;
+    }
+  }
+  const auto full = make_array<2>(Spectral::SegmentSize::Full);
+  const auto copy =
+      [](const std::array<std::reference_wrapper<const Matrix>, 2>& matrices) {
+        return std::array<Matrix, 2>{matrices[0].get(), matrices[1].get()};
+      };
+  return std::pair{copy(Spectral::projection_matrices(face_mesh, mortar_mesh,
+                                                      full, mortar_size)),
+                   copy(Spectral::projection_matrices(mortar_mesh, face_mesh,
+                                                      mortar_size, full))};
 }
 
 std::pair<Matrix, Matrix> mortar_projection_matrices(

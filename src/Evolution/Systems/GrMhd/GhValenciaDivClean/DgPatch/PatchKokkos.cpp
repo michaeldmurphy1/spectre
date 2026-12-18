@@ -638,6 +638,22 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         continue;
       }
       MortarBatch batch{.face = face, .faces = projected_faces[face]};
+      // The meshes of the faces and their mortars, and whether their
+      // projections are tensor products
+      std::vector<Mesh<2>> face_meshes{};
+      std::vector<Mesh<2>> mortar_meshes{};
+      bool tensor_product = true;
+      for (const size_t k : batch.faces) {
+        const auto& exchanged = exchanged_faces[k];
+        face_meshes.push_back(
+            patch_elements_.slot_meshes()[exchanged.slot].on_interface(
+                face_directions[face].dimension()));
+        mortar_meshes.push_back(exchanged.mortar_mesh);
+        tensor_product =
+            tensor_product and
+            evolution::dg::dg_patch::DeviceFaceProjections::supports(
+                face_meshes.back(), mortar_meshes.back());
+      }
       std::vector<size_t> slots{};
       std::vector<size_t> face_points{};
       std::vector<size_t> mortar_points{};
@@ -650,10 +666,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         const Mesh<2> face_mesh =
             patch_elements_.slot_meshes()[exchanged.slot].on_interface(
                 face_directions[face].dimension());
-        const auto& projection =
-            projections_of(face_mesh, exchanged.mortar_mesh);
-        const Matrix& to = std::get<2>(projection);
-        const Matrix& from = std::get<3>(projection);
         slots.push_back(exchanged.slot);
         face_points.push_back(face_mesh.number_of_grid_points());
         mortar_points.push_back(exchanged.mortar_mesh.number_of_grid_points());
@@ -661,6 +673,13 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
             std::max(batch.max_face_points, face_points.back());
         batch.max_mortar_points =
             std::max(batch.max_mortar_points, mortar_points.back());
+        if (tensor_product) {
+          continue;
+        }
+        const auto& projection =
+            projections_of(face_mesh, exchanged.mortar_mesh);
+        const Matrix& to = std::get<2>(projection);
+        const Matrix& from = std::get<3>(projection);
         // Column-major
         to_offsets.push_back(to_mortar.size());
         for (size_t column = 0; column < to.columns(); ++column) {
@@ -676,6 +695,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         }
       }
       batch.slots = to_device(slots, "DG patch mortar batch slots");
+      if (tensor_product) {
+        batch.projections.emplace(exec, face_meshes, mortar_meshes);
+      }
       batch.face_points = to_device(face_points, "DG patch mortar batch");
       batch.mortar_points = to_device(mortar_points, "DG patch mortar batch");
       batch.to_mortar_offsets = to_device(to_offsets, "DG patch mortar batch");
@@ -1113,6 +1135,12 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
                           faces.packaged_on_face.view());
   }
   for (const MortarBatch& batch : mortar_batches_) {
+    if (batch.projections.has_value()) {
+      batch.projections->to_mortars(exec, batch.packaged_on_mortar.view(),
+                                    packaged_data_[batch.face].view(),
+                                    batch.slots);
+      continue;
+    }
     evolution::dg::dg_patch::apply_matrix_products(
         exec, "GhValenciaDivClean::dg_patch::project_onto_mortars",
         batch.faces.size(), batch.max_mortar_points,
@@ -1321,6 +1349,11 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       boundary_terms_on_device(exec, make_not_null(&batch.corrections),
                                batch.packaged_on_mortar, batch.exterior, {},
                                batch.mortar_points);
+      if (batch.projections.has_value()) {
+        batch.projections->from_mortars(exec, corrections_[face].view(),
+                                        batch.slots, batch.corrections.view());
+        continue;
+      }
       evolution::dg::dg_patch::apply_matrix_products(
           exec, "GhValenciaDivClean::dg_patch::project_from_mortars",
           batch.faces.size(), batch.max_face_points,

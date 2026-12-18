@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceProjectionsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/NonconformingAndFdFaces.hpp"
@@ -537,13 +539,16 @@ class Patch {
   // of a direction whose data is projected onto their mortars, in one batch
   // padded to the most points of a mortar (see
   // `evolution::dg::dg_patch::PatchMeshes`): their indices among the
-  // exchanged faces and slots, the points of each face and of its mortar, the
-  // projections onto the mortars and back (column-major, each face's at its
-  // offsets), and the data and corrections on the mortars
+  // exchanged faces and slots, the projections onto the mortars and back in
+  // each dimension (`projections`), or where they aren't tensor products the
+  // points of each face and of its mortar and the dense projections
+  // (column-major, each face's at its offsets), and the data and corrections
+  // on the mortars
   struct MortarBatch {
     size_t face = 0;
     std::vector<size_t> faces{};
     Kokkos::View<size_t*> slots{};
+    std::optional<evolution::dg::dg_patch::DeviceFaceProjections> projections{};
     Kokkos::View<size_t*> face_points{};
     Kokkos::View<size_t*> mortar_points{};
     Kokkos::View<size_t*> to_mortar_offsets{};

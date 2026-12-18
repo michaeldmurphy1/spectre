@@ -5,6 +5,7 @@ set(LIBRARY "Test_DgPatch")
 
 set(LIBRARY_SOURCES
   Test_DgPatchKokkos.cpp
+  Test_FaceProjectionsKokkos.cpp
   Test_PatchMeshesKokkos.cpp
   )
 

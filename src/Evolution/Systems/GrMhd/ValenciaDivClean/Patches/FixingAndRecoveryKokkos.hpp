@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/DeferredPointwiseStatusKokkos.hpp"
@@ -90,11 +91,14 @@ class FixingAndRecovery {
     /// failed since the last `reset()`, in the order of a step. The
     /// `context`, e.g. "the dense output at time 1.5 of ", goes before the
     /// description of the element. Waits for `exec`. See
-    /// `FixingAndRecovery::check()`.
+    /// `FixingAndRecovery::check()`; with `element_offsets` (see
+    /// `set_element_offsets()`) the variables are batches of all grid points
+    /// and a failure is reported with the element of its grid point.
     void check(const Kokkos::DefaultExecutionSpace& exec,
                const evolution::patches::PatchElements& patch_elements,
                size_t number_of_grid_points, size_t number_of_face_points,
-               const std::string& context = "") const;
+               const std::string& context = "",
+               const std::vector<size_t>& element_offsets = {}) const;
 
    private:
     friend class FixingAndRecovery;
@@ -124,6 +128,20 @@ class FixingAndRecovery {
       const FixConservatives& fix_conservatives,
       const PrimitiveFromConservativeOptions&
           primitive_from_conservative_options);
+
+  /*!
+   * \brief Let the functions take the variables of elements of several meshes
+   * (e.g. of a DG patch with several meshes) as batches of all grid points,
+   * with the grid points of element `k` from `offsets[k]` to `offsets[k + 1]`
+   * (excluded), and `device_offsets` the same on the device.
+   *
+   * \details The per-element decisions of the fixing and the recovery are
+   * then made for these elements, and failures are reported with the element
+   * of the failed grid point. Without offsets, the elements are those of the
+   * batches.
+   */
+  void set_element_offsets(std::vector<size_t> offsets,
+                           Kokkos::View<const size_t*> device_offsets);
 
   const EquationsOfState::EquationOfState<true, 3>& equation_of_state() const {
     return *equation_of_state_;
@@ -238,6 +256,9 @@ class FixingAndRecovery {
   Kokkos::View<bool*> primitive_recovery_scratch_{};
   // The failures of the substep since the last `reset_statuses()`
   Statuses statuses_{};
+  // See `set_element_offsets()`
+  std::vector<size_t> element_offsets_{};
+  Kokkos::View<const size_t*> device_element_offsets_{};
 };
 }  // namespace grmhd::ValenciaDivClean::patches
 #endif  // SPECTRE_KOKKOS

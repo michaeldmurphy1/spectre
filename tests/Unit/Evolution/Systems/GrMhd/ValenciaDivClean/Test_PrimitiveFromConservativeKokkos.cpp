@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <random>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -240,7 +241,8 @@ template <typename OrderedListOfSchemes, bool EnforcePhysicality>
 PointwiseStatusSummary recover_on_device(
     const gsl::not_null<DeviceBatch*> batch,
     const EquationsOfState::EquationOfState<true, 3>& eos,
-    const grmhd::ValenciaDivClean::PrimitiveFromConservativeOptions& options) {
+    const grmhd::ValenciaDivClean::PrimitiveFromConservativeOptions& options,
+    const Kokkos::View<const size_t*>& element_offsets = {}) {
   namespace VTags = grmhd::ValenciaDivClean::Tags;
   return grmhd::ValenciaDivClean::primitive_from_conservative_on_device<
       OrderedListOfSchemes, EnforcePhysicality>(
@@ -250,7 +252,8 @@ PointwiseStatusSummary recover_on_device(
       batch->view<VTags::TildeB<>>(), batch->view<VTags::TildePhi>(),
       batch->view<gr::Tags::SpatialMetric<DataVector, 3>>(),
       batch->view<gr::Tags::InverseSpatialMetric<DataVector, 3>>(),
-      batch->view<gr::Tags::SqrtDetSpatialMetric<DataVector>>(), eos, options);
+      batch->view<gr::Tags::SqrtDetSpatialMetric<DataVector>>(), eos, options,
+      nullptr, element_offsets);
 }
 
 // Recovers the primitives of an element on the host, starting from
@@ -324,6 +327,117 @@ bool check_on_device(
   return all_succeeded;
 }
 
+// The variables of all elements one after the other, as of one element
+template <typename T>
+T join(const std::vector<Conservatives>& cons, T Conservatives::* member) {
+  size_t number_of_points = 0;
+  for (const auto& element_cons : cons) {
+    number_of_points += get(element_cons.tilde_d).size();
+  }
+  auto result = make_with_value<T>(DataVector(number_of_points), 0.0);
+  size_t offset = 0;
+  for (const auto& element_cons : cons) {
+    const T& part = element_cons.*member;
+    for (size_t i = 0; i < result.size(); ++i) {
+      for (size_t p = 0; p < part[i].size(); ++p) {
+        result[i][offset + p] = part[i][p];
+      }
+    }
+    offset += get(element_cons.tilde_d).size();
+  }
+  return result;
+}
+
+// The grid points `offset` to `offset + number_of_points` of `variables`
+template <typename TagsList>
+Variables<TagsList> points_of(const Variables<TagsList>& variables,
+                              const size_t offset,
+                              const size_t number_of_points) {
+  Variables<TagsList> result{number_of_points};
+  tmpl::for_each<TagsList>([&](auto tag_v) {
+    using Tag = tmpl::type_from<decltype(tag_v)>;
+    for (size_t i = 0; i < get<Tag>(result).size(); ++i) {
+      for (size_t p = 0; p < number_of_points; ++p) {
+        get<Tag>(result)[i][p] = get<Tag>(variables)[i][offset + p];
+      }
+    }
+  });
+  return result;
+}
+
+// A batch of all grid points (one batch element) as one grid point per batch
+// element, the same memory, as `primitive_from_conservative_on_device` takes
+// batches with element offsets
+template <typename TagsList>
+PatchVariables<TagsList> points_as_elements(
+    const PatchVariables<TagsList>& variables) {
+  const auto& view = variables.view();
+  using View = std::decay_t<decltype(view)>;
+  return PatchVariables<TagsList>{View{
+      view.data(), Kokkos::LayoutStride(1, 1, view.extent(1), view.stride(1),
+                                        view.extent(0), 1)}};
+}
+
+// Recovers the primitives of elements with different numbers of grid points,
+// stored as one grid point per batch element with element offsets (as DG
+// patches with several meshes do), and checks them against the host's
+// recovery of each element and bitwise against the device's recovery of each
+// element as a batch of its own. The elements decide the cutoff for the
+// inversion each, as on the host.
+template <typename OrderedListOfSchemes>
+void check_with_element_offsets(
+    const std::vector<Conservatives>& cons,
+    const EquationsOfState::EquationOfState<true, 3>& eos,
+    const grmhd::ValenciaDivClean::PrimitiveFromConservativeOptions& options) {
+  CAPTURE(pretty_type::get_name<OrderedListOfSchemes>());
+  std::vector<size_t> offsets{0};
+  for (const auto& element_cons : cons) {
+    offsets.push_back(offsets.back() + get(element_cons.tilde_d).size());
+  }
+  const Conservatives all_cons{
+      .tilde_d = join(cons, &Conservatives::tilde_d),
+      .tilde_ye = join(cons, &Conservatives::tilde_ye),
+      .tilde_tau = join(cons, &Conservatives::tilde_tau),
+      .tilde_s = join(cons, &Conservatives::tilde_s),
+      .tilde_b = join(cons, &Conservatives::tilde_b),
+      .tilde_phi = join(cons, &Conservatives::tilde_phi),
+      .spatial_metric = join(cons, &Conservatives::spatial_metric),
+      .inv_spatial_metric = join(cons, &Conservatives::inv_spatial_metric),
+      .sqrt_det_spatial_metric =
+          join(cons, &Conservatives::sqrt_det_spatial_metric)};
+  auto batch = to_device({all_cons}, initial_primitives(offsets.back()));
+  DeviceBatch points{.conservatives = points_as_elements(batch.conservatives),
+                     .primitives = points_as_elements(batch.primitives)};
+  const Kokkos::DefaultExecutionSpace exec{};
+  const Kokkos::View<size_t*> device_offsets{"offsets", offsets.size()};
+  Kokkos::deep_copy(
+      exec, device_offsets,
+      Kokkos::View<const size_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>{
+          offsets.data(), offsets.size()});
+  const PointwiseStatusSummary status =
+      recover_on_device<OrderedListOfSchemes, true>(make_not_null(&points), eos,
+                                                    options, device_offsets);
+  CHECK(status.number_of_failures == 0);
+  const auto device_prims = primitives_to_host(batch);
+  REQUIRE(device_prims.size() == 1);
+  for (size_t e = 0; e < cons.size(); ++e) {
+    CAPTURE(e);
+    const size_t number_of_points = offsets[e + 1] - offsets[e];
+    auto expected = initial_primitives(number_of_points);
+    REQUIRE(recover_on_host<OrderedListOfSchemes, true>(
+        make_not_null(&expected), cons[e], eos, options));
+    const auto element_prims =
+        points_of(device_prims[0], offsets[e], number_of_points);
+    auto element_batch =
+        to_device({cons[e]}, initial_primitives(number_of_points));
+    recover_on_device<OrderedListOfSchemes, true>(make_not_null(&element_batch),
+                                                  eos, options);
+    CHECK(element_prims == primitives_to_host(element_batch)[0]);
+    const Approx custom_approx = Approx::custom().epsilon(1.e-10).scale(1.0);
+    CHECK_VARIABLES_CUSTOM_APPROX(element_prims, expected, custom_approx);
+  }
+}
+
 template <typename OrderedListOfSchemes>
 void test_recovery(const gsl::not_null<std::mt19937*> generator,
                    const EquationsOfState::EquationOfState<true, 3>& eos) {
@@ -365,6 +479,21 @@ void test_recovery(const gsl::not_null<std::mt19937*> generator,
           element_cutoff_options.cutoff_d_for_inversion());
   CHECK(check_on_device<OrderedListOfSchemes, true>(batch_cons, eos,
                                                     element_cutoff_options));
+
+  // The same with elements of different numbers of grid points, stored with
+  // element offsets
+  std::vector<Conservatives> offset_cons{};
+  offset_cons.reserve(3);
+  for (size_t e = 0; e < 3; ++e) {
+    offset_cons.push_back(
+        random_conservatives(generator, eos, 13 + 7 * e, e == 1 ? 1.e-4 : 1.0));
+  }
+  REQUIRE(max(get(offset_cons[1].tilde_d)) <
+          element_cutoff_options.cutoff_d_for_inversion());
+  REQUIRE(max(get(offset_cons[0].tilde_d)) >
+          element_cutoff_options.cutoff_d_for_inversion());
+  check_with_element_offsets<OrderedListOfSchemes>(offset_cons, eos,
+                                                   element_cutoff_options);
 }
 
 // The recovery continues past failures, which are reported with their element

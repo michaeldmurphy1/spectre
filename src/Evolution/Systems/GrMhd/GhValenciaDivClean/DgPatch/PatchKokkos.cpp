@@ -186,6 +186,16 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     ERROR("Patches with several meshes don't support moving meshes yet.");
   }
   volume_terms_ = VolumeTermsOnDevice{exec, meshes, gauge_};
+  // The fixing and the recovery decide some things per element (e.g. whether
+  // the whole grid is below a density cutoff)
+  if (meshes.has_several_meshes()) {
+    std::vector<size_t> offsets(meshes.number_of_elements() + 1);
+    for (size_t slot = 0; slot < offsets.size(); ++slot) {
+      offsets[slot] = meshes.offset(slot);
+    }
+    fixing_.set_element_offsets(std::move(offsets),
+                                meshes.device_tables().offsets);
+  }
   volume_dt_ = PatchVariables<subcell::dt_tags_on_device>{
       exec, number_of_grid_points(), number_of_batch_elements()};
   fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{

@@ -38,7 +38,8 @@ Kokkos::View<const bool*> assume_non_zero_magnetic_field_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     const typename ::Tags::PatchView<Tags::TildeB<>>::type& tilde_b,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* const scratch) {
+    Kokkos::View<bool*>* const scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   const size_t number_of_grid_points = get<0>(tilde_b).extent(0);
   const size_t number_of_elements = get<0>(tilde_b).extent(1);
   const Kokkos::View<bool*> result = scratch_view(
@@ -54,6 +55,36 @@ Kokkos::View<const bool*> assume_non_zero_magnetic_field_on_device(
   const auto tilde_b_y = get<1>(tilde_b);
   const auto tilde_b_z = get<2>(tilde_b);
   using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+  if (element_offsets.extent(0) > 0) {
+    ASSERT(number_of_grid_points == 1,
+           "With element offsets the batch must hold one grid point per "
+           "element, not "
+               << number_of_grid_points);
+    Kokkos::parallel_for(
+        "AssumeNonZeroMagneticField",
+        TeamPolicy(exec, static_cast<int>(element_offsets.extent(0) - 1),
+                   Kokkos::AUTO),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const auto k = static_cast<size_t>(team.league_rank());
+          const size_t first = element_offsets(k);
+          const size_t end = element_offsets(k + 1);
+          double max_abs_tilde_b = 0.0;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, first, end),
+              [&](const size_t p, double& local_max) {
+                local_max = Kokkos::max(
+                    local_max,
+                    Kokkos::max(Kokkos::abs(tilde_b_x(0, p)),
+                                Kokkos::max(Kokkos::abs(tilde_b_y(0, p)),
+                                            Kokkos::abs(tilde_b_z(0, p)))));
+              },
+              Kokkos::Max<double>(max_abs_tilde_b));
+          const bool non_zero = max_abs_tilde_b > 0.0;
+          Kokkos::parallel_for(Kokkos::TeamThreadRange(team, first, end),
+                               [&](const size_t p) { result(p) = non_zero; });
+        });
+    return result;
+  }
   Kokkos::parallel_for(
       "AssumeNonZeroMagneticField",
       TeamPolicy(exec, static_cast<int>(number_of_elements), Kokkos::AUTO),
@@ -177,7 +208,8 @@ template PointwiseStatusSummary fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* per_element_scratch);
+    Kokkos::View<bool*>* per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets);
 template void fix_conservatives_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     gsl::not_null<PatchVariables<FixConservativesOnDeviceTags>*> conservatives,
@@ -192,6 +224,7 @@ template void fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* per_element_scratch);
+    Kokkos::View<bool*>* per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets);
 }  // namespace grmhd::ValenciaDivClean
 #endif  // SPECTRE_KOKKOS

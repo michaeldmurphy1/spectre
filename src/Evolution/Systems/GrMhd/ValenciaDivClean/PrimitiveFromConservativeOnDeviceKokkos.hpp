@@ -80,6 +80,12 @@ using primitive_recovery_snapshot_tags =
  * `per_element_scratch`, if given, holds the per-element decision whether
  * \f$\tilde{D}\f$ is below the cutoff between calls (see `scratch_view`), so
  * that it isn't allocated every time.
+ *
+ * `element_offsets`, if given, describe a batch of elements of different
+ * meshes stored as one grid point per batch element (e.g. a DG patch with
+ * several meshes, see `evolution::dg::dg_patch::PatchMeshes`): element `k`
+ * holds the batch elements `element_offsets(k)` to `element_offsets(k + 1)`
+ * (excluded), and the per-element decision is made for these elements.
  */
 template <typename OrderedListOfPrimitiveRecoverySchemes,
           bool EnforcePhysicality>
@@ -102,7 +108,8 @@ PointwiseStatusSummary primitive_from_conservative_on_device(
         sqrt_det_spatial_metric,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const PrimitiveFromConservativeOptions& primitive_from_conservative_options,
-    Kokkos::View<bool*>* per_element_scratch = nullptr);
+    Kokkos::View<bool*>* per_element_scratch = nullptr,
+    const Kokkos::View<const size_t*>& element_offsets = {});
 
 template <typename OrderedListOfPrimitiveRecoverySchemes,
           bool EnforcePhysicality>
@@ -127,7 +134,8 @@ void primitive_from_conservative_on_device(
         sqrt_det_spatial_metric,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const PrimitiveFromConservativeOptions& primitive_from_conservative_options,
-    Kokkos::View<bool*>* per_element_scratch = nullptr);
+    Kokkos::View<bool*>* per_element_scratch = nullptr,
+    const Kokkos::View<const size_t*>& element_offsets = {});
 /// @}
 
 /// @{

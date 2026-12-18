@@ -69,6 +69,12 @@ using fix_conservatives_snapshot_tags =
  *
  * `per_element_scratch`, if given, holds the per-element decision between
  * calls (see `scratch_view`), so that it isn't allocated every time.
+ *
+ * `element_offsets`, if given, describe a batch of elements of different
+ * meshes stored as one grid point per batch element (e.g. a DG patch with
+ * several meshes, see `evolution::dg::dg_patch::PatchMeshes`): element `k`
+ * holds the batch elements `element_offsets(k)` to `element_offsets(k + 1)`
+ * (excluded), and the per-element decision is made for these elements.
  */
 /// @{
 template <typename BatchTags>
@@ -84,7 +90,8 @@ PointwiseStatusSummary fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* per_element_scratch = nullptr);
+    Kokkos::View<bool*>* per_element_scratch = nullptr,
+    const Kokkos::View<const size_t*>& element_offsets = {});
 
 template <typename BatchTags>
 void fix_conservatives_on_device(
@@ -101,7 +108,8 @@ void fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* per_element_scratch = nullptr);
+    Kokkos::View<bool*>* per_element_scratch = nullptr,
+    const Kokkos::View<const size_t*>& element_offsets = {});
 /// @}
 
 /// @{

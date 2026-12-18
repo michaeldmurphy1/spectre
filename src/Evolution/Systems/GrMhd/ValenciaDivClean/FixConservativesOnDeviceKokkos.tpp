@@ -42,11 +42,15 @@ struct AtGridPointOfBatch {
 };
 
 // Whether to assume a non-zero magnetic field on each element, as
-// `FixConservatives::assume_non_zero_magnetic_field` decides for an element
+// `FixConservatives::assume_non_zero_magnetic_field` decides for an element.
+// With `element_offsets`, the batch holds one grid point per element and the
+// decision of each range of grid points between consecutive offsets is stored
+// at each of its grid points (see `fix_conservatives_on_device`).
 Kokkos::View<const bool*> assume_non_zero_magnetic_field_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     const typename ::Tags::PatchView<Tags::TildeB<>>::type& tilde_b,
-    const FixConservatives& fix_conservatives, Kokkos::View<bool*>* scratch);
+    const FixConservatives& fix_conservatives, Kokkos::View<bool*>* scratch,
+    const Kokkos::View<const size_t*>& element_offsets);
 
 // Fixes with a `PointwiseStatusSummary` result if `status` is `nullptr`, and
 // else records the status in `*status`
@@ -64,11 +68,13 @@ PointwiseStatusSummary fix_conservatives_impl(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   const auto& tilde_b = get<::Tags::PatchView<Tags::TildeB<>>>(*conservatives);
   const Kokkos::View<const bool*> assume_non_zero_magnetic_field =
       assume_non_zero_magnetic_field_on_device(exec, tilde_b, fix_conservatives,
-                                               per_element_scratch);
+                                               per_element_scratch,
+                                               element_offsets);
   // The variables are both arguments and results. This is safe because the
   // arguments at a grid point are read before the results there are written.
   return apply_pointwise_on_device_with_status<AtGridPointOfBatch>(
@@ -100,10 +106,12 @@ PointwiseStatusSummary fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   return FixConservativesOnDevice_detail::fix_conservatives_impl(
       exec, conservatives, nullptr, spatial_metric, inv_spatial_metric,
-      sqrt_det_spatial_metric, fix_conservatives, per_element_scratch);
+      sqrt_det_spatial_metric, fix_conservatives, per_element_scratch,
+      element_offsets);
 }
 
 template <typename BatchTags>
@@ -122,10 +130,12 @@ void fix_conservatives_on_device(
         gr::Tags::SqrtDetSpatialMetric<DataVector>>::type&
         sqrt_det_spatial_metric,
     const FixConservatives& fix_conservatives,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   FixConservativesOnDevice_detail::fix_conservatives_impl(
       exec, conservatives, status.get(), spatial_metric, inv_spatial_metric,
-      sqrt_det_spatial_metric, fix_conservatives, per_element_scratch);
+      sqrt_det_spatial_metric, fix_conservatives, per_element_scratch,
+      element_offsets);
 }
 
 }  // namespace grmhd::ValenciaDivClean

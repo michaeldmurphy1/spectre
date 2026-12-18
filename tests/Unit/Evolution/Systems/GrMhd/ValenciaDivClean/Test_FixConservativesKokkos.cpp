@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -78,7 +79,8 @@ Variables<conservative_tags> element_to_host(
 
 PointwiseStatusSummary fix_on_device(
     const gsl::not_null<DeviceBatch*> batch,
-    const grmhd::ValenciaDivClean::FixConservatives& variable_fixer) {
+    const grmhd::ValenciaDivClean::FixConservatives& variable_fixer,
+    const Kokkos::View<const size_t*>& element_offsets = {}) {
   return grmhd::ValenciaDivClean::fix_conservatives_on_device(
       Kokkos::DefaultExecutionSpace{}, make_not_null(&batch->conservatives),
       get<::Tags::PatchView<gr::Tags::SpatialMetric<DataVector, 3>>>(
@@ -87,7 +89,7 @@ PointwiseStatusSummary fix_on_device(
           batch->metric),
       get<::Tags::PatchView<gr::Tags::SqrtDetSpatialMetric<DataVector>>>(
           batch->metric),
-      variable_fixer);
+      variable_fixer, nullptr, element_offsets);
 }
 
 // Random states, many of which need fixing, including the momentum density
@@ -201,6 +203,125 @@ void test_random_batch(
   CHECK(status.any_flag == host_needed_fixing);
 }
 
+// The variables of all elements one after the other, as of one element
+template <typename TagsList>
+Variables<TagsList> join(const std::vector<Variables<TagsList>>& parts) {
+  size_t number_of_points = 0;
+  for (const auto& part : parts) {
+    number_of_points += part.number_of_grid_points();
+  }
+  Variables<TagsList> result{number_of_points};
+  size_t offset = 0;
+  for (const auto& part : parts) {
+    tmpl::for_each<TagsList>([&](auto tag_v) {
+      using Tag = tmpl::type_from<decltype(tag_v)>;
+      for (size_t i = 0; i < get<Tag>(result).size(); ++i) {
+        for (size_t p = 0; p < part.number_of_grid_points(); ++p) {
+          get<Tag>(result)[i][offset + p] = get<Tag>(part)[i][p];
+        }
+      }
+    });
+    offset += part.number_of_grid_points();
+  }
+  return result;
+}
+
+// The grid points `offset` to `offset + number_of_points` of `variables`
+template <typename TagsList>
+Variables<TagsList> points_of(const Variables<TagsList>& variables,
+                              const size_t offset,
+                              const size_t number_of_points) {
+  Variables<TagsList> result{number_of_points};
+  tmpl::for_each<TagsList>([&](auto tag_v) {
+    using Tag = tmpl::type_from<decltype(tag_v)>;
+    for (size_t i = 0; i < get<Tag>(result).size(); ++i) {
+      for (size_t p = 0; p < number_of_points; ++p) {
+        get<Tag>(result)[i][p] = get<Tag>(variables)[i][offset + p];
+      }
+    }
+  });
+  return result;
+}
+
+// A batch of all grid points (one batch element) as one grid point per batch
+// element, the same memory, as `fix_conservatives_on_device` takes batches
+// with element offsets
+template <typename TagsList>
+PatchVariables<TagsList> points_as_elements(
+    const PatchVariables<TagsList>& variables) {
+  const auto& view = variables.view();
+  using View = std::decay_t<decltype(view)>;
+  return PatchVariables<TagsList>{View{
+      view.data(), Kokkos::LayoutStride(1, 1, view.extent(1), view.stride(1),
+                                        view.extent(0), 1)}};
+}
+
+// Elements with different numbers of grid points, stored as one grid point per
+// batch element with element offsets (as DG patches with several meshes do),
+// are fixed like each element on the host, and bitwise like each element as a
+// batch of its own. The magnetic field of the middle element is zero, so
+// whether to assume a non-zero magnetic field must be decided for each element
+// (deciding it for all elements changes the results at roundoff).
+void test_element_offsets(const gsl::not_null<std::mt19937*> generator) {
+  const grmhd::ValenciaDivClean::FixConservatives variable_fixer{
+      1.e-12,  1.0e-11,
+      1.0e-10, 1.0e-9,
+      1.e-4,   1.e-3,
+      1.0e-1,  1.e-2,
+      true,    hydro::MagneticFieldTreatment::CheckIfZero};
+  std::vector<Variables<conservative_tags>> cons{};
+  std::vector<Variables<metric_tags>> metric{};
+  std::vector<size_t> offsets{0};
+  for (size_t e = 0; e < 3; ++e) {
+    const size_t num_points = 30 + 17 * e;
+    cons.push_back(random_conservatives(generator, num_points, e == 1));
+    metric.push_back(random_metric(generator, num_points));
+    offsets.push_back(offsets.back() + num_points);
+  }
+  auto batch = to_device({join(cons)}, {join(metric)});
+  DeviceBatch points{.conservatives = points_as_elements(batch.conservatives),
+                     .metric = points_as_elements(batch.metric)};
+  const Kokkos::DefaultExecutionSpace exec{};
+  const Kokkos::View<size_t*> device_offsets{"offsets", offsets.size()};
+  Kokkos::deep_copy(
+      exec, device_offsets,
+      Kokkos::View<const size_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>{
+          offsets.data(), offsets.size()});
+  const PointwiseStatusSummary status =
+      fix_on_device(make_not_null(&points), variable_fixer, device_offsets);
+  CHECK(status.number_of_failures == 0);
+  const auto fixed = element_to_host(batch.conservatives, 0);
+  for (size_t e = 0; e < cons.size(); ++e) {
+    CAPTURE(e);
+    auto expected = cons[e];
+    variable_fixer(
+        make_not_null(&get<Tags::TildeD>(expected)),
+        make_not_null(&get<Tags::TildeYe>(expected)),
+        make_not_null(&get<Tags::TildeTau>(expected)),
+        make_not_null(&get<Tags::TildeS<>>(expected)),
+        get<Tags::TildeB<>>(expected),
+        get<gr::Tags::SpatialMetric<DataVector, 3>>(metric[e]),
+        get<gr::Tags::InverseSpatialMetric<DataVector, 3>>(metric[e]),
+        get<gr::Tags::SqrtDetSpatialMetric<DataVector>>(metric[e]));
+    const auto element_fixed =
+        points_of(fixed, offsets[e], offsets[e + 1] - offsets[e]);
+    auto element_batch = to_device({cons[e]}, {metric[e]});
+    fix_on_device(make_not_null(&element_batch), variable_fixer);
+    CHECK(element_fixed == element_to_host(element_batch.conservatives, 0));
+    // As in `test_random_batch`
+    const Approx custom_approx = Approx::custom().epsilon(1.e-12).scale(1.0);
+    CHECK_ITERABLE_CUSTOM_APPROX(get<Tags::TildeD>(element_fixed),
+                                 get<Tags::TildeD>(expected), custom_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(get<Tags::TildeTau>(element_fixed),
+                                 get<Tags::TildeTau>(expected), custom_approx);
+    const Approx root_finder_approx =
+        Approx::custom().epsilon(1.e-10).scale(1.0);
+    CHECK_ITERABLE_CUSTOM_APPROX(get<Tags::TildeS<>>(element_fixed),
+                                 get<Tags::TildeS<>>(expected),
+                                 root_finder_approx);
+  }
+}
+
 // A spatial metric that isn't positive definite makes the magnetic field
 // squared negative. Then the lower bound for the root find of the Lorentz
 // factor is larger than the upper bound, so the root find fails. The failure is
@@ -307,5 +428,6 @@ SPECTRE_TEST_CASE(
         hydro::MagneticFieldTreatment::AssumeNonZero}) {
     test_random_batch(make_not_null(&generator), magnetic_field_treatment);
   }
+  test_element_offsets(make_not_null(&generator));
   test_root_find_failure();
 }

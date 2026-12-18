@@ -60,17 +60,49 @@ struct WholeGridBelowCutoff : db::SimpleTag {
 };
 
 // Whether `tilde_d` is below `cutoff` on the whole grid of each element, as
-// `PrimitiveFromConservative` decides for its grid
+// `PrimitiveFromConservative` decides for its grid. With `element_offsets`,
+// the batch holds one grid point per element and the elements are the ranges
+// of grid points between consecutive offsets (see
+// `primitive_from_conservative_on_device`); the decision of each is stored at
+// each of its grid points.
 Kokkos::View<const bool*> whole_grid_below_cutoff_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
     const typename ::Tags::PatchView<Tags::TildeD>::type& tilde_d,
-    const double cutoff, Kokkos::View<bool*>* const scratch) {
+    const double cutoff, Kokkos::View<bool*>* const scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   const auto& tilde_d_view = get(tilde_d);
   const size_t number_of_grid_points = tilde_d_view.extent(0);
   const size_t number_of_elements = tilde_d_view.extent(1);
   const Kokkos::View<bool*> result =
       scratch_view(exec, scratch, "WholeGridBelowCutoff", number_of_elements);
   using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+  if (element_offsets.extent(0) > 0) {
+    ASSERT(number_of_grid_points == 1,
+           "With element offsets the batch must hold one grid point per "
+           "element, not "
+               << number_of_grid_points);
+    Kokkos::parallel_for(
+        "WholeGridBelowCutoff",
+        TeamPolicy(exec, static_cast<int>(element_offsets.extent(0) - 1),
+                   Kokkos::AUTO),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+          const auto k = static_cast<size_t>(team.league_rank());
+          const size_t first = element_offsets(k);
+          const size_t end = element_offsets(k + 1);
+          double max_tilde_d = 0.0;
+          Kokkos::parallel_reduce(
+              Kokkos::TeamThreadRange(team, first, end),
+              [&](const size_t p, double& local_max) {
+                local_max = Kokkos::max(local_max, tilde_d_view(0, p));
+              },
+              Kokkos::Max<double>(max_tilde_d));
+          const bool below_cutoff = max_tilde_d < cutoff;
+          Kokkos::parallel_for(
+              Kokkos::TeamThreadRange(team, first, end),
+              [&](const size_t p) { result(p) = below_cutoff; });
+        });
+    return result;
+  }
   Kokkos::parallel_for(
       "WholeGridBelowCutoff",
       TeamPolicy(exec, static_cast<int>(number_of_elements), Kokkos::AUTO),
@@ -261,12 +293,13 @@ PointwiseStatusSummary recover_impl(
         sqrt_det_spatial_metric,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const PrimitiveFromConservativeOptions& primitive_from_conservative_options,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   const Kokkos::View<const bool*> whole_grid_below_cutoff =
       whole_grid_below_cutoff_on_device(
           exec, tilde_d,
           primitive_from_conservative_options.cutoff_d_for_inversion(),
-          per_element_scratch);
+          per_element_scratch, element_offsets);
   PointwiseStatusSummary result{};
   EquationsOfState::visit_device_view(equation_of_state, [&](const auto&
                                                                  device_view) {
@@ -373,13 +406,14 @@ PointwiseStatusSummary primitive_from_conservative_on_device(
         sqrt_det_spatial_metric,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const PrimitiveFromConservativeOptions& primitive_from_conservative_options,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   return recover_impl<OrderedListOfPrimitiveRecoverySchemes,
                       EnforcePhysicality>(
       exec, primitives, nullptr, tilde_d, tilde_ye, tilde_tau, tilde_s, tilde_b,
       tilde_phi, spatial_metric, inv_spatial_metric, sqrt_det_spatial_metric,
       equation_of_state, primitive_from_conservative_options,
-      per_element_scratch);
+      per_element_scratch, element_offsets);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes,
@@ -407,12 +441,14 @@ void primitive_from_conservative_on_device(
         sqrt_det_spatial_metric,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const PrimitiveFromConservativeOptions& primitive_from_conservative_options,
-    Kokkos::View<bool*>* const per_element_scratch) {
+    Kokkos::View<bool*>* const per_element_scratch,
+    const Kokkos::View<const size_t*>& element_offsets) {
   recover_impl<OrderedListOfPrimitiveRecoverySchemes, EnforcePhysicality>(
       exec, primitives, status.get(), tilde_d, tilde_ye, tilde_tau, tilde_s,
       tilde_b, tilde_phi, spatial_metric, inv_spatial_metric,
       sqrt_det_spatial_metric, equation_of_state,
-      primitive_from_conservative_options, per_element_scratch);
+      primitive_from_conservative_options, per_element_scratch,
+      element_offsets);
 }
 
 void error_recovering_primitives_on_device(
@@ -510,7 +546,8 @@ void error_recovering_primitives_on_device(
       const EquationsOfState::EquationOfState<true, 3>& equation_of_state,  \
       const PrimitiveFromConservativeOptions&                               \
           primitive_from_conservative_options,                              \
-      Kokkos::View<bool*>* per_element_scratch);                            \
+      Kokkos::View<bool*>* per_element_scratch,                             \
+      const Kokkos::View<const size_t*>& element_offsets);                  \
   template void                                                             \
   primitive_from_conservative_on_device<RECOVERY(data), PHYSICALITY(data)>( \
       const Kokkos::DefaultExecutionSpace& exec,                            \
@@ -536,7 +573,8 @@ void error_recovering_primitives_on_device(
       const EquationsOfState::EquationOfState<true, 3>& equation_of_state,  \
       const PrimitiveFromConservativeOptions&                               \
           primitive_from_conservative_options,                              \
-      Kokkos::View<bool*>* per_element_scratch);
+      Kokkos::View<bool*>* per_element_scratch,                             \
+      const Kokkos::View<const size_t*>& element_offsets);
 
 namespace {
 using NewmanHamlinThenPalenzuelaEtAl =

@@ -141,14 +141,19 @@ struct ContributeVolumeData {
           }
 
           // Check if we have received all "volume" data from the registered
-          // elements. If so we copy it to the nodegroup volume writer.
+          // elements. If so we send it to the volume writer of this node, in
+          // a message rather than by calling it here, so that the writer
+          // writes it on a PE of the node that is free and this PE (e.g. that
+          // of the last element to contribute) continues meanwhile.
           if (contributed_array_ids.size() == registered_ids.size()) {
-            auto& local_writer = *Parallel::local_branch(
+            auto node_writer =
                 Parallel::get_parallel_component<ObserverWriter<Metavariables>>(
-                    cache));
+                    cache)[Parallel::my_node<size_t>(*Parallel::local_branch(
+                    Parallel::get_parallel_component<ParallelComponent>(
+                        cache)))];
             Parallel::threaded_action<
                 ThreadedActions::ContributeVolumeDataToWriter>(
-                local_writer, observation_id,
+                node_writer, observation_id,
                 Parallel::make_array_component_id<ParallelComponent>(
                     array_index),
                 subfile_name, std::move((*volume_data)[observation_id]),

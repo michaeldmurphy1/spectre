@@ -181,10 +181,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                             ? patch_elements_.dg_mesh()
                             : patch_elements_.slot_meshes().front();
   const size_t number_of_elements = patch_elements_.number_of_elements();
-  if (patch_elements_.has_several_meshes() and
-      patch_elements_.mesh_is_moving()) {
-    ERROR("Patches with several meshes don't support moving meshes yet.");
-  }
   volume_terms_ = VolumeTermsOnDevice{exec, meshes, gauge_};
   // The fixing and the recovery decide some things per element (e.g. whether
   // the whole grid is below a density cutoff)
@@ -1068,7 +1064,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   static_assert(
       std::is_same_v<tmpl::at_c<geometry_tags, 1>, inverse_jacobian_tag>);
   // With several meshes, the geometry of all grid points (see
-  // `evolution::dg::dg_patch::PatchMeshes`), whose mesh doesn't move
+  // `evolution::dg::dg_patch::PatchMeshes`)
   const bool several_meshes = meshes.has_several_meshes();
   const auto& inertial = several_meshes ? patch_elements_.inertial_of_all()
                                         : patch_elements_.geometry().inertial();
@@ -1086,13 +1082,17 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
       VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::DivMeshVelocity>>
       div_mesh_velocity{};
   if (patch_elements_.mesh_is_moving()) {
-    const auto& geometry = patch_elements_.geometry();
+    // With several meshes as one grid point per element, as the steps at each
+    // grid point and the packaging read them
     mesh_velocity =
         get<::Tags::PatchView<::domain::Tags::MeshVelocityTensor<3>>>(
-            geometry.inertial());
+            meshes.points_as_elements(inertial));
     div_mesh_velocity =
         get<::Tags::PatchView<evolution::dg::dg_patch::Tags::DivMeshVelocity>>(
-            geometry.div_mesh_velocity());
+            meshes.points_as_elements(
+                several_meshes
+                    ? patch_elements_.div_mesh_velocity_of_all()
+                    : patch_elements_.geometry().div_mesh_velocity()));
   }
   // The coordinates as the steps at each grid point read them (with several
   // meshes as one grid point per element)

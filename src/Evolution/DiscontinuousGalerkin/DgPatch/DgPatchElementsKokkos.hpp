@@ -20,6 +20,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/GeometryKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/PatchMeshesKokkos.hpp"
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -200,14 +201,18 @@ class DgPatchElements : public evolution::patches::PatchElements {
   /// for a patch with several meshes)
   const Geometry& geometry() const;
 
-  /// The geometry of the elements of the mesh `mesh_index` (see `meshes()`)
-  /// at the last `update_geometry()`
+  /// The time-independent geometry of the elements of the mesh `mesh_index`
+  /// (see `meshes()`): only its `Geometry::logical_to_grid()` is used, the
+  /// geometry at the time of `update_geometry()` is that of all grid points
+  /// (`inertial_of_all()`)
   const Geometry& geometry(size_t mesh_index) const;
 
   /// @{
   /// With several meshes, the geometry of all elements as batches of all grid
-  /// points (see `PatchMeshes`), as the `geometry()` of each mesh, whose mesh
-  /// doesn't move
+  /// points (see `PatchMeshes`), as the `geometry()` of a patch with one mesh
+  /// computes them: the time-independent logical to grid geometry, and at the
+  /// last `update_geometry()` the inertial geometry and the divergence of the
+  /// mesh velocity (zero unless the mesh moves)
   const PatchVariables<::domain::logical_to_grid_geometry_tags<3>>&
   logical_to_grid_of_all() const {
     return logical_to_grid_of_all_;
@@ -215,6 +220,10 @@ class DgPatchElements : public evolution::patches::PatchElements {
   const PatchVariables<::domain::inertial_geometry_tags<3, true>>&
   inertial_of_all() const {
     return inertial_of_all_;
+  }
+  const PatchVariables<tmpl::list<Tags::DivMeshVelocity>>&
+  div_mesh_velocity_of_all() const {
+    return div_mesh_velocity_of_all_;
   }
   /// @}
 
@@ -344,6 +353,11 @@ class DgPatchElements : public evolution::patches::PatchElements {
   PatchVariables<::domain::logical_to_grid_geometry_tags<3>>
       logical_to_grid_of_all_{};
   PatchVariables<::domain::inertial_geometry_tags<3, true>> inertial_of_all_{};
+  PatchVariables<tmpl::list<Tags::DivMeshVelocity>> div_mesh_velocity_of_all_{};
+  // With several meshes and a moving mesh, the divergence of the mesh
+  // velocity, and whether the geometry of all grid points was updated
+  DeviceDerivativesOfSeveralMeshes mesh_velocity_divergence_{};
+  bool geometry_updated_ = false;
   std::vector<Direction<3>> face_directions_{};
   std::vector<GatheredFaces> gathered_faces_{};
   std::vector<std::pair<size_t, size_t>> nonconforming_and_fd_faces_{};

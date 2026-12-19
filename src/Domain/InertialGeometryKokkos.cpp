@@ -147,6 +147,105 @@ void inertial_geometry_on_device(
           grid_to_inertial));
 }
 
+template <bool WithMeshVelocity>
+void inertial_geometry_on_device(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<
+        PatchVariables<inertial_geometry_tags<3, WithMeshVelocity>>*>
+        inertial,
+    const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
+    const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial,
+    const Kokkos::View<const size_t*>& element_offsets) {
+  ASSERT(inertial->number_of_grid_points() ==
+                 logical_to_grid.number_of_grid_points() and
+             inertial->number_of_elements() == 1 and
+             logical_to_grid.number_of_elements() == 1 and
+             element_offsets.extent(0) == grid_to_inertial.extent(0) + 1,
+         "The inertial geometry ("
+             << inertial->number_of_grid_points() << " points, "
+             << inertial->number_of_elements()
+             << " elements) and the logical to grid geometry ("
+             << logical_to_grid.number_of_grid_points() << " points, "
+             << logical_to_grid.number_of_elements()
+             << " elements) must be batches of all points, with an offset for "
+                "each of the "
+             << grid_to_inertial.extent(0) << " maps and one at the end ("
+             << element_offsets.extent(0) << ").");
+  using Function = InertialGeometry<WithMeshVelocity>;
+  const auto grid_coords =
+      get<::Tags::PatchView<Tags::Coordinates<3, Frame::Grid>>>(
+          logical_to_grid);
+  const auto grid_inverse_jacobian = get<::Tags::PatchView<
+      Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Grid>>>(
+      logical_to_grid);
+  const auto inertial_coords =
+      get<::Tags::PatchView<Tags::Coordinates<3, Frame::Inertial>>>(*inertial);
+  const auto inverse_jacobian = get<::Tags::PatchView<
+      Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>>>(
+      *inertial);
+  const auto det_inverse_jacobian = get<::Tags::PatchView<
+      Tags::DetInvJacobian<Frame::ElementLogical, Frame::Inertial>>>(*inertial);
+  // Not read without the mesh velocity
+  const auto mesh_velocity = [&]() {
+    if constexpr (WithMeshVelocity) {
+      return get<::Tags::PatchView<Tags::MeshVelocityTensor<3>>>(*inertial);
+    } else {
+      return typename ::Tags::PatchView<Tags::MeshVelocityTensor<3>>::type{};
+    }
+  }();
+  using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+  Kokkos::parallel_for(
+      "domain::inertial_geometry_on_device",
+      TeamPolicy(exec, static_cast<int>(grid_to_inertial.extent(0)),
+                 Kokkos::AUTO),
+      KOKKOS_LAMBDA(const TeamPolicy::member_type& team) {
+        const auto k = static_cast<size_t>(team.league_rank());
+        const CoordinateMaps::DeviceMap<3>& map = grid_to_inertial(k);
+        // Captured here rather than first in the `if constexpr` below, which
+        // device lambdas don't allow
+        const auto& velocities = mesh_velocity;
+        Kokkos::parallel_for(
+            Kokkos::TeamThreadRange(team, element_offsets(k),
+                                    element_offsets(k + 1)),
+            [&](const size_t p) {
+              tnsr::I<double, 3, Frame::Grid> grid{};
+              InverseJacobian<double, 3, Frame::ElementLogical, Frame::Grid>
+                  grid_jacobian{};
+              for (size_t i = 0; i < grid.size(); ++i) {
+                grid[i] = grid_coords[i](p, 0);
+              }
+              for (size_t i = 0; i < grid_jacobian.size(); ++i) {
+                grid_jacobian[i] = grid_inverse_jacobian[i](p, 0);
+              }
+              tnsr::I<double, 3, Frame::Inertial> coords{};
+              InverseJacobian<double, 3, Frame::ElementLogical, Frame::Inertial>
+                  jacobian{};
+              Scalar<double> det{};
+              if constexpr (WithMeshVelocity) {
+                tnsr::I<double, 3, Frame::Inertial> velocity{};
+                Function::apply(make_not_null(&coords),
+                                make_not_null(&jacobian), make_not_null(&det),
+                                make_not_null(&velocity), grid, grid_jacobian,
+                                map);
+                for (size_t i = 0; i < velocity.size(); ++i) {
+                  velocities[i](p, 0) = velocity[i];
+                }
+              } else {
+                Function::apply(make_not_null(&coords),
+                                make_not_null(&jacobian), make_not_null(&det),
+                                grid, grid_jacobian, map);
+              }
+              for (size_t i = 0; i < coords.size(); ++i) {
+                inertial_coords[i](p, 0) = coords[i];
+              }
+              for (size_t i = 0; i < jacobian.size(); ++i) {
+                inverse_jacobian[i](p, 0) = jacobian[i];
+              }
+              get(det_inverse_jacobian)(p, 0) = get(det);
+            });
+      });
+}
+
 template void inertial_geometry_on_device<false>(
     const Kokkos::DefaultExecutionSpace& exec,
     gsl::not_null<PatchVariables<inertial_geometry_tags<3, false>>*> inertial,
@@ -157,5 +256,17 @@ template void inertial_geometry_on_device<true>(
     gsl::not_null<PatchVariables<inertial_geometry_tags<3, true>>*> inertial,
     const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
     const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial);
+template void inertial_geometry_on_device<false>(
+    const Kokkos::DefaultExecutionSpace& exec,
+    gsl::not_null<PatchVariables<inertial_geometry_tags<3, false>>*> inertial,
+    const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
+    const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial,
+    const Kokkos::View<const size_t*>& element_offsets);
+template void inertial_geometry_on_device<true>(
+    const Kokkos::DefaultExecutionSpace& exec,
+    gsl::not_null<PatchVariables<inertial_geometry_tags<3, true>>*> inertial,
+    const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
+    const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial,
+    const Kokkos::View<const size_t*>& element_offsets);
 }  // namespace domain
 #endif  // SPECTRE_KOKKOS

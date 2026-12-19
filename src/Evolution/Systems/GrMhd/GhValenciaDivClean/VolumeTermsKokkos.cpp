@@ -216,8 +216,6 @@ void VolumeTermsOnDevice::apply(
          "The mesh velocity and its divergence must both be given or both "
          "not");
 
-  ASSERT(not(several_meshes and mesh_velocity.has_value()),
-         "Several meshes don't support moving meshes yet");
   // The batches of the steps at each grid point: with several meshes, as one
   // grid point per element (the same memory as the batches of all grid
   // points, see `evolution::dg::dg_patch::PatchMeshes::points_as_elements()`)

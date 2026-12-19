@@ -13,6 +13,7 @@
 #include <iterator>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "Domain/CreateInitialElement.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/ElementMap.hpp"
+#include "Domain/InertialGeometryKokkos.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/Element.hpp"
 #include "Domain/Structure/OrientationMap.hpp"
@@ -48,8 +50,22 @@
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/MakeArray.hpp"
+#include "Utilities/TMPL.hpp"
 
 namespace evolution::dg::dg_patch {
+namespace {
+// The components of the `Tag` in a batch of the `Tags`
+template <typename Tag, typename... Tags>
+Kokkos::pair<size_t, size_t> components_of(tmpl::list<Tags...> /*meta*/) {
+  size_t first = 0;
+  bool before = true;
+  ((before = before and not std::is_same_v<Tags, Tag>,
+    first += before ? Tags::type::size() : 0),
+   ...);
+  return {first, first + Tag::type::size()};
+}
+}  // namespace
+
 std::vector<Direction<3>> face_directions(const Mesh<3>& mesh) {
   std::vector<Direction<3>> result{};
   for (size_t d = 0; d < 3; ++d) {
@@ -368,10 +384,36 @@ DgPatchElements::DgPatchElements(
   by_direction(make_not_null(&nonconforming_and_fd_faces_in_direction_),
                nonconforming_and_fd_faces_);
   by_direction(make_not_null(&boundary_faces_in_direction_), boundary_faces_);
-  if (has_several_meshes() and mesh_is_moving()) {
-    ERROR("Patch " << patch
-                   << " has elements of different meshes and a moving mesh, "
-                      "which patches with several meshes don't support yet.");
+  if (has_several_meshes()) {
+    // The geometry of all grid points: the time-independent part from the
+    // geometry of each mesh, the rest in `update_geometry()`
+    logical_to_grid_of_all_ =
+        PatchVariables<::domain::logical_to_grid_geometry_tags<3>>{
+            exec, meshes_.number_of_points(), 1};
+    for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
+      auto segment = meshes_.segment(logical_to_grid_of_all_, m);
+      deep_copy(exec, make_not_null(&segment),
+                geometries_[m].logical_to_grid());
+    }
+    inertial_of_all_ =
+        PatchVariables<::domain::inertial_geometry_tags<3, true>>{
+            exec, meshes_.number_of_points(), 1};
+    div_mesh_velocity_of_all_ =
+        PatchVariables<tmpl::list<Tags::DivMeshVelocity>>{
+            exec, meshes_.number_of_points(), 1};
+    Kokkos::deep_copy(exec, div_mesh_velocity_of_all_.view(), 0.0);
+    if (mesh_is_moving()) {
+      std::vector<Mesh<3>> slot_meshes(number_of_elements);
+      for (size_t slot = 0; slot < number_of_elements; ++slot) {
+        slot_meshes[slot] = meshes_.slot_mesh(slot);
+      }
+      mesh_velocity_divergence_ = DeviceDerivativesOfSeveralMeshes{
+          exec,
+          slot_meshes,
+          {},
+          divergence_components<
+              tmpl::list<::domain::Tags::MeshVelocityTensor<3>>>()};
+    }
   }
   if (has_several_meshes() and not nonconforming_and_fd_faces_.empty()) {
     ERROR("Patch " << patch
@@ -432,29 +474,27 @@ void DgPatchElements::update_geometry(
     geometries_.front().update(exec, device_maps(), mesh_is_moving());
     return;
   }
-  // The meshes don't move (see the constructor), so the geometry is that of
-  // the first update
-  if (inertial_of_all_.number_of_elements() > 0) {
+  // The geometry of all grid points, as `Geometry::update()` of each mesh
+  // computes it. A mesh that doesn't move keeps that of the first update.
+  if (geometry_updated_ and not mesh_is_moving()) {
     return;
   }
-  inertial_of_all_ = PatchVariables<::domain::inertial_geometry_tags<3, true>>{
-      exec, meshes_.number_of_points(), 1};
-  logical_to_grid_of_all_ =
-      PatchVariables<::domain::logical_to_grid_geometry_tags<3>>{
-          exec, meshes_.number_of_points(), 1};
-  for (size_t m = 0; m < meshes_.number_of_meshes(); ++m) {
-    const size_t first = meshes_.first_slot(m);
-    geometries_[m].update(
-        exec,
-        Kokkos::subview(device_maps(),
-                        std::pair{first, first + meshes_.number_of_slots(m)}),
-        mesh_is_moving());
-    auto inertial_segment = meshes_.segment(inertial_of_all_, m);
-    deep_copy(exec, make_not_null(&inertial_segment),
-              geometries_[m].inertial());
-    auto logical_to_grid_segment = meshes_.segment(logical_to_grid_of_all_, m);
-    deep_copy(exec, make_not_null(&logical_to_grid_segment),
-              geometries_[m].logical_to_grid());
+  geometry_updated_ = true;
+  ::domain::inertial_geometry_on_device<true>(
+      exec, make_not_null(&inertial_of_all_), logical_to_grid_of_all_,
+      device_maps(), meshes_.device_tables().offsets);
+  if (mesh_is_moving()) {
+    using tags = ::domain::inertial_geometry_tags<3, true>;
+    mesh_velocity_divergence_.divergence(
+        exec, div_mesh_velocity_of_all_.view(),
+        Kokkos::subview(
+            inertial_of_all_.view(), Kokkos::ALL(),
+            components_of<::domain::Tags::MeshVelocityTensor<3>>(tags{}),
+            Kokkos::ALL()),
+        Kokkos::subview(inertial_of_all_.view(), Kokkos::ALL(),
+                        components_of<::domain::Tags::InverseJacobian<
+                            3, Frame::ElementLogical, Frame::Inertial>>(tags{}),
+                        Kokkos::ALL()));
   }
 }
 

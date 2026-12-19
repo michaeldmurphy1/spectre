@@ -92,5 +92,25 @@ void inertial_geometry_on_device(
         inertial,
     const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
     const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial);
+
+/*!
+ * \brief As `inertial_geometry_on_device` above, for elements with different
+ * numbers of points (e.g. of different meshes) whose points are those of one
+ * batch element (the batches have one element): element `k` has the points
+ * `element_offsets(k)` to `element_offsets(k + 1)` (excluded) and the map
+ * `grid_to_inertial(k)`.
+ *
+ * \details One team of threads maps the points of each element, with the
+ * same function at each point as `inertial_geometry_on_device` above, so the
+ * results are the same, bit for bit.
+ */
+template <bool WithMeshVelocity>
+void inertial_geometry_on_device(
+    const Kokkos::DefaultExecutionSpace& exec,
+    gsl::not_null<PatchVariables<inertial_geometry_tags<3, WithMeshVelocity>>*>
+        inertial,
+    const PatchVariables<logical_to_grid_geometry_tags<3>>& logical_to_grid,
+    const Kokkos::View<const CoordinateMaps::DeviceMap<3>*>& grid_to_inertial,
+    const Kokkos::View<const size_t*>& element_offsets);
 }  // namespace domain
 #endif  // SPECTRE_KOKKOS

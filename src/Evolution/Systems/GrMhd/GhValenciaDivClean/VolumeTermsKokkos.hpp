@@ -170,6 +170,12 @@ class VolumeTermsOnDevice {
    * \param atmosphere_density the density at or below which the fluid of an
    * element isn't evolved (see `atmosphere_density_of_time_derivative`).
    *
+   * With several meshes, the batches of all grid points are passed as they
+   * are stored (one element of all grid points), except the coordinates, the
+   * mesh velocity and its divergence, which are passed with one grid point
+   * per element (see
+   * `evolution::dg::dg_patch::PatchMeshes::points_as_elements()`).
+   *
    * All work is only enqueued on `exec`.
    */
   void apply(

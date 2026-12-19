@@ -206,10 +206,132 @@ void test_inertial_geometry() {
     }
   }
 }
+
+// Elements with different meshes whose points are those of one batch element,
+// with the offsets of their points: the results are those of each element as
+// a batch of its own, bit for bit
+template <bool WithMeshVelocity>
+void test_inertial_geometry_of_all_points() {
+  using Affine = domain::CoordinateMaps::Affine;
+  using Equiangular = domain::CoordinateMaps::Equiangular;
+  const auto block_map = [] {
+    return domain::make_coordinate_map_base<Frame::BlockLogical, Frame::Grid>(
+        domain::CoordinateMaps::ProductOf3Maps<Equiangular, Affine, Affine>{
+            Equiangular{-1.0, 1.0, 5.0, 9.0}, Affine{-1.0, 1.0, -2.0, 1.0},
+            Affine{-1.0, 1.0, -1.0, 3.0}});
+  };
+  const std::array element_maps{
+      ElementMap<3, Frame::Grid>{ElementId<3>{0, {{{1, 0}, {1, 1}, {0, 0}}}},
+                                 block_map()},
+      ElementMap<3, Frame::Grid>{ElementId<3>{0, {{{1, 1}, {1, 0}, {0, 0}}}},
+                                 block_map()}};
+  const std::array meshes{
+      Mesh<3>{5, Spectral::Basis::Legendre, Spectral::Quadrature::GaussLobatto},
+      Mesh<3>{{{4, 6, 3}},
+              Spectral::Basis::Legendre,
+              Spectral::Quadrature::GaussLobatto}};
+  const domain::CoordinateMap<Frame::Grid, Frame::Inertial, RotScaleTrans>
+      grid_to_inertial{RotScaleTrans{
+          std::pair<std::string, std::string>{"ExpansionA", "ExpansionB"},
+          "Rotation", "Translation", 2.0, 20.0,
+          RotScaleTrans::BlockRegion::Transition}};
+  const auto functions_of_time = make_functions_of_time();
+  const double time = 1.3;
+  // Both elements move, with the same map
+  const auto device_map =
+      grid_to_inertial.device_map(time, functions_of_time).value();
+
+  using InputTags = domain::logical_to_grid_geometry_tags<3>;
+  using ResultTags = domain::inertial_geometry_tags<3, WithMeshVelocity>;
+  const Kokkos::DefaultExecutionSpace exec{};
+  const std::array<size_t, 3> offsets{
+      0, meshes[0].number_of_grid_points(),
+      meshes[0].number_of_grid_points() + meshes[1].number_of_grid_points()};
+  const size_t number_of_points = offsets[2];
+  // The input of each element alone, and of all points
+  const ElementMajorPatchVariables<InputTags, Kokkos::HostSpace> host_all{
+      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 1};
+  Variables<InputTags> all{};
+  set_data_ref_to_element(make_not_null(&all), host_all, 0);
+  std::array<Variables<InputTags>, 2> inputs{};
+  for (size_t e = 0; e < 2; ++e) {
+    const auto logical_coords = logical_coordinates(gsl::at(meshes, e));
+    auto& input = gsl::at(inputs, e);
+    input.initialize(gsl::at(meshes, e).number_of_grid_points());
+    get<domain::Tags::Coordinates<3, Frame::Grid>>(input) =
+        gsl::at(element_maps, e)(logical_coords);
+    get<domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Grid>>(
+        input) = gsl::at(element_maps, e).inv_jacobian(logical_coords);
+    tmpl::for_each<InputTags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+      for (size_t i = 0; i < get<Tag>(input).size(); ++i) {
+        for (size_t p = 0; p < input.number_of_grid_points(); ++p) {
+          get<Tag>(all)[i][gsl::at(offsets, e) + p] = get<Tag>(input)[i][p];
+        }
+      }
+    });
+  }
+  PatchVariables<InputTags> device_all{exec, number_of_points, 1};
+  deep_copy(exec, make_not_null(&device_all), host_all);
+  const Kokkos::View<domain::CoordinateMaps::DeviceMap<3>*> maps{"maps", 2};
+  const auto host_maps = Kokkos::create_mirror_view(maps);
+  host_maps(0) = device_map;
+  host_maps(1) = device_map;
+  Kokkos::deep_copy(exec, maps, host_maps);
+  const Kokkos::View<size_t*> device_offsets{"offsets", 3};
+  const auto host_offsets = Kokkos::create_mirror_view(device_offsets);
+  for (size_t k = 0; k < 3; ++k) {
+    host_offsets(k) = gsl::at(offsets, k);
+  }
+  Kokkos::deep_copy(exec, device_offsets, host_offsets);
+  PatchVariables<ResultTags> result{exec, number_of_points, 1};
+  domain::inertial_geometry_on_device<WithMeshVelocity>(
+      exec, make_not_null(&result), device_all, maps, device_offsets);
+  ElementMajorPatchVariables<ResultTags, Kokkos::HostSpace> host_result{
+      Kokkos::DefaultHostExecutionSpace{}, number_of_points, 1};
+  deep_copy(exec, make_not_null(&host_result), result);
+  exec.fence();
+  Variables<ResultTags> all_result{};
+  set_data_ref_to_element(make_not_null(&all_result), host_result, 0);
+
+  for (size_t e = 0; e < 2; ++e) {
+    CAPTURE(e);
+    const size_t element_points = gsl::at(meshes, e).number_of_grid_points();
+    // The element alone
+    const ElementMajorPatchVariables<InputTags, Kokkos::HostSpace> host_input{
+        Kokkos::DefaultHostExecutionSpace{}, element_points, 1};
+    Variables<InputTags> element_input{};
+    set_data_ref_to_element(make_not_null(&element_input), host_input, 0);
+    element_input = gsl::at(inputs, e);
+    PatchVariables<InputTags> input{exec, element_points, 1};
+    deep_copy(exec, make_not_null(&input), host_input);
+    const Kokkos::View<domain::CoordinateMaps::DeviceMap<3>*> element_map{"map",
+                                                                          1};
+    Kokkos::deep_copy(exec, element_map, device_map);
+    PatchVariables<ResultTags> expected{exec, element_points, 1};
+    domain::inertial_geometry_on_device<WithMeshVelocity>(
+        exec, make_not_null(&expected), input, element_map);
+    ElementMajorPatchVariables<ResultTags, Kokkos::HostSpace> host_expected{
+        Kokkos::DefaultHostExecutionSpace{}, element_points, 1};
+    deep_copy(exec, make_not_null(&host_expected), expected);
+    exec.fence();
+    Variables<ResultTags> element_expected{};
+    set_data_ref_to_element(make_not_null(&element_expected), host_expected, 0);
+    tmpl::for_each<ResultTags>([&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+      for (size_t i = 0; i < get<Tag>(all_result).size(); ++i) {
+        for (size_t p = 0; p < element_points; ++p) {
+          CHECK(get<Tag>(all_result)[i][gsl::at(offsets, e) + p] ==
+                get<Tag>(element_expected)[i][p]);
+        }
+      }
+    });
+  }
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.Domain.InertialGeometry.Kokkos",
                   "[Domain][Unit][Kokkos]") {
   test_inertial_geometry<false>();
   test_inertial_geometry<true>();
+  test_inertial_geometry_of_all_points<false>();
+  test_inertial_geometry_of_all_points<true>();
 }

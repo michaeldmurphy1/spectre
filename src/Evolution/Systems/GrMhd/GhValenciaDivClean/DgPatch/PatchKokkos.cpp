@@ -243,12 +243,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     if (const auto* const shell =
             dynamic_cast<const Filters::SphericalShell<FilterTags>*>(filter);
         shell != nullptr) {
-      if (patch_elements_.has_several_meshes()) {
-        ERROR("Patches with several meshes don't support shell filters yet.");
-      }
       shell_filters_.push_back(make_device_shell_filter(
-          exec, *shell, mesh, patch_elements_.face_directions(),
-          std::move(slots), number_of_elements));
+          exec, *shell, meshes.mesh(mesh_index),
+          patch_elements_.face_directions(), std::move(slots),
+          meshes.number_of_slots(mesh_index)));
+      shell_filter_meshes_.push_back(mesh_index);
     } else {
       filters_.push_back(evolution::dg::dg_patch::make_device_filter(
           *filter, meshes.mesh(mesh_index), patch_elements_.face_directions(),
@@ -1549,10 +1548,14 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
         }
       }
     }
-    for (auto& filter : shell_filters_) {
-      if (filter.filters_faces(step_complete_)) {
-        filter.apply_on_face(exec, face, corrections_[face].view(),
-                             shell_filter_geometry());
+    for (size_t k = 0; k < shell_filters_.size(); ++k) {
+      if (shell_filters_[k].filters_faces(step_complete_)) {
+        shell_filters_[k].apply_on_face(
+            exec, face,
+            meshes.face_segment(corrections_[face].view(),
+                                face_directions[face].dimension(),
+                                shell_filter_meshes_[k]),
+            shell_filter_geometry(shell_filter_meshes_[k]));
       }
     }
     // The faces on external boundaries, whose corrections aren't filtered, as
@@ -1627,11 +1630,14 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       }
     }
   }
-  for (auto& filter : shell_filters_) {
-    if (filter.filters_volume(step_complete)) {
+  for (size_t k = 0; k < shell_filters_.size(); ++k) {
+    if (shell_filters_[k].filters_volume(step_complete)) {
       region.emplace("GhValenciaDivClean::dg_patch::filter");
-      filter.apply_in_volume(exec, evolved_variables->view(),
-                             shell_filter_geometry());
+      shell_filters_[k].apply_in_volume(
+          exec,
+          patch_elements_.meshes().segment(evolved_variables->view(),
+                                           shell_filter_meshes_[k]),
+          shell_filter_geometry(shell_filter_meshes_[k]));
     }
   }
   region.emplace("GhValenciaDivClean::dg_patch::fix_and_recover");
@@ -1670,15 +1676,24 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::shell_filter_geometry() const {
+Patch<OrderedListOfPrimitiveRecoverySchemes>::shell_filter_geometry(
+    const size_t mesh_index) const {
   if (not patch_elements_.mesh_is_moving()) {
     return std::nullopt;
   }
   // The inverse Jacobians follow the coordinates in the geometry's batches
   evolution::dg::dg_patch::DeviceShellFilter::Geometry result{};
-  const auto& geometry = patch_elements_.geometry();
-  result.logical_to_grid = geometry.logical_to_grid().view();
-  result.logical_to_inertial = geometry.inertial().view();
+  if (patch_elements_.has_several_meshes()) {
+    const auto& meshes = patch_elements_.meshes();
+    result.logical_to_grid = meshes.segment(
+        patch_elements_.logical_to_grid_of_all().view(), mesh_index);
+    result.logical_to_inertial =
+        meshes.segment(patch_elements_.inertial_of_all().view(), mesh_index);
+  } else {
+    const auto& geometry = patch_elements_.geometry();
+    result.logical_to_grid = geometry.logical_to_grid().view();
+    result.logical_to_inertial = geometry.inertial().view();
+  }
   for (size_t i = 0; i < 3; ++i) {
     for (size_t j = 0; j < 3; ++j) {
       result.logical_to_grid_components[i * 3 + j] = static_cast<uint32_t>(

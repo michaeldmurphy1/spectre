@@ -435,9 +435,10 @@ class Patch {
   size_t number_of_batch_elements() const {
     return patch_elements_.meshes().buffer_elements();
   }
-  // The Jacobians for the TensorYlm filters of a moving mesh (else none)
+  // The Jacobians for the TensorYlm filters of a moving mesh (else none), of
+  // the elements of the mesh `mesh_index`
   std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
-  shell_filter_geometry() const;
+  shell_filter_geometry(size_t mesh_index) const;
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   // The faces with FD and non-conforming neighbors
@@ -482,7 +483,10 @@ class Patch {
   // With several meshes, each filter on all its meshes at once
   std::vector<evolution::dg::dg_patch::DeviceFiltersOfSeveralMeshes>
       several_meshes_filters_{};
+  // The TensorYlm filters, each of the elements of one mesh (whose segment of
+  // the data it acts on, as the `filters_`)
   std::vector<evolution::dg::dg_patch::DeviceShellFilter> shell_filters_{};
+  std::vector<size_t> shell_filter_meshes_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
       damping_functions_{};

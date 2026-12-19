@@ -1458,15 +1458,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
 
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
-  // The boundary conditions on external boundaries, from the data of the last
-  // `prepare_send()`, into pinned memory that the device reads below. The
-  // device's reads of the last substep are done, since `prepare_send()`
-  // waited for the device.
-  if (not boundary_faces_.empty()) {
-    stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
-    boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
-                          patch_elements_.mesh_is_moving());
-  }
   if (nonconforming_and_fd_faces_.size() > 0) {
     stage.emplace("GhValenciaDivClean::dg_patch::nonconforming_and_fd_faces");
     // The neighbors' data of faces with FD neighbors, reconstructed from their
@@ -1481,9 +1472,11 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     nonconforming_faces_.read(exec, device_notices_);
   }
 
-  // The boundary corrections of the faces with neighbors in the patch, and
-  // the lifting of all corrections
-  stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
+  // The boundary corrections of the faces with neighbors, filtered, and then
+  // (below) those of the faces on external boundaries and the lifting of all
+  // corrections. The host applies the boundary conditions while the device
+  // computes the former.
+  stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms");
   const auto& meshes = patch_elements_.meshes();
   const auto& face_directions = patch_elements_.face_directions();
   // The data that the exchanged faces whose neighbors are in the patch read
@@ -1604,6 +1597,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
             shell_filter_geometry(shell_filter_meshes_[k]));
       }
     }
+  }
+  // The boundary conditions on external boundaries, from the data of the last
+  // `prepare_send()`, into pinned memory that the device reads below. The
+  // device's reads of the last substep are done, since `prepare_send()`
+  // waited for the device, and the work enqueued above doesn't touch that
+  // memory.
+  if (not boundary_faces_.empty()) {
+    stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
+    boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
+                          patch_elements_.mesh_is_moving());
+  }
+  stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
+  for (size_t face = 0; face < face_directions.size(); ++face) {
     // The faces on external boundaries, whose corrections aren't filtered, as
     // on the host
     if (const auto& boundary_in_direction =

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -31,10 +32,12 @@ struct Stage {
 /*!
  * \brief The projections of the data of faces with different meshes onto
  * their mortars and back, as `::dg::project_to_mortar` and
- * `::dg::project_from_mortar` do for full mortars, in one batch on the device.
+ * `::dg::project_from_mortar` do, in one batch on the device.
  *
  * \details Face `j` has the mesh `face_meshes[j]` and its mortar
- * `mortar_meshes[j]`, all with tensor-product projections (see
+ * `mortar_meshes[j]` of the size `mortar_sizes[j]` (full mortars if empty,
+ * else e.g. half of the face with h refinement), all with tensor-product
+ * projections (see
  * `mortar_projection_matrices_in_dimensions()`). Each projection applies the
  * matrices of the two dimensions of the faces, the first first, so the work
  * is that of the matrices in each dimension rather than that of one dense
@@ -47,18 +50,26 @@ struct Stage {
  * element), with face `j` in the element `slots(j)`, and that on the mortars
  * a batch with mortar `j` in the element `j`, padded to the most points of a
  * mortar. Only the first points of each face and mortar are read and written.
+ * The projections back onto the faces write them, except for the faces with
+ * `adds_corrections[j]` (e.g. faces with several mortars, whose corrections
+ * are the sums of those of their mortars), to which they are added. A face
+ * may then appear only once in a batch, since the faces are projected in
+ * parallel.
  */
 class DeviceFaceProjections {
  public:
   using View = Kokkos::View<double***, Kokkos::LayoutStride>;
   using ConstView = Kokkos::View<const double***, Kokkos::LayoutStride>;
+  using MortarSize = std::array<Spectral::SegmentSize, 2>;
 
   DeviceFaceProjections() = default;
   /// The projections of the faces, with their matrices copied to the device
   /// on `exec`
   DeviceFaceProjections(const Kokkos::DefaultExecutionSpace& exec,
                         const std::vector<Mesh<2>>& face_meshes,
-                        const std::vector<Mesh<2>>& mortar_meshes);
+                        const std::vector<Mesh<2>>& mortar_meshes,
+                        const std::vector<MortarSize>& mortar_sizes = {},
+                        const std::vector<bool>& adds_corrections = {});
 
   /// Whether the projections between the faces and mortars are tensor
   /// products, which this class supports
@@ -91,6 +102,7 @@ class DeviceFaceProjections {
   size_t max_mortar_points_ = 0;
   size_t max_face_points_ = 0;
   Kokkos::View<const double*> matrices_{};
+  Kokkos::View<const char*> adds_{};
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

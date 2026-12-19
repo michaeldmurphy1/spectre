@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
@@ -91,8 +93,13 @@ struct FusedProjection {
         Kokkos::TeamThreadRange(team, second.destination_extents[0] *
                                           second.destination_extents[1]),
         [&](const uint32_t p) {
-          destination(p, component, destination_element) =
-              value(second, middle, p);
+          if (adds.extent(0) > 0 and adds(j)) {
+            destination(p, component, destination_element) +=
+                value(second, middle, p);
+          } else {
+            destination(p, component, destination_element) =
+                value(second, middle, p);
+          }
         });
   }
 
@@ -103,6 +110,9 @@ struct FusedProjection {
   Kokkos::View<const size_t*> source_elements{};
   DeviceFaceProjections::View destination{};
   Kokkos::View<const size_t*> destination_elements{};
+  // Whether the result of each face is added to the destination (nonzero),
+  // or empty if none is
+  Kokkos::View<const char*> adds{};
   size_t components = 0;
   size_t scratch_points = 0;
 };
@@ -157,16 +167,24 @@ bool DeviceFaceProjections::supports(const Mesh<2>& face_mesh,
 DeviceFaceProjections::DeviceFaceProjections(
     const Kokkos::DefaultExecutionSpace& exec,
     const std::vector<Mesh<2>>& face_meshes,
-    const std::vector<Mesh<2>>& mortar_meshes)
+    const std::vector<Mesh<2>>& mortar_meshes,
+    const std::vector<MortarSize>& mortar_sizes,
+    const std::vector<bool>& adds_corrections)
     : number_of_faces_(face_meshes.size()) {
   using FaceProjections_detail::Stage;
-  if (mortar_meshes.size() != number_of_faces_) {
-    ERROR("Got " << mortar_meshes.size() << " mortar meshes for "
-                 << number_of_faces_ << " faces");
+  if (mortar_meshes.size() != number_of_faces_ or
+      (not mortar_sizes.empty() and mortar_sizes.size() != number_of_faces_) or
+      (not adds_corrections.empty() and
+       adds_corrections.size() != number_of_faces_)) {
+    ERROR("Got " << mortar_meshes.size() << " mortar meshes, "
+                 << mortar_sizes.size() << " mortar sizes and "
+                 << adds_corrections.size() << " flags for " << number_of_faces_
+                 << " faces");
   }
-  // The offsets of the matrices of each (face mesh, mortar mesh): onto the
-  // mortar and back in each dimension, -1 for none
-  std::vector<std::pair<std::pair<Mesh<2>, Mesh<2>>, std::array<int64_t, 4>>>
+  // The offsets of the matrices of each (face mesh, mortar mesh, mortar
+  // size): onto the mortar and back in each dimension, -1 for none
+  std::vector<std::pair<std::tuple<Mesh<2>, Mesh<2>, MortarSize>,
+                        std::array<int64_t, 4>>>
       offsets_of_meshes{};
   std::vector<double> matrices{};
   const auto append = [&matrices](const Matrix& matrix) -> int64_t {
@@ -186,13 +204,16 @@ DeviceFaceProjections::DeviceFaceProjections(
   for (size_t j = 0; j < number_of_faces_; ++j) {
     const Mesh<2>& face_mesh = face_meshes[j];
     const Mesh<2>& mortar_mesh = mortar_meshes[j];
-    const std::pair meshes{face_mesh, mortar_mesh};
+    const MortarSize mortar_size =
+        mortar_sizes.empty() ? make_array<2>(Spectral::SegmentSize::Full)
+                             : mortar_sizes[j];
+    const std::tuple meshes{face_mesh, mortar_mesh, mortar_size};
     auto found = std::ranges::find_if(
         offsets_of_meshes,
         [&meshes](const auto& entry) { return entry.first == meshes; });
     if (found == offsets_of_meshes.end()) {
       const auto in_dimensions = mortar_projection_matrices_in_dimensions(
-          face_mesh, mortar_mesh, make_array<2>(Spectral::SegmentSize::Full));
+          face_mesh, mortar_mesh, mortar_size);
       if (not in_dimensions.has_value()) {
         ERROR("The projections between the face mesh "
               << face_mesh << " and the mortar mesh " << mortar_mesh
@@ -249,6 +270,12 @@ DeviceFaceProjections::DeviceFaceProjections(
   matrices_ = FaceProjections_detail::to_device(
       exec, matrices.empty() ? std::vector<double>{0.0} : matrices,
       "DeviceFaceProjections matrices");
+  if (alg::any_of(adds_corrections, [](const bool add) { return add; })) {
+    adds_ = FaceProjections_detail::to_device(
+        exec,
+        std::vector<char>(adds_corrections.begin(), adds_corrections.end()),
+        "DeviceFaceProjections adds");
+  }
 }
 
 void DeviceFaceProjections::to_mortars(
@@ -302,6 +329,7 @@ void DeviceFaceProjections::from_mortars(
                                     .source_elements = {},
                                     .destination = faces,
                                     .destination_elements = slots,
+                                    .adds = adds_,
                                     .components = faces.extent(1),
                                     .scratch_points = max_points_},
                                 number_of_faces_);

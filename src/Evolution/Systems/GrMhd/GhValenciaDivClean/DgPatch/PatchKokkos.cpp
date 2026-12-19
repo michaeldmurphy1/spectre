@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -523,16 +524,24 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   // The slots of the faces with several mortars in each direction, whose
   // corrections are the sum of those of their mortars
   std::vector<std::vector<size_t>> multi_mortar_slots(face_directions.size());
-  // With several meshes, the projected faces of each direction
-  std::vector<std::vector<size_t>> projected_faces(face_directions.size());
+  // With several meshes, the projected faces of each direction, grouped by
+  // the index of their mortar among the mortars of their face (h refinement),
+  // so that each face appears once in a group, whose projections back onto
+  // the faces run in parallel
+  std::vector<std::vector<std::vector<size_t>>> projected_faces(
+      face_directions.size());
+  // The projected mortars of each face so far, by (slot, face)
+  std::map<std::pair<size_t, size_t>, size_t> mortars_of_face{};
   for (size_t k = 0; k < exchanged_faces.size(); ++k) {
     const auto& exchanged = exchanged_faces[k];
-    if (patch_elements_.has_several_meshes() and
-        (exchanged.number_of_mortars > 1 or exchanged.neighbor_has_mortars)) {
-      ERROR("Patches with several meshes don't support h refinement yet.");
-    }
     if (exchanged.projected and patch_elements_.has_several_meshes()) {
-      projected_faces[exchanged.face].push_back(k);
+      const size_t index =
+          mortars_of_face[std::pair{exchanged.slot, exchanged.face}]++;
+      auto& groups = projected_faces[exchanged.face];
+      if (groups.size() <= index) {
+        groups.resize(index + 1);
+      }
+      groups[index].push_back(k);
     } else if (exchanged.projected) {
       add_mortar_face(
           k, exchanged.face, exchanged.slot,
@@ -628,91 +637,109 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       return result;
     };
     for (size_t face = 0; face < face_directions.size(); ++face) {
-      if (projected_faces[face].empty()) {
-        continue;
-      }
-      MortarBatch batch{.face = face, .faces = projected_faces[face]};
-      // The meshes of the faces and their mortars, and whether their
-      // projections are tensor products
-      std::vector<Mesh<2>> face_meshes{};
-      std::vector<Mesh<2>> mortar_meshes{};
-      bool tensor_product = true;
-      for (const size_t k : batch.faces) {
-        const auto& exchanged = exchanged_faces[k];
-        face_meshes.push_back(
-            patch_elements_.slot_meshes()[exchanged.slot].on_interface(
-                face_directions[face].dimension()));
-        mortar_meshes.push_back(exchanged.mortar_mesh);
-        tensor_product =
-            tensor_product and
-            evolution::dg::dg_patch::DeviceFaceProjections::supports(
-                face_meshes.back(), mortar_meshes.back());
-      }
-      std::vector<size_t> slots{};
-      std::vector<size_t> face_points{};
-      std::vector<size_t> mortar_points{};
-      std::vector<size_t> to_offsets{};
-      std::vector<size_t> from_offsets{};
-      std::vector<double> to_mortar{};
-      std::vector<double> from_mortar{};
-      for (const size_t k : batch.faces) {
-        const auto& exchanged = exchanged_faces[k];
-        const Mesh<2> face_mesh =
-            patch_elements_.slot_meshes()[exchanged.slot].on_interface(
-                face_directions[face].dimension());
-        slots.push_back(exchanged.slot);
-        face_points.push_back(face_mesh.number_of_grid_points());
-        mortar_points.push_back(exchanged.mortar_mesh.number_of_grid_points());
-        batch.max_face_points =
-            std::max(batch.max_face_points, face_points.back());
-        batch.max_mortar_points =
-            std::max(batch.max_mortar_points, mortar_points.back());
+      for (const auto& group : projected_faces[face]) {
+        MortarBatch batch{.face = face, .faces = group};
+        // The meshes of the faces and their mortars, the mortar sizes, whether
+        // the corrections of the faces are those of several mortars, and
+        // whether their projections are tensor products
+        std::vector<Mesh<2>> face_meshes{};
+        std::vector<Mesh<2>> mortar_meshes{};
+        std::vector<MortarSize> mortar_sizes{};
+        std::vector<bool> adds_corrections{};
+        bool tensor_product = true;
+        bool full_mortars = true;
+        for (const size_t k : batch.faces) {
+          const auto& exchanged = exchanged_faces[k];
+          face_meshes.push_back(
+              patch_elements_.slot_meshes()[exchanged.slot].on_interface(
+                  face_directions[face].dimension()));
+          mortar_meshes.push_back(exchanged.mortar_mesh);
+          mortar_sizes.push_back(exchanged.mortar_size);
+          adds_corrections.push_back(exchanged.number_of_mortars > 1);
+          tensor_product =
+              tensor_product and
+              evolution::dg::dg_patch::DeviceFaceProjections::supports(
+                  face_meshes.back(), mortar_meshes.back());
+          full_mortars =
+              full_mortars and exchanged.number_of_mortars == 1 and
+              alg::all_of(exchanged.mortar_size, [](const auto size) {
+                return size == Spectral::SegmentSize::Full;
+              });
+        }
+        if (not(tensor_product or full_mortars)) {
+          ERROR(
+              "Patches with several meshes support h refinement only for "
+              "faces whose projections are tensor products.");
+        }
+        std::vector<size_t> slots{};
+        std::vector<size_t> face_points{};
+        std::vector<size_t> mortar_points{};
+        std::vector<size_t> to_offsets{};
+        std::vector<size_t> from_offsets{};
+        std::vector<double> to_mortar{};
+        std::vector<double> from_mortar{};
+        for (const size_t k : batch.faces) {
+          const auto& exchanged = exchanged_faces[k];
+          const Mesh<2> face_mesh =
+              patch_elements_.slot_meshes()[exchanged.slot].on_interface(
+                  face_directions[face].dimension());
+          slots.push_back(exchanged.slot);
+          face_points.push_back(face_mesh.number_of_grid_points());
+          mortar_points.push_back(
+              exchanged.mortar_mesh.number_of_grid_points());
+          batch.max_face_points =
+              std::max(batch.max_face_points, face_points.back());
+          batch.max_mortar_points =
+              std::max(batch.max_mortar_points, mortar_points.back());
+          if (tensor_product) {
+            continue;
+          }
+          const auto& projection =
+              projections_of(face_mesh, exchanged.mortar_mesh);
+          const Matrix& to = std::get<2>(projection);
+          const Matrix& from = std::get<3>(projection);
+          // Column-major
+          to_offsets.push_back(to_mortar.size());
+          for (size_t column = 0; column < to.columns(); ++column) {
+            for (size_t row = 0; row < to.rows(); ++row) {
+              to_mortar.push_back(to(row, column));
+            }
+          }
+          from_offsets.push_back(from_mortar.size());
+          for (size_t column = 0; column < from.columns(); ++column) {
+            for (size_t row = 0; row < from.rows(); ++row) {
+              from_mortar.push_back(from(row, column));
+            }
+          }
+        }
+        batch.slots = to_device(slots, "DG patch mortar batch slots");
         if (tensor_product) {
-          continue;
+          batch.projections.emplace(exec, face_meshes, mortar_meshes,
+                                    mortar_sizes, adds_corrections);
         }
-        const auto& projection =
-            projections_of(face_mesh, exchanged.mortar_mesh);
-        const Matrix& to = std::get<2>(projection);
-        const Matrix& from = std::get<3>(projection);
-        // Column-major
-        to_offsets.push_back(to_mortar.size());
-        for (size_t column = 0; column < to.columns(); ++column) {
-          for (size_t row = 0; row < to.rows(); ++row) {
-            to_mortar.push_back(to(row, column));
-          }
+        batch.face_points = to_device(face_points, "DG patch mortar batch");
+        batch.mortar_points = to_device(mortar_points, "DG patch mortar batch");
+        batch.to_mortar_offsets =
+            to_device(to_offsets, "DG patch mortar batch");
+        batch.from_mortar_offsets =
+            to_device(from_offsets, "DG patch mortar batch");
+        batch.to_mortar = to_device(to_mortar, "DG patch mortar batch");
+        batch.from_mortar = to_device(from_mortar, "DG patch mortar batch");
+        const size_t number_of_faces = batch.faces.size();
+        batch.packaged_on_mortar = PatchVariables<packaged_data_tags>{
+            exec, batch.max_mortar_points, number_of_faces};
+        batch.exterior = PatchVariables<packaged_data_tags>{
+            exec, batch.max_mortar_points, number_of_faces};
+        batch.corrections = PatchVariables<subcell::evolved_tags_on_device>{
+            exec, batch.max_mortar_points, number_of_faces};
+        for (size_t j = 0; j < number_of_faces; ++j) {
+          exchange_batches[batch.faces[j]] = {face_directions.size() +
+                                                  mortar_faces_.size() +
+                                                  mortar_batches_.size(),
+                                              j};
         }
-        from_offsets.push_back(from_mortar.size());
-        for (size_t column = 0; column < from.columns(); ++column) {
-          for (size_t row = 0; row < from.rows(); ++row) {
-            from_mortar.push_back(from(row, column));
-          }
-        }
+        mortar_batches_.push_back(std::move(batch));
       }
-      batch.slots = to_device(slots, "DG patch mortar batch slots");
-      if (tensor_product) {
-        batch.projections.emplace(exec, face_meshes, mortar_meshes);
-      }
-      batch.face_points = to_device(face_points, "DG patch mortar batch");
-      batch.mortar_points = to_device(mortar_points, "DG patch mortar batch");
-      batch.to_mortar_offsets = to_device(to_offsets, "DG patch mortar batch");
-      batch.from_mortar_offsets =
-          to_device(from_offsets, "DG patch mortar batch");
-      batch.to_mortar = to_device(to_mortar, "DG patch mortar batch");
-      batch.from_mortar = to_device(from_mortar, "DG patch mortar batch");
-      const size_t number_of_faces = batch.faces.size();
-      batch.packaged_on_mortar = PatchVariables<packaged_data_tags>{
-          exec, batch.max_mortar_points, number_of_faces};
-      batch.exterior = PatchVariables<packaged_data_tags>{
-          exec, batch.max_mortar_points, number_of_faces};
-      batch.corrections = PatchVariables<subcell::evolved_tags_on_device>{
-          exec, batch.max_mortar_points, number_of_faces};
-      for (size_t j = 0; j < number_of_faces; ++j) {
-        exchange_batches[batch.faces[j]] = {face_directions.size() +
-                                                mortar_faces_.size() +
-                                                mortar_batches_.size(),
-                                            j};
-      }
-      mortar_batches_.push_back(std::move(batch));
     }
   }
   // Each side sends its data on the mortar and receives the neighbor's there,

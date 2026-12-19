@@ -873,6 +873,60 @@ void test_filled_sphere(const gsl::not_null<Generator*> gen) {
         spherical_shells, false);
   }
 }
+// The resolution of each block, from the innermost: their extents, as parsed
+// from options, and the errors for the wrong number of values or too small a
+// spherical harmonic resolution
+void test_resolution_of_each_block() {
+  INFO("Resolution of each block");
+  const std::vector<double> radial_partitioning{1.5, 2.0};
+  const auto radial_distribution = domain::CoordinateMaps::Distribution::Linear;
+  const std::vector<size_t> radial_extents{5, 7, 6};
+  const std::vector<size_t> l{6, 6, 8};
+  const domain::creators::SphericalShells shells{
+      1.0, 3.0, 0, radial_extents, l, radial_partitioning, radial_distribution};
+  CHECK(shells.initial_extents() ==
+        std::vector<std::array<size_t, 3>>{{5, 7, 13}, {7, 7, 13}, {6, 9, 17}});
+  // One value for all blocks
+  const domain::creators::SphericalShells same_radial_extents{
+      1.0, 3.0, 0, 5_st, l, radial_partitioning, radial_distribution};
+  CHECK(same_radial_extents.initial_extents() ==
+        std::vector<std::array<size_t, 3>>{{5, 7, 13}, {5, 7, 13}, {5, 9, 17}});
+  std::string options =
+      option_string(1.0, 3.0, 0, 5, 6, radial_partitioning,
+                    {radial_distribution}, false, false, false);
+  const auto replace = [&options](const std::string& from,
+                                  const std::string& to) {
+    const size_t position = options.find(from);
+    REQUIRE(position != std::string::npos);
+    options.replace(position, from.size(), to);
+  };
+  replace("InitialNumberOfRadialGridPoints: 5",
+          "InitialNumberOfRadialGridPoints: [5, 7, 6]");
+  replace("InitialSphericalHarmonicL: 6",
+          "InitialSphericalHarmonicL: [6, 6, 8]");
+  TestHelpers::domain::creators::test_creation(options, shells, false);
+  // The filled sphere's number of radial points follows from its resolution
+  const domain::creators::SphericalShells filled{
+      0.0, 3.0, 0, radial_extents, l, radial_partitioning, radial_distribution};
+  CHECK(filled.initial_extents() ==
+        std::vector<std::array<size_t, 3>>{{4, 7, 13}, {7, 7, 13}, {6, 9, 17}});
+
+  CHECK_THROWS_WITH(
+      domain::creators::SphericalShells(
+          1.0, 3.0, 0, std::vector<size_t>{5, 7}, l, radial_partitioning,
+          radial_distribution, std::nullopt, nullptr, nullptr,
+          Options::Context{false, {}, 1, 1}),
+      Catch::Matchers::ContainsSubstring(
+          "Got 2 values of InitialNumberOfRadialGridPoints instead of one for "
+          "each of the 3 blocks."));
+  CHECK_THROWS_WITH(
+      domain::creators::SphericalShells(
+          1.0, 3.0, 0, 5_st, std::vector<size_t>{6, 1, 8}, radial_partitioning,
+          radial_distribution, std::nullopt, nullptr, nullptr,
+          Options::Context{false, {}, 1, 1}),
+      Catch::Matchers::ContainsSubstring(
+          "The InitialSphericalHarmonicL must be at least 2, not 1."));
+}
 }  // namespace
 
 // [[TimeOut, 15]]
@@ -882,6 +936,7 @@ SPECTRE_TEST_CASE("Unit.Domain.Creators.SphericalShells", "[Domain][Unit]") {
   test_parse_errors();
   test_sphere(make_not_null(&gen));
   test_filled_sphere(make_not_null(&gen));
+  test_resolution_of_each_block();
   test_number_of_radial_shells_with_shape_map();
   test_shape_distortion();
 }

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -50,12 +51,34 @@ SphericalShells::SphericalShells(
     std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>
         outer_boundary_condition,
     const Options::Context& context)
+    : SphericalShells(inner_radius, outer_radius, initial_radial_refinement,
+                      std::variant<size_t, std::vector<size_t>>{
+                          initial_number_of_radial_grid_points},
+                      std::variant<size_t, std::vector<size_t>>{
+                          initial_spherical_harmonic_l},
+                      std::move(radial_partitioning), radial_distribution,
+                      std::move(time_dependent_options),
+                      std::move(inner_boundary_condition),
+                      std::move(outer_boundary_condition), context) {}
+
+SphericalShells::SphericalShells(
+    const double inner_radius, const double outer_radius,
+    const size_t initial_radial_refinement,
+    std::variant<size_t, std::vector<size_t>>
+        initial_number_of_radial_grid_points,
+    std::variant<size_t, std::vector<size_t>> initial_spherical_harmonic_l,
+    std::vector<double> radial_partitioning,
+    const typename RadialDistribution::type& radial_distribution,
+    std::optional<TimeDepOptionType> time_dependent_options,
+    std::optional<
+        std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>
+        inner_boundary_condition,
+    std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>
+        outer_boundary_condition,
+    const Options::Context& context)
     : inner_radius_(inner_radius),
       outer_radius_(outer_radius),
       initial_radial_refinement_(initial_radial_refinement),
-      initial_number_of_radial_grid_points_(
-          initial_number_of_radial_grid_points),
-      initial_spherical_harmonic_l_(initial_spherical_harmonic_l),
       radial_partitioning_(std::move(radial_partitioning)),
       time_dependent_options_(std::move(time_dependent_options)),
       inner_boundary_condition_(
@@ -75,6 +98,34 @@ SphericalShells::SphericalShells(
       radial_partitioning_, radial_distribution, inner_radius_, outer_radius_,
       "inner", "outer", context);
   excise_center_ = inner_radius_ != 0.0;
+  // The resolution of each block
+  const auto of_each_block =
+      [this, &context](std::variant<size_t, std::vector<size_t>> option,
+                       const std::string& name) {
+        if (std::holds_alternative<size_t>(option)) {
+          return std::vector<size_t>(num_blocks_, std::get<size_t>(option));
+        }
+        auto& values = std::get<std::vector<size_t>>(option);
+        if (values.size() != num_blocks_) {
+          PARSE_ERROR(context, "Got " << values.size() << " values of " << name
+                                      << " instead of one for each of the "
+                                      << num_blocks_ << " blocks.");
+        }
+        return std::move(values);
+      };
+  initial_number_of_radial_grid_points_ =
+      of_each_block(std::move(initial_number_of_radial_grid_points),
+                    "InitialNumberOfRadialGridPoints");
+  initial_spherical_harmonic_l_ = of_each_block(
+      std::move(initial_spherical_harmonic_l), "InitialSphericalHarmonicL");
+  for (const size_t l : initial_spherical_harmonic_l_) {
+    if (l < 2) {
+      PARSE_ERROR(context,
+                  "The InitialSphericalHarmonicL must be at least 2, "
+                  "not "
+                      << l << ".");
+    }
+  }
   if (not excise_center_) {
     block_names_.emplace_back("FilledSphere");
     block_groups_["FilledSphere"].insert("FilledSphere");
@@ -262,14 +313,16 @@ SphericalShells::external_boundary_conditions() const {
 }
 
 std::vector<std::array<size_t, 3>> SphericalShells::initial_extents() const {
-  std::vector<std::array<size_t, 3>> extents{
-      num_blocks_, std::array{initial_number_of_radial_grid_points_,
-                              initial_spherical_harmonic_l_ + 1,
-                              2 * initial_spherical_harmonic_l_ + 1}};
+  std::vector<std::array<size_t, 3>> extents(num_blocks_);
+  for (size_t block = 0; block < num_blocks_; ++block) {
+    extents[block] = std::array{initial_number_of_radial_grid_points_[block],
+                                initial_spherical_harmonic_l_[block] + 1,
+                                2 * initial_spherical_harmonic_l_[block] + 1};
+  }
   if (not excise_center_) {
     // setting B3's number of r points based on minimizing the spectral space
     // restriction inequality: l_max < 2 * n_r - 1
-    extents[0][0] = (initial_spherical_harmonic_l_ + 3) / 2;
+    extents[0][0] = (initial_spherical_harmonic_l_[0] + 3) / 2;
   }
   return extents;
 }

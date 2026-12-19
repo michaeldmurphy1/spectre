@@ -129,20 +129,23 @@ class SphericalShells : public DomainCreator<3> {
    * \brief Initial number of radial grid points
    */
   struct InitialNumberOfRadialGridPoints {
-    using type = size_t;
+    using type = std::variant<size_t, std::vector<size_t>>;
     static constexpr Options::String help = {
-        "Initial number of radial grid points."};
+        "Initial number of radial grid points, of all blocks or of each block "
+        "(from the innermost). The number of the filled sphere (without an "
+        "excised center) follows from its spherical harmonic resolution and "
+        "is ignored."};
   };
 
   /*!
    * \brief Initial spherical harmonic resolution
    */
   struct InitialSphericalHarmonicL {
-    using type = size_t;
-    static size_t lower_bound() { return 2; }
+    using type = std::variant<size_t, std::vector<size_t>>;
     static constexpr Options::String help = {
         "Initial spherical harmonic resolution specified as the highest "
-        "spherical harmonic represented on the grid.  Minimum value is 2."};
+        "spherical harmonic represented on the grid, of all blocks or of each "
+        "block (from the innermost).  Minimum value is 2."};
   };
 
   /*!
@@ -235,6 +238,24 @@ class SphericalShells : public DomainCreator<3> {
   SphericalShells(
       double inner_radius, double outer_radius,
       size_t initial_radial_refinement,
+      std::variant<size_t, std::vector<size_t>>
+          initial_number_of_radial_grid_points,
+      std::variant<size_t, std::vector<size_t>> initial_spherical_harmonic_l,
+      std::vector<double> radial_partitioning = {},
+      const typename RadialDistribution::type& radial_distribution =
+          domain::CoordinateMaps::Distribution::Linear,
+      std::optional<TimeDepOptionType> time_dependent_options = std::nullopt,
+      std::optional<
+          std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>
+          inner_boundary_condition = std::nullopt,
+      std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>
+          outer_boundary_condition = nullptr,
+      const Options::Context& context = {});
+
+  /// The same resolution for all blocks
+  SphericalShells(
+      double inner_radius, double outer_radius,
+      size_t initial_radial_refinement,
       size_t initial_number_of_radial_grid_points,
       size_t initial_spherical_harmonic_l,
       std::vector<double> radial_partitioning = {},
@@ -288,9 +309,10 @@ class SphericalShells : public DomainCreator<3> {
   double inner_radius_{};
   double outer_radius_{};
   size_t initial_radial_refinement_{};
-  size_t initial_number_of_radial_grid_points_{};
+  // Of each block
+  std::vector<size_t> initial_number_of_radial_grid_points_{};
   bool excise_center_{};
-  size_t initial_spherical_harmonic_l_{};
+  std::vector<size_t> initial_spherical_harmonic_l_{};
   std::vector<double> radial_partitioning_{};
   std::vector<domain::CoordinateMaps::Distribution> radial_distribution_{};
   std::optional<TimeDepOptionType> time_dependent_options_{};

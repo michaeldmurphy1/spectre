@@ -645,9 +645,12 @@ void check_cells_coincide_across_blocks(
           continue;
         }
         const auto& orientation = neighbors.orientation(neighbor_id);
-        const Mesh<Dim> neighbor_subcell_mesh = fd::mesh(
-            patch_table.dg_mesh(patch_table.location(neighbor_id).patch),
-            evolution::dg::auto_number_of_subcell_points_coefficients);
+        // The neighbor's mesh, also in DG patches with several meshes
+        const auto& neighbor_location = patch_table.location(neighbor_id);
+        const Mesh<Dim> neighbor_subcell_mesh =
+            fd::mesh(patch_table.dg_mesh(neighbor_location.patch,
+                                         neighbor_location.slot),
+                     evolution::dg::auto_number_of_subcell_points_coefficients);
         if (neighbor_subcell_mesh != subcell_mesh) {
           ERROR(
               "FD patches need the same subcell mesh across block "

@@ -495,7 +495,8 @@ FdNeighborFaces::FdNeighborFaces(
     const std::vector<Face>& faces, const Reconstructor& reconstructor,
     const evolution::dg::subcell::fd::ReconstructionMethod
         reconstruction_method,
-    const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere)
+    const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
+    const std::optional<FaceBatches>& face_batches)
     : patch_(patch),
       dg_mesh_(dg_mesh),
       subcell_extents_(
@@ -525,6 +526,25 @@ FdNeighborFaces::FdNeighborFaces(
   }
   status_ = decltype(status_){exec};
   const size_t number_of_points = dg_mesh_.number_of_grid_points();
+  // The layout of the patch's batches of face data
+  FaceBatches batches{};
+  if (face_batches.has_value()) {
+    batches = *face_batches;
+  } else {
+    for (const auto& direction : face_directions_) {
+      batches.face_points.push_back(
+          dg_mesh_.slice_away(direction.dimension()).number_of_grid_points());
+    }
+    batches.number_of_slots = elements_.size();
+  }
+  if (batches.face_points.size() != face_directions_.size() or
+      batches.first_slot + elements_.size() > batches.number_of_slots) {
+    ERROR("The batches of face data with "
+          << batches.face_points.size() << " face directions and "
+          << batches.number_of_slots
+          << " slots don't hold the faces of the elements from slot "
+          << batches.first_slot);
+  }
   std::vector<std::optional<size_t>> index_of_device_slot(elements_.size());
   std::vector<size_t> device_slots{};
   std::vector<std::vector<size_t>> slots_in_direction(face_directions_.size());
@@ -556,65 +576,48 @@ FdNeighborFaces::FdNeighborFaces(
       number_of_ghost_variables * number_of_points;
   constexpr size_t number_of_packaged_components =
       number_of_components<packaged_data_tags>();
-  evolution::patches::DeviceOutbox ghost_variables_outbox{};
-  evolution::patches::DeviceOutbox packaged_outbox{};
   std::vector<std::vector<evolution::patches::DeviceBlockCopies::Block>>
       packaged_writes(face_directions_.size());
-  size_t packaged_total = 0;
   for (const Face& face : faces_) {
     const DirectionalId<3> key{face_directions_[face.face],
                                elements_[face.slot].id()};
-    ghost_variables_outbox.faces.emplace(
+    ghost_variables_entries_.emplace_back(
         key, std::pair{*index_of_device_slot[face.slot] * ghost_variables_size,
                        ghost_variables_size});
     const size_t number_of_face_points =
         dg_mesh_.slice_away(face_directions_[face.face].dimension())
             .number_of_grid_points();
-    const size_t packaged_size =
+    const size_t packaged_face_size =
         number_of_packaged_components * number_of_face_points;
-    const size_t packaged_offset = packaged_total;
-    packaged_total += packaged_size;
-    packaged_outbox.faces.emplace(key,
-                                  std::pair{packaged_offset, packaged_size});
-    // From the batch of the packaged data on the faces in the direction, one
-    // block per component, into the outbox, where the face is contiguous
+    const size_t packaged_offset = packaged_size_;
+    packaged_size_ += packaged_face_size;
+    packaged_entries_.emplace_back(
+        key, std::pair{packaged_offset, packaged_face_size});
+    // From the patch's batch of the packaged data on the (padded) faces in
+    // the direction, one block per component, into the outbox, where the
+    // face is contiguous
     const auto packaged_strides = PatchVariables_detail::strides(
-        PatchLayout::Flat, number_of_face_points,
-        number_of_packaged_components, elements_.size());
+        PatchLayout::Flat, batches.face_points[face.face],
+        number_of_packaged_components, batches.number_of_slots);
     for (size_t component = 0; component < number_of_packaged_components;
          ++component) {
       packaged_writes[face.face].push_back(
-          {.source = face.slot * packaged_strides.element +
-                     component * packaged_strides.component,
+          {.source =
+               (batches.first_slot + face.slot) * packaged_strides.element +
+               component * packaged_strides.component,
            .destination = packaged_offset + component * number_of_face_points,
            .size = number_of_face_points});
     }
   }
+  ghost_variables_size_ = device_slots.size() * ghost_variables_size;
   if (not device_slots.empty()) {
     device_slots_ = to_device(exec, device_slots, "DG patch FD neighbor slots");
-    const auto allocate = [&exec](const size_t size) {
-      return Kokkos::View<double*>{
-          Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                             "DG patch outbox for FD patches"),
-          size};
-    };
-    for (size_t buffer = 0; buffer < 2; ++buffer) {
-      gsl::at(ghost_variables_outbox_, buffer) =
-          allocate(device_slots.size() * ghost_variables_size);
-      gsl::at(packaged_outbox_, buffer) = allocate(packaged_total);
-    }
     for (size_t face = 0; face < face_directions_.size(); ++face) {
       if (not packaged_writes[face].empty()) {
         in_direction_[face].packaged_writes =
             evolution::patches::DeviceBlockCopies{exec, packaged_writes[face]};
       }
     }
-    ghost_variables_outbox.buffers = ghost_variables_outbox_;
-    packaged_outbox.buffers = packaged_outbox_;
-    evolution::patches::publish_device_outbox(
-        patch, "dg_ghost_variables", std::move(ghost_variables_outbox));
-    evolution::patches::publish_device_outbox(patch, "dg_packaged",
-                                              std::move(packaged_outbox));
   }
 
   constexpr size_t mesh_velocity_component =
@@ -632,6 +635,12 @@ FdNeighborFaces::FdNeighborFaces(
     const size_t dimension = direction.dimension();
     in_direction.slots =
         to_device(exec, slots_in_direction[face], "DG patch FD neighbor faces");
+    std::vector<size_t> face_slots = slots_in_direction[face];
+    for (size_t& slot : face_slots) {
+      slot += batches.first_slot;
+    }
+    in_direction.face_slots =
+        to_device(exec, face_slots, "DG patch FD neighbor faces");
     // The operators, with the dimensions of the faces in order
     std::array<Matrix, 3> to_slab{};
     std::array<Matrix, 3> to_face{};
@@ -765,6 +774,11 @@ void FdNeighborFaces::gather(
     if (buffer > 1) {
       ERROR("There is no buffer " << buffer << " of the outboxes");
     }
+    if (gsl::at(ghost_variables_outbox_, buffer).extent(0) !=
+        ghost_variables_size_) {
+      ERROR("The outboxes of the faces with FD neighbors of patch "
+            << patch_ << " aren't published (see `publish_outboxes()`)");
+    }
     write_ghost_variables(exec, gsl::at(ghost_variables_outbox_, buffer),
                           evolved_variables.view(), primitives.view(),
                           device_slots_);
@@ -791,7 +805,7 @@ void FdNeighborFaces::gather(
     gather_device_elements(exec, in_direction.gammas.view(), gammas.view(),
                            slots);
     gather_device_elements(exec, in_direction.normals.view(),
-                           normals[face].view(), slots);
+                           normals[face].view(), in_direction.face_slots);
     in_direction.slab_spacetime.apply(exec,
                                       in_direction.slab_spacetime_vars.view(),
                                       in_direction.evolved.view());
@@ -1011,7 +1025,64 @@ void FdNeighborFaces::scatter_exterior(
   }
   const InDirection& in_direction = in_direction_[face];
   evolution::dg::dg_patch::scatter_device_elements(
-      exec, exterior, in_direction.dg_packaged.view(), in_direction.slots);
+      exec, exterior, in_direction.dg_packaged.view(), in_direction.face_slots);
+}
+
+void FdNeighborFaces::publish_outboxes(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t patch,
+    const std::vector<FdNeighborFaces*>& parts) {
+  size_t ghost_variables_total = 0;
+  size_t packaged_total = 0;
+  for (const FdNeighborFaces* const part : parts) {
+    ghost_variables_total += part->ghost_variables_size_;
+    packaged_total += part->packaged_size_;
+  }
+  if (ghost_variables_total == 0) {
+    return;
+  }
+  const auto allocate = [&exec](const size_t size) {
+    return Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "DG patch outbox for FD patches"),
+        size};
+  };
+  evolution::patches::DeviceOutbox ghost_variables_outbox{};
+  evolution::patches::DeviceOutbox packaged_outbox{};
+  for (size_t buffer = 0; buffer < 2; ++buffer) {
+    gsl::at(ghost_variables_outbox.buffers, buffer) =
+        allocate(ghost_variables_total);
+    gsl::at(packaged_outbox.buffers, buffer) = allocate(packaged_total);
+  }
+  // Each part's data after that of the parts before it
+  size_t ghost_variables_offset = 0;
+  size_t packaged_offset = 0;
+  for (FdNeighborFaces* const part : parts) {
+    for (size_t buffer = 0; buffer < 2; ++buffer) {
+      gsl::at(part->ghost_variables_outbox_, buffer) = Kokkos::subview(
+          gsl::at(ghost_variables_outbox.buffers, buffer),
+          std::pair{ghost_variables_offset,
+                    ghost_variables_offset + part->ghost_variables_size_});
+      gsl::at(part->packaged_outbox_, buffer) = Kokkos::subview(
+          gsl::at(packaged_outbox.buffers, buffer),
+          std::pair{packaged_offset, packaged_offset + part->packaged_size_});
+    }
+    for (const auto& [key, offset_and_size] : part->ghost_variables_entries_) {
+      ghost_variables_outbox.faces.emplace(
+          key, std::pair{ghost_variables_offset + offset_and_size.first,
+                         offset_and_size.second});
+    }
+    for (const auto& [key, offset_and_size] : part->packaged_entries_) {
+      packaged_outbox.faces.emplace(
+          key, std::pair{packaged_offset + offset_and_size.first,
+                         offset_and_size.second});
+    }
+    ghost_variables_offset += part->ghost_variables_size_;
+    packaged_offset += part->packaged_size_;
+  }
+  evolution::patches::publish_device_outbox(patch, "dg_ghost_variables",
+                                            std::move(ghost_variables_outbox));
+  evolution::patches::publish_device_outbox(patch, "dg_packaged",
+                                            std::move(packaged_outbox));
 }
 
 void FdNeighborFaces::check_last_step() const {

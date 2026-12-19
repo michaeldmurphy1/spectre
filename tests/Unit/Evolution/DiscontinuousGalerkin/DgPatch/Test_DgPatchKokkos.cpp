@@ -336,7 +336,7 @@ void test_fd_neighbor_faces() {
         domain,
         patch_table,
         elements.elements(),
-        elements.dg_mesh(),
+        std::vector<Mesh<3>>(elements.elements().size(), elements.dg_mesh()),
         faces,
         domain_creator.initial_refinement_levels(),
         domain_creator.initial_extents(),
@@ -1176,7 +1176,8 @@ void test_nonconforming_faces() {
     }
     CHECK_FALSE(faces[patch].empty());
     nonconforming_and_fd_faces.emplace_back(
-        domain, patch_table, patch_elements.elements(), mesh, face_list,
+        domain, patch_table, patch_elements.elements(),
+        std::vector<Mesh<3>>(patch_elements.elements().size(), mesh), face_list,
         initial_refinement_levels, initial_extents,
         Spectral::Quadrature::GaussLobatto);
   }

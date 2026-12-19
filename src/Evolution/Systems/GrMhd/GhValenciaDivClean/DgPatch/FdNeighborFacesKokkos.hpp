@@ -121,6 +121,17 @@ class FdNeighborFaces {
     DirectionalId<3> neighbor_face{};
   };
 
+  /// The layout of a patch's batches of the data on the faces in each of the
+  /// face directions (see `evolution::dg::dg_patch::PatchMeshes`): the
+  /// points of the (padded) faces in each face direction and the number of
+  /// slots, and the slot of the first of the elements of the faces (the
+  /// elements of a mesh of a patch with several meshes are consecutive)
+  struct FaceBatches {
+    std::vector<size_t> face_points{};
+    size_t number_of_slots = 0;
+    size_t first_slot = 0;
+  };
+
   FdNeighborFaces() = default;
   FdNeighborFaces(const FdNeighborFaces&) = delete;
   FdNeighborFaces& operator=(const FdNeighborFaces&) = delete;
@@ -132,18 +143,30 @@ class FdNeighborFaces {
   /// `dg_mesh`) of a patch whose faces are in the `face_directions`, whose
   /// neighbors' packaged data is reconstructed with the `reconstructor` and
   /// the `reconstruction_method` (which must be `DimByDim`) and fixed with
-  /// the `fix_to_atmosphere`, as on the host. For the faces exchanged in device
-  /// memory, the `patch` publishes the outboxes `dg_ghost_variables` (the
-  /// ghost variables of their elements) and `dg_packaged` (their packaged
-  /// data), which their FD patches read (see
-  /// `evolution::dg::subcell::fd_patch::FdPatchElements`).
+  /// the `fix_to_atmosphere`, as on the host. The slots of the `faces` are
+  /// those of the `elements`, which in a patch with several meshes are the
+  /// elements of one mesh, whose data on the faces is at their slots in the
+  /// patch's `face_batches` (by default those of a patch of the `elements`).
+  /// The `patch` publishes the outboxes for the FD patches with
+  /// `publish_outboxes()`.
   FdNeighborFaces(
       const Kokkos::DefaultExecutionSpace& exec, size_t patch,
       const Mesh<3>& dg_mesh, const std::vector<Element<3>>& elements,
       const std::vector<Direction<3>>& face_directions,
       const std::vector<Face>& faces, const Reconstructor& reconstructor,
       evolution::dg::subcell::fd::ReconstructionMethod reconstruction_method,
-      const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere);
+      const VariableFixing::FixToAtmosphere<3>& fix_to_atmosphere,
+      const std::optional<FaceBatches>& face_batches = std::nullopt);
+
+  /// Publish the outboxes of the faces of the `parts` (e.g. those of the
+  /// elements of each mesh of a patch with several meshes) for the FD
+  /// patches as the outboxes of the `patch`: `dg_ghost_variables` (the ghost
+  /// variables of their elements) and `dg_packaged` (their packaged data),
+  /// which the FD patches read (see
+  /// `evolution::dg::subcell::fd_patch::FdPatchElements`).
+  static void publish_outboxes(const Kokkos::DefaultExecutionSpace& exec,
+                               size_t patch,
+                               const std::vector<FdNeighborFaces*>& parts);
 
   /// Whether there are faces with FD neighbors
   bool empty() const { return faces_.empty(); }
@@ -155,7 +178,10 @@ class FdNeighborFaces {
   /// variables, the constraint damping parameters (`gammas`), the mesh
   /// velocity of the `geometry` (`DgPatchElements::Geometry::inertial()`) if
   /// `mesh_is_moving`, and the unit `normals` on the faces in each direction.
-  /// The patch must wait for the device before notifying the FD patches.
+  /// The volume data is that of the `elements` (e.g. the segment of their
+  /// mesh in a patch with several meshes), the data on the faces that of the
+  /// patch's face batches. The patch must wait for the device before
+  /// notifying the FD patches.
   void gather(
       const Kokkos::DefaultExecutionSpace& exec,
       const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
@@ -183,8 +209,8 @@ class FdNeighborFaces {
                    const Hll& hll, const EquationOfState& equation_of_state);
 
   /// Enqueue writing the packaged data of the last `reconstruct()` into the
-  /// `exterior` data (indexed by face point, component and slot) of the faces
-  /// in `face_directions()[face]` on `exec`
+  /// `exterior` data (indexed by face point, component and slot, a batch of
+  /// the patch's faces) of the faces in `face_directions()[face]` on `exec`
   void scatter_exterior(
       const Kokkos::DefaultExecutionSpace& exec, size_t face,
       const Kokkos::View<double***, Kokkos::LayoutStride>& exterior) const;
@@ -201,9 +227,11 @@ class FdNeighborFaces {
   // The faces with FD neighbors in a direction and what their reconstruction
   // needs
   struct InDirection {
-    // The faces (indices of `faces_`) and their slots on the device
+    // The faces (indices of `faces_`) and their slots on the device, among
+    // the elements and in the patch's face batches
     std::vector<size_t> faces{};
     Kokkos::View<size_t*> slots{};
+    Kokkos::View<size_t*> face_slots{};
     // The projections to the subcells next to the faces of the GH variables
     // (the first components of the evolved variables) and of the primitive
     // variables, and to the subcell faces of the gammas, the mesh velocity and
@@ -280,11 +308,19 @@ class FdNeighborFaces {
       status_{};
   // The FD patches, the slots of the elements with FD neighbors, and the
   // outboxes of the ghost variables of these elements and of the packaged
-  // data on the faces
+  // data on the faces (parts of the patch's outboxes, see
+  // `publish_outboxes()`), with the offset and size of the data of each face
+  // in them, and their sizes
   std::vector<size_t> device_neighbor_patches_{};
   Kokkos::View<size_t*> device_slots_{};
   std::array<Kokkos::View<double*>, 2> ghost_variables_outbox_{};
   std::array<Kokkos::View<double*>, 2> packaged_outbox_{};
+  std::vector<std::pair<DirectionalId<3>, std::pair<size_t, size_t>>>
+      ghost_variables_entries_{};
+  std::vector<std::pair<DirectionalId<3>, std::pair<size_t, size_t>>>
+      packaged_entries_{};
+  size_t ghost_variables_size_ = 0;
+  size_t packaged_size_ = 0;
   bool ghost_cell_reads_built_ = false;
 };
 }  // namespace grmhd::GhValenciaDivClean::dg_patch

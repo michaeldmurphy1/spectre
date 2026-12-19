@@ -60,7 +60,8 @@ class NonconformingAndFdFaces {
 
   /*!
    * \brief The `faces` (slot and direction) of the `elements` (in slot order)
-   * of a patch of `patch_table`, with DG `mesh`.
+   * of a patch of `patch_table`, with the DG meshes `slot_meshes` (of each
+   * slot).
    *
    * \details The meshes of the neighbors are their initial meshes (with
    * `initial_extents` and `quadrature`), as an element's
@@ -70,7 +71,8 @@ class NonconformingAndFdFaces {
   NonconformingAndFdFaces(
       const Domain<3>& domain,
       const evolution::patches::PatchTable<3>& patch_table,
-      const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
+      const std::vector<Element<3>>& elements,
+      const std::vector<Mesh<3>>& slot_meshes,
       const std::vector<std::pair<size_t, Direction<3>>>& faces,
       const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
       const std::vector<std::array<size_t, 3>>& initial_extents,

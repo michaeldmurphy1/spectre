@@ -454,8 +454,10 @@ class Patch {
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
-  // The faces with FD neighbors
-  FdNeighborFaces fd_neighbor_faces_{};
+  // The faces with FD neighbors of the elements of each mesh (see
+  // `evolution::dg::dg_patch::PatchMeshes`) that has them, and those meshes
+  std::vector<FdNeighborFaces> fd_neighbor_faces_{};
+  std::vector<size_t> fd_neighbor_face_meshes_{};
   // The exchange of faces with other patches in device memory, the buffer of
   // the last `prepare_send()` and the notices of the last `receive()`
   evolution::dg::dg_patch::DeviceFaceExchange face_exchange_{};

@@ -449,6 +449,7 @@ void test(const gsl::not_null<std::mt19937*> generator,
       reconstructor,
       evolution::dg::subcell::fd::ReconstructionMethod::DimByDim,
       fix_to_atmosphere};
+  FdNeighborFaces::publish_outboxes(exec, 0, {&fd_neighbor_faces});
   CHECK_FALSE(fd_neighbor_faces.empty());
   CHECK(fd_neighbor_faces.device_neighbor_patches() == std::vector<size_t>{1});
   fd_neighbor_faces.gather(exec, to_device(exec, evolved),

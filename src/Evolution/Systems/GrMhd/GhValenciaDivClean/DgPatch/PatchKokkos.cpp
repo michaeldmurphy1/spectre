@@ -175,9 +175,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
 
   const auto& meshes = patch_elements_.meshes();
-  // A representative mesh for the faces with FD and non-conforming neighbors
-  // and on external boundaries, which patches with several meshes don't have
-  // (see `DgPatchElements`)
+  // A representative mesh for the faces with non-conforming neighbors, which
+  // patches with several meshes don't have (see below)
   const Mesh<3>& mesh = patch_elements_.slot_meshes().empty()
                             ? patch_elements_.dg_mesh()
                             : patch_elements_.slot_meshes().front();
@@ -288,19 +287,40 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
   // The faces with FD and non-conforming neighbors, which exchange their data
   // with them in device memory and reconstruct or interpolate it there
+  std::vector<Mesh<3>> slot_meshes(number_of_elements);
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    slot_meshes[slot] = meshes.slot_mesh(slot);
+  }
   nonconforming_and_fd_faces_ =
       evolution::dg::dg_patch::NonconformingAndFdFaces{
           domain,
           patch_table,
           patch_elements_.elements(),
-          mesh,
+          slot_meshes,
           nonconforming_and_fd_faces,
           initial_refinement_levels,
           initial_extents,
           quadrature};
-  // The faces with FD neighbors
+  if (meshes.has_several_meshes()) {
+    for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
+      if (not nonconforming_and_fd_faces_.neighbor_is_fd(f)) {
+        const auto [slot, face] =
+            patch_elements_.nonconforming_and_fd_faces()[f];
+        ERROR("Patch " << patch
+                       << " has elements of different meshes and a face with "
+                          "non-conforming neighbors (of the element "
+                       << patch_elements_.elements()[slot].id()
+                       << " in the direction "
+                       << patch_elements_.face_directions()[face]
+                       << "), which patches with several meshes don't support "
+                          "yet.");
+      }
+    }
+  }
+  // The faces with FD neighbors, of the elements of each mesh
   {
-    std::vector<FdNeighborFaces::Face> fd_neighbor_faces{};
+    std::vector<std::vector<FdNeighborFaces::Face>> fd_neighbor_faces(
+        meshes.number_of_meshes());
     for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
       if (nonconforming_and_fd_faces_.neighbor_is_fd(f)) {
         const auto [slot, face] =
@@ -309,8 +329,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         const Direction<3>& direction = patch_elements_.face_directions()[face];
         const auto& neighbors = element.neighbors().at(direction);
         const ElementId<3>& neighbor = *neighbors.begin();
-        fd_neighbor_faces.push_back(
-            {.slot = slot,
+        const size_t mesh_index = meshes.mesh_of_slot(slot);
+        fd_neighbor_faces[mesh_index].push_back(
+            {.slot = slot - meshes.first_slot(mesh_index),
              .face = face,
              .neighbor_patch = patch_table.location(neighbor).patch,
              .neighbor_face = DirectionalId<3>{
@@ -318,15 +339,38 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                  neighbor}});
       }
     }
-    fd_neighbor_faces_ = FdNeighborFaces{exec,
-                                         patch,
-                                         mesh,
-                                         patch_elements_.elements(),
-                                         patch_elements_.face_directions(),
-                                         fd_neighbor_faces,
-                                         reconstructor,
-                                         reconstruction_method,
-                                         fix_to_atmosphere};
+    FdNeighborFaces::FaceBatches face_batches{
+        .face_points = {}, .number_of_slots = number_of_elements};
+    for (const auto& direction : patch_elements_.face_directions()) {
+      face_batches.face_points.push_back(
+          meshes.face_points(direction.dimension()));
+    }
+    for (size_t mesh_index = 0; mesh_index < fd_neighbor_faces.size();
+         ++mesh_index) {
+      if (fd_neighbor_faces[mesh_index].empty()) {
+        continue;
+      }
+      const size_t first_slot = meshes.first_slot(mesh_index);
+      face_batches.first_slot = first_slot;
+      fd_neighbor_faces_.emplace_back(
+          exec, patch, meshes.mesh(mesh_index),
+          std::vector<Element<3>>{
+              std::next(patch_elements_.elements().begin(),
+                        static_cast<std::ptrdiff_t>(first_slot)),
+              std::next(patch_elements_.elements().begin(),
+                        static_cast<std::ptrdiff_t>(
+                            first_slot + meshes.number_of_slots(mesh_index)))},
+          patch_elements_.face_directions(), fd_neighbor_faces[mesh_index],
+          reconstructor, reconstruction_method, fix_to_atmosphere,
+          face_batches);
+      fd_neighbor_face_meshes_.push_back(mesh_index);
+    }
+    std::vector<FdNeighborFaces*> parts{};
+    parts.reserve(fd_neighbor_faces_.size());
+    for (auto& part : fd_neighbor_faces_) {
+      parts.push_back(&part);
+    }
+    FdNeighborFaces::publish_outboxes(exec, patch, parts);
   }
   {
     std::vector<evolution::dg::dg_patch::DeviceInterpolatedFaces::Face>
@@ -757,8 +801,14 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   std::ranges::set_union(face_exchange_.neighbor_patches(),
                          nonconforming_faces_.neighbor_patches(),
                          std::back_inserter(dg_neighbor_patches));
-  std::ranges::set_union(dg_neighbor_patches,
-                         fd_neighbor_faces_.device_neighbor_patches(),
+  std::vector<size_t> fd_neighbor_patches{};
+  for (const auto& part : fd_neighbor_faces_) {
+    std::vector<size_t> union_of_patches{};
+    std::ranges::set_union(fd_neighbor_patches, part.device_neighbor_patches(),
+                           std::back_inserter(union_of_patches));
+    fd_neighbor_patches = std::move(union_of_patches);
+  }
+  std::ranges::set_union(dg_neighbor_patches, fd_neighbor_patches,
                          std::back_inserter(device_neighbor_patches_));
   // The remote patches among them get the data of the outboxes in messages
   remote_outboxes_ = evolution::patches::RemoteOutboxes{
@@ -1322,13 +1372,19 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The data of the elements with FD neighbors: the outboxes for the FD
   // patches (in the same buffer as the faces exchanged with DG patches), and
   // the first steps of the reconstruction of the neighbors' data
-  // (Patches with several meshes have no FD neighbors, see
-  // `DgPatchElements`)
-  if (not patch_elements_.has_several_meshes()) {
-    fd_neighbor_faces_.gather(
-        exec, evolved_variables, primitives, volume_terms_.gammas(),
-        patch_elements_.geometry().inertial(), patch_elements_.mesh_is_moving(),
-        normals_, packaged_data_, device_data_buffer_);
+  // (those of the elements of each mesh from that mesh's segment of the
+  // volume data)
+  for (size_t k = 0; k < fd_neighbor_faces_.size(); ++k) {
+    const size_t mesh_index = fd_neighbor_face_meshes_[k];
+    fd_neighbor_faces_[k].gather(
+        exec, meshes.segment(evolved_variables, mesh_index),
+        meshes.segment(primitives, mesh_index),
+        meshes.segment(volume_terms_.gammas(), mesh_index),
+        meshes.has_several_meshes()
+            ? meshes.segment(patch_elements_.inertial_of_all(), mesh_index)
+            : patch_elements_.geometry().inertial(),
+        patch_elements_.mesh_is_moving(), normals_, packaged_data_,
+        device_data_buffer_);
   }
   // The data of the outboxes for remote patches, sent after the wait below
   remote_outboxes_.enqueue(exec, device_data_buffer_);
@@ -1428,9 +1484,11 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     stage.emplace("GhValenciaDivClean::dg_patch::nonconforming_and_fd_faces");
     // The neighbors' data of faces with FD neighbors, reconstructed from their
     // ghost cells
-    fd_neighbor_faces_.reconstruct(exec, device_notices_,
-                                   boundary_correction_->valencia_correction(),
-                                   fixing_.equation_of_state());
+    for (auto& part : fd_neighbor_faces_) {
+      part.reconstruct(exec, device_notices_,
+                       boundary_correction_->valencia_correction(),
+                       fixing_.equation_of_state());
+    }
     // The neighbors' data of faces with non-conforming neighbors, which is
     // interpolated or averaged below
     nonconforming_faces_.read(exec, device_notices_);
@@ -1458,8 +1516,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       // Those whose neighbor's data is interpolated
       interpolated_faces_.apply(exec, face, exterior_data_[face].view());
       // Those whose FD neighbor's data is reconstructed
-      fd_neighbor_faces_.scatter_exterior(exec, face,
-                                          exterior_data_[face].view());
+      for (const auto& part : fd_neighbor_faces_) {
+        part.scatter_exterior(exec, face, exterior_data_[face].view());
+      }
       // Those whose non-conforming neighbors' data is averaged
       nonconforming_faces_.apply(exec, face, exterior_data_[face].view());
     }
@@ -1722,7 +1781,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_last_step(
     const Kokkos::DefaultExecutionSpace& exec) const {
   fixing_.check(exec, patch_elements_, number_of_grid_points(), 0);
   // After the wait in `fixing_.check`
-  fd_neighbor_faces_.check_last_step();
+  for (const auto& part : fd_neighbor_faces_) {
+    part.check_last_step();
+  }
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

@@ -415,12 +415,6 @@ DgPatchElements::DgPatchElements(
               tmpl::list<::domain::Tags::MeshVelocityTensor<3>>>()};
     }
   }
-  if (has_several_meshes() and not nonconforming_and_fd_faces_.empty()) {
-    ERROR("Patch " << patch
-                   << " has elements of different meshes and faces with FD or "
-                      "non-conforming neighbors, which patches with several "
-                      "meshes don't support yet.");
-  }
   update_geometry(exec, time, functions_of_time);
 }
 

@@ -34,7 +34,8 @@ namespace evolution::dg::dg_patch {
 NonconformingAndFdFaces::NonconformingAndFdFaces(
     const Domain<3>& domain,
     const evolution::patches::PatchTable<3>& patch_table,
-    const std::vector<Element<3>>& elements, const Mesh<3>& mesh,
+    const std::vector<Element<3>>& elements,
+    const std::vector<Mesh<3>>& slot_meshes,
     const std::vector<std::pair<size_t, Direction<3>>>& faces,
     const std::vector<std::array<size_t, 3>>& initial_refinement_levels,
     const std::vector<std::array<size_t, 3>>& initial_extents,
@@ -47,6 +48,7 @@ NonconformingAndFdFaces::NonconformingAndFdFaces(
   faces_.reserve(faces.size());
   for (const auto& [slot, direction] : faces) {
     const Element<3>& element = elements[slot];
+    const Mesh<3>& mesh = slot_meshes.at(slot);
     if (element.external_boundaries().contains(direction)) {
       ERROR("The element " << element.id()
                            << " has an external boundary in the direction "

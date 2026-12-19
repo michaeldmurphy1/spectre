@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1603,10 +1604,20 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   // device's reads of the last substep are done, since `prepare_send()`
   // waited for the device, and the work enqueued above doesn't touch that
   // memory.
-  if (not boundary_faces_.empty()) {
+  // EXPERIMENT (to be removed): with the environment variable
+  // SPECTRE_EXPERIMENT_SKIP_HOST_BOUNDARY_CONDITIONS, the boundary conditions
+  // of the first substep are kept, so that timings bound what applying them
+  // on the device could gain. The results are wrong.
+  static const bool skip_boundary_conditions =
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      std::getenv("SPECTRE_EXPERIMENT_SKIP_HOST_BOUNDARY_CONDITIONS") !=
+      nullptr;
+  if (not boundary_faces_.empty() and
+      not(skip_boundary_conditions and boundary_conditions_applied_)) {
     stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
     boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
                           patch_elements_.mesh_is_moving());
+    boundary_conditions_applied_ = true;
   }
   stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
   for (size_t face = 0; face < face_directions.size(); ++face) {

@@ -454,6 +454,8 @@ class Patch {
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
+  // EXPERIMENT (to be removed, see `compute_time_derivative()`)
+  bool boundary_conditions_applied_ = false;
   // The faces with FD neighbors of the elements of each mesh (see
   // `evolution::dg::dg_patch::PatchMeshes`) that has them, and those meshes
   std::vector<FdNeighborFaces> fd_neighbor_faces_{};

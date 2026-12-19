@@ -30,7 +30,10 @@ struct MaxElementsPerPatch {
       "method (FD or DG) and DG mesh, ordered by block and along the Z-curve "
       "of each "
       "block, are split into the fewest patches of about equal size. 'Auto' "
-      "puts all of them in one patch."};
+      "splits them into patches of about equal cost, about four per "
+      "partition (GPU) in all, each kind into about its share of them and "
+      "at least one, so that the work of the patches on the host overlaps "
+      "that of the others on the device."};
   using group = PatchesGroup;
 };
 

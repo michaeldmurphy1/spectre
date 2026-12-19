@@ -329,6 +329,80 @@ void test_split() {
           "The maximum number of elements per patch must be positive"));
 }
 
+// Without a maximum number of elements, each kind in a partition forms about
+// its share of the cost times the patches per partition, at least one, of
+// about equal cost, each a consecutive piece of the Z-curve order
+void test_automatic_split() {
+  const auto domain = two_blocks();
+  // 16 elements in block 0 (FD, cost 7^2 = 49 cells each) and 8 in block 1
+  // (DG, cost 2.6 * 2^2 = 10.4 each)
+  const std::vector<std::array<size_t, 2>> refinement{{{2, 2}}, {{1, 2}}};
+  const auto kind_of = [](const Element<2>& element) {
+    return element.id().block_id() == 0
+               ? Kind<2>{Method::FiniteDifference, mesh<2>(4)}
+               : Kind<2>{Method::DiscontinuousGalerkin, mesh<2>(2)};
+  };
+  // One patch per kind with one patch per partition
+  const evolution::patches::PatchTable<2> one{
+      domain.blocks(), refinement, kind_of, std::nullopt, std::nullopt, 1,
+      nullptr,         false,      1};
+  CHECK(one.number_of_patches() == 2);
+  CHECK(one.patches_per_partition() == 1);
+  // With 4: the FD elements (784 of 867.2) form round(3.6) = 4 patches and
+  // the DG elements (83.2) round(0.38), at least 1
+  const evolution::patches::PatchTable<2> four{
+      domain.blocks(), refinement, kind_of, std::nullopt, std::nullopt, 1,
+      nullptr,         false,      4};
+  check_locations(four);
+  CHECK(four.patches_per_partition() == 4);
+  REQUIRE(four.number_of_patches() == 5);
+  // Equal costs per element of a kind, so equal pieces
+  for (size_t patch = 0; patch < 4; ++patch) {
+    CHECK(four.element_ids(patch).size() == 4);
+    CHECK(four.method(patch) == Method::FiniteDifference);
+  }
+  CHECK(four.element_ids(4).size() == 8);
+  CHECK(four.method(4) == Method::DiscontinuousGalerkin);
+  // With 100, as many patches as elements at most
+  const evolution::patches::PatchTable<2> many{
+      domain.blocks(), refinement, kind_of, std::nullopt, std::nullopt, 1,
+      nullptr,         false,      100};
+  check_locations(many);
+  CHECK(many.number_of_patches() == 24);
+  // An explicit maximum takes precedence
+  const evolution::patches::PatchTable<2> explicit_maximum{
+      domain.blocks(), refinement, kind_of, 100, std::nullopt, 1,
+      nullptr,         false,      4};
+  CHECK(explicit_maximum.number_of_patches() == 2);
+  test_serialization(four);
+
+  // Elements of different costs in one patch kind (DG patches with several
+  // meshes) are cut by cost: 4 elements of cost 2.6 * 2 and 4 of 2.6 * 6 in
+  // one 1D block, in 2 patches of about half the cost each
+  const auto line = rectilinear_domain<1>(
+      Index<1>{1}, std::array<std::vector<double>, 1>{{{0.0, 1.0}}});
+  const evolution::patches::PatchTable<1> by_cost{
+      line.blocks(),
+      std::vector<std::array<size_t, 1>>{{{3}}},
+      [&](const Element<1>& element) {
+        return Kind<1>{
+            Method::DiscontinuousGalerkin,
+            element.id().segment_id(0).index() < 4 ? mesh<1>(2) : mesh<1>(6)};
+      },
+      std::nullopt,
+      std::nullopt,
+      1,
+      nullptr,
+      true,
+      2};
+  check_locations(by_cost);
+  REQUIRE(by_cost.number_of_patches() == 2);
+  // The cheap elements and the first expensive one (20.8 + 15.6 of 83.2, the
+  // middle of the next one is past half the cost), then the rest
+  CHECK(by_cost.element_ids(0).size() == 5);
+  CHECK(by_cost.element_ids(1).size() == 3);
+}
+
 // In 3D, the 8 elements of a block split into 2 patches along the Z-curve
 void test_3d() {
   const auto domain = rectilinear_domain<3>(
@@ -520,6 +594,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.Patches.PatchTable", "[Evolution][Unit]") {
   test_kinds();
   test_multi_mesh();
   test_split();
+  test_automatic_split();
   test_3d();
   test_procs();
 }

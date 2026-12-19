@@ -59,6 +59,10 @@ namespace evolution::dg::subcell::patches {
  *   i.e. whose boundary condition DG patches don't support;
  * - is in a DG patch and has an FD neighbor that isn't the only neighbor in its
  *   direction, in the same block and with the same mesh.
+ *
+ * Without a maximum number of elements per patch, the elements of each kind
+ * in a partition form patches of about equal cost, about
+ * `patches_per_partition` per partition (see `evolution::patches::PatchTable`).
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -72,7 +76,14 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries = {},
     const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
-    size_t number_of_partitions = 1);
+    size_t number_of_partitions = 1, size_t patches_per_partition = 1);
+
+/// The patches per partition (a GPU) without a maximum number of elements per
+/// patch (see `patch_table()`): 4, with which the work of the patches on the
+/// host overlaps that of the others on the device (measured for DG patches
+/// on a GH200), or the value of the environment variable
+/// `SPECTRE_PATCHES_PER_PARTITION` (for experiments)
+size_t automatic_patches_per_partition();
 
 /*!
  * \brief The patch table of `initial_table` (a table of `patch_table()`, with
@@ -164,7 +175,8 @@ struct PatchTable : db::SimpleTag {
         dg_patches, max_elements_per_patch, dg_patch_external_boundaries,
         max_elements_per_dg_patch,
         number_of_partitions.value_or(
-            static_cast<size_t>(sys::number_of_nodes())));
+            static_cast<size_t>(sys::number_of_nodes())),
+        automatic_patches_per_partition());
   }
 };
 }  // namespace Tags

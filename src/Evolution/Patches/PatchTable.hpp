@@ -124,6 +124,14 @@ class PatchTable {
   /// most `max_elements_per_patch` elements each if given
   /// (`max_elements_per_dg_patch` for DG patches, if given).
   ///
+  /// Without a maximum, the elements of each kind in a partition form about
+  /// as many patches of about equal cost as their share of the partition's
+  /// cost times `patches_per_partition`, and at least one: e.g. with 4,
+  /// a kind of half the cost of its partition forms two patches, and one of a
+  /// tenth forms one. A partition (a GPU) then runs a few patches, whose work
+  /// on the host overlaps that of the others on the device. With 1, each kind
+  /// forms one patch.
+  ///
   /// With a `layout` (another table with the same elements in patches), the
   /// elements keep their partitions there and the patches are those of the
   /// layout, in its order: the elements of each kind and partition are split
@@ -138,7 +146,7 @@ class PatchTable {
       const std::optional<size_t>& max_elements_per_patch = std::nullopt,
       const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
       size_t number_of_partitions = 1, const PatchTable* layout = nullptr,
-      bool multi_mesh_dg_patches = false);
+      bool multi_mesh_dg_patches = false, size_t patches_per_partition = 1);
 
   /// The number of points of an element of the `kind`: FD cells (on the
   /// subcell grid) or DG grid points
@@ -205,6 +213,7 @@ class PatchTable {
   const std::optional<size_t>& max_elements_per_dg_patch() const {
     return max_elements_per_dg_patch_;
   }
+  size_t patches_per_partition() const { return patches_per_partition_; }
   /// @}
 
   /// The processor (PE) of each patch, avoiding the `procs_to_ignore`: the
@@ -230,6 +239,7 @@ class PatchTable {
   std::unordered_map<ElementId<Dim>, Location> locations_{};
   std::optional<size_t> max_elements_per_patch_{};
   std::optional<size_t> max_elements_per_dg_patch_{};
+  size_t patches_per_partition_ = 1;
   std::vector<double> partition_costs_{};
   std::array<size_t, 2> neighbor_pairs_{};
   // The mesh of each slot of the patches with several meshes, empty for the

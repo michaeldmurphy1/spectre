@@ -51,7 +51,7 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries,
     const std::optional<size_t>& max_elements_per_dg_patch,
-    const size_t number_of_partitions) {
+    const size_t number_of_partitions, const size_t patches_per_partition) {
   using Kind = typename evolution::patches::PatchTable<Dim>::Kind;
   return evolution::patches::PatchTable<Dim>{
       blocks,
@@ -132,7 +132,21 @@ evolution::patches::PatchTable<Dim> patch_table(
       max_elements_per_dg_patch,
       number_of_partitions,
       nullptr,
-      multi_mesh_dg_patches()};
+      multi_mesh_dg_patches(),
+      patches_per_partition};
+}
+
+size_t automatic_patches_per_partition() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const value = std::getenv("SPECTRE_PATCHES_PER_PARTITION");
+  if (value == nullptr) {
+    return 4;
+  }
+  const auto result = static_cast<size_t>(std::stoul(std::string{value}));
+  if (result == 0) {
+    ERROR("SPECTRE_PATCHES_PER_PARTITION must be positive.");
+  }
+  return result;
 }
 
 template <size_t Dim>
@@ -213,7 +227,7 @@ evolution::patches::PatchTable<Dim> reassign(
       initial_table.number_of_partitions(),
       // The patches of the initial table, so that each keeps its kind (and
       // the patches their number) as elements change between DG and FD
-      &initial_table};
+      &initial_table, false, initial_table.patches_per_partition()};
   return result;
 }
 
@@ -232,7 +246,7 @@ evolution::patches::PatchTable<Dim> reassign(
       const std::vector<std::unordered_set<Direction<DIM(data)>>>&       \
           dg_patch_external_boundaries,                                  \
       const std::optional<size_t>& max_elements_per_dg_patch,            \
-      size_t number_of_partitions);
+      size_t number_of_partitions, size_t patches_per_partition);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

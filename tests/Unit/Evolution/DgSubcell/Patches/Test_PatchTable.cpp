@@ -585,7 +585,9 @@ void test_tag() {
           make_interval(true), std::vector<std::string>{"Interval"},
           Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
           std::nullopt);
-  REQUIRE(with_dg_patches.number_of_patches() == 1);
+  // Automatically about four patches per partition, of one element each here
+  CHECK(with_dg_patches.patches_per_partition() == 4);
+  REQUIRE(with_dg_patches.number_of_patches() == 4);
   CHECK(with_dg_patches.method(0) ==
         evolution::patches::Method::DiscontinuousGalerkin);
   CHECK(with_dg_patches.number_of_elements() == 4);
@@ -601,7 +603,8 @@ void test_tag() {
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
       std::nullopt, std::nullopt, 2);
   CHECK(partitioned.number_of_partitions() == 2);
-  CHECK(partitioned.number_of_patches() == 2);
+  // A patch for each of the 2 elements of each partition
+  CHECK(partitioned.number_of_patches() == 4);
   CHECK(partitioned != all_fd);
 }
 }  // namespace

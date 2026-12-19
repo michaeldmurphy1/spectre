@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <iomanip>
 #include <iterator>
@@ -254,9 +255,13 @@ PatchTable<Dim>::PatchTable(
     const std::optional<size_t>& max_elements_per_patch,
     const std::optional<size_t>& max_elements_per_dg_patch,
     const size_t number_of_partitions, const PatchTable* const layout,
-    const bool multi_mesh_dg_patches)
+    const bool multi_mesh_dg_patches, const size_t patches_per_partition)
     : max_elements_per_patch_(max_elements_per_patch),
-      max_elements_per_dg_patch_(max_elements_per_dg_patch) {
+      max_elements_per_dg_patch_(max_elements_per_dg_patch),
+      patches_per_partition_(patches_per_partition) {
+  if (patches_per_partition == 0) {
+    ERROR("The number of patches per partition must be positive.");
+  }
   if ((max_elements_per_patch.has_value() and *max_elements_per_patch == 0) or
       (max_elements_per_dg_patch.has_value() and
        *max_elements_per_dg_patch == 0)) {
@@ -366,17 +371,51 @@ PatchTable<Dim>::PatchTable(
     }
     return element_ids;
   };
-  // Cut the `element_ids` into `number_of_pieces` patches. Piece `p` of the
-  // `k` pieces of the `n` elements holds the elements [floor(p * n / k),
-  // floor((p + 1) * n / k)), so the sizes of the pieces differ by at most one.
+  // Cut the `element_ids` into `number_of_pieces` patches. Without
+  // `element_costs`, piece `p` of the `k` pieces of the `n` elements holds
+  // the elements [floor(p * n / k), floor((p + 1) * n / k)), so the sizes of
+  // the pieces differ by at most one. With the cost of each element, each
+  // piece ends at the element whose middle passes its share of the cost, and
+  // holds at least one element.
   const auto add_patches = [&](const Kind& kind, const size_t partition,
                                const std::vector<ElementId<Dim>>& element_ids,
-                               const size_t number_of_pieces) {
+                               const size_t number_of_pieces,
+                               const std::vector<double>& element_costs = {}) {
     const size_t number_of_elements = element_ids.size();
+    std::vector<size_t> boundaries(number_of_pieces + 1, number_of_elements);
+    boundaries[0] = 0;
+    if (element_costs.empty()) {
+      for (size_t piece = 1; piece < number_of_pieces; ++piece) {
+        boundaries[piece] = piece * number_of_elements / number_of_pieces;
+      }
+    } else {
+      ASSERT(element_costs.size() == number_of_elements,
+             "Got the costs of " << element_costs.size() << " elements for "
+                                 << number_of_elements);
+      // The cost of the elements before each element
+      std::vector<double> cost_before(number_of_elements + 1, 0.0);
+      for (size_t element = 0; element < number_of_elements; ++element) {
+        cost_before[element + 1] =
+            cost_before[element] + element_costs[element];
+      }
+      size_t element = 0;
+      for (size_t piece = 1; piece < number_of_pieces; ++piece) {
+        const double share = cost_before.back() * static_cast<double>(piece) /
+                             static_cast<double>(number_of_pieces);
+        while (element < number_of_elements and
+               cost_before[element] + 0.5 * element_costs[element] < share) {
+          ++element;
+        }
+        // At least one element in this piece and in each of the others
+        boundaries[piece] =
+            std::clamp(element, boundaries[piece - 1] + 1,
+                       number_of_elements - (number_of_pieces - piece));
+        element = boundaries[piece];
+      }
+    }
     const auto piece_boundary = [&](const size_t piece) {
       return std::next(element_ids.begin(),
-                       static_cast<std::ptrdiff_t>(piece * number_of_elements /
-                                                   number_of_pieces));
+                       static_cast<std::ptrdiff_t>(boundaries[piece]));
     };
     for (size_t piece = 0; piece < number_of_pieces; ++piece) {
       std::vector<ElementId<Dim>> patch_element_ids(piece_boundary(piece),
@@ -483,21 +522,34 @@ PatchTable<Dim>::PatchTable(
             : max_elements_per_patch;
     for (size_t partition = 0; partition < number_of_partitions; ++partition) {
       // The elements of the group's kinds, in the order of the blocks and
-      // along the Z-curves
+      // along the Z-curves, and their costs
       std::vector<ElementId<Dim>> element_ids{};
+      std::vector<double> element_costs{};
       for (size_t element = 0; element < number_of_patch_elements; ++element) {
         if (alg::found(group, patch_elements[element].kind) and
             partition_of_elements[element] == partition) {
           element_ids.push_back(patch_elements[element].id);
+          element_costs.push_back(costs[element]);
         }
       }
       if (element_ids.empty()) {
         continue;
       }
+      if (max_elements.has_value()) {
+        add_patches(kind, partition, element_ids,
+                    (element_ids.size() + *max_elements - 1) / *max_elements);
+        continue;
+      }
+      // About the group's share of the partition's cost times the patches
+      // per partition, of about equal cost
+      const double group_cost =
+          std::accumulate(element_costs.begin(), element_costs.end(), 0.0);
+      const auto pieces = static_cast<size_t>(
+          std::lround(group_cost * static_cast<double>(patches_per_partition) /
+                      partition_costs_[partition]));
       add_patches(kind, partition, element_ids,
-                  max_elements.has_value()
-                      ? (element_ids.size() + *max_elements - 1) / *max_elements
-                      : 1);
+                  std::clamp(pieces, size_t{1}, element_ids.size()),
+                  element_costs);
     }
   }
 }
@@ -575,6 +627,7 @@ void PatchTable<Dim>::pup(PUP::er& p) {
   p | locations_;
   p | max_elements_per_patch_;
   p | max_elements_per_dg_patch_;
+  p | patches_per_partition_;
   p | partition_costs_;
   p | neighbor_pairs_;
   p | slot_meshes_;

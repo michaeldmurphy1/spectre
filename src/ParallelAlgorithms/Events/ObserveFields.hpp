@@ -366,19 +366,53 @@ class ObserveFields<VolumeDim, tmpl::list<Tensors...>,
         };
     EXPAND_PACK_LEFT_TO_RIGHT(record_tensor_components(tmpl::type_<Tensors>{}));
 
-    const Parallel::ArrayComponentId array_component_id{
-        std::add_pointer_t<ParallelComponent>{nullptr},
-        Parallel::ArrayIndex<ElementId<VolumeDim>>{element_id}};
-    ElementVolumeData element_volume_data{element_id, std::move(components),
-                                          target_mesh};
-    observers::ObservationId observation_id{observation_value.value,
-                                            subfile_path + ".vol"};
-
-    observers::contribute_volume_data<
-        not Parallel::is_nodegroup_v<ParallelComponent>>(
-        cache, std::move(observation_id), subfile_path, array_component_id,
-        std::move(element_volume_data), dependency);
+    contribute_element_volume_data(cache, subfile_path, element_id,
+                                   std::add_pointer_t<ParallelComponent>{},
+                                   observation_value, std::move(components),
+                                   target_mesh, dependency);
   }
+
+  /// @{
+  /// For patches that observe on the device (see
+  /// `evolution::patches::observe_fields_on_device`): the observed tensors,
+  /// the requested variables with their floating point types (which include
+  /// the inertial coordinates), whether the variables are observed on the
+  /// mesh of the elements (no interpolation or projection), the subfile of an
+  /// observed element (`std::nullopt` if it isn't observed), and the
+  /// contribution of the `components` of an element on its `mesh`, as the
+  /// event contributes them
+  using tensor_tags = tmpl::list<Tensors...>;
+  using array_section_id_tag = ArraySectionIdTag;
+  const std::unordered_map<std::string, FloatingPointType>&
+  variables_to_observe() const {
+    return variables_to_observe_;
+  }
+  bool observes_on_element_mesh() const {
+    return not(interpolation_mesh_.has_value() or projection_mesh_.has_value());
+  }
+  std::optional<std::string> subfile_path_for_element(
+      const std::optional<std::string>& section_observation_key,
+      const Domain<VolumeDim>& domain,
+      const ElementId<VolumeDim>& element_id) const {
+    if (not active_block(domain, element_id) or
+        not section_observation_key.has_value()) {
+      return std::nullopt;
+    }
+    return subfile_path_ + *section_observation_key;
+  }
+  template <typename Metavariables, typename ParallelComponent>
+  void contribute_components(Parallel::GlobalCache<Metavariables>& cache,
+                             const std::string& subfile_path,
+                             const ElementId<VolumeDim>& element_id,
+                             const ParallelComponent* const component,
+                             const ObservationValue& observation_value,
+                             std::vector<TensorComponent> components,
+                             const Mesh<VolumeDim>& mesh) const {
+    contribute_element_volume_data(cache, subfile_path, element_id, component,
+                                   observation_value, std::move(components),
+                                   mesh, dependency_);
+  }
+  /// @}
 
   using observation_registration_tags = tmpl::list<::Tags::DataBox>;
 
@@ -434,6 +468,27 @@ class ObserveFields<VolumeDim, tmpl::list<Tensors...>,
         "no analytic solution is available.\n",
         db::tag_name<Tag>());
     return false;
+  }
+
+  template <typename Metavariables, typename ParallelComponent>
+  static void contribute_element_volume_data(
+      Parallel::GlobalCache<Metavariables>& cache,
+      const std::string& subfile_path, const ElementId<VolumeDim>& element_id,
+      const ParallelComponent* const /*meta*/,
+      const ObservationValue& observation_value,
+      std::vector<TensorComponent> components, const Mesh<VolumeDim>& mesh,
+      const std::optional<std::string>& dependency) {
+    const Parallel::ArrayComponentId array_component_id{
+        std::add_pointer_t<ParallelComponent>{nullptr},
+        Parallel::ArrayIndex<ElementId<VolumeDim>>{element_id}};
+    ElementVolumeData element_volume_data{element_id, std::move(components),
+                                          mesh};
+    observers::ObservationId observation_id{observation_value.value,
+                                            subfile_path + ".vol"};
+    observers::contribute_volume_data<
+        not Parallel::is_nodegroup_v<ParallelComponent>>(
+        cache, std::move(observation_id), subfile_path, array_component_id,
+        std::move(element_volume_data), dependency);
   }
 
   bool active_block(const Domain<VolumeDim>& domain,

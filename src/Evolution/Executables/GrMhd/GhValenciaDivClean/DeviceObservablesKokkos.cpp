@@ -96,4 +96,8 @@ evolution::patches::device_compute::device_norm_statistics<metavariables,
                                                            sources>(
     const Kokkos::DefaultExecutionSpace& exec, const sources& sources,
     const std::vector<std::string>& tensor_names, size_t elements_per_chunk);
+template evolution::patches::device_compute::DeviceTensors
+evolution::patches::device_compute::device_tensors<metavariables, sources>(
+    const Kokkos::DefaultExecutionSpace& exec, const sources& sources,
+    const std::vector<std::string>& tensor_names, size_t elements_per_chunk);
 #endif

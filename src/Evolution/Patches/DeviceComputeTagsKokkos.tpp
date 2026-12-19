@@ -11,6 +11,7 @@
 #include <concepts>
 #include <cstddef>
 #include <string>
+#include <tuple>
 #include <typeinfo>
 #include <unordered_map>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/Tags.hpp"
 #include "ParallelAlgorithms/Events/NormStatistics.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/PrettyType.hpp"
@@ -276,6 +278,105 @@ concept HasSegments = requires(const Sources& sources) {
   { sources.segments.size() } -> std::convertible_to<size_t>;
   { sources.segment_first_slots.size() } -> std::convertible_to<size_t>;
 };
+
+// The parts of the `sources` that are evaluated separately, each with the
+// slot of its first element: the elements of each mesh (`segments`) of
+// sources with elements of several meshes, else all elements
+template <typename Sources>
+std::vector<std::pair<const Sources*, size_t>> parts_of(
+    const Sources& sources) {
+  if constexpr (HasSegments<Sources>) {
+    if (not sources.segments.empty()) {
+      std::vector<std::pair<const Sources*, size_t>> result{};
+      result.reserve(sources.segments.size());
+      for (size_t m = 0; m < sources.segments.size(); ++m) {
+        result.emplace_back(&sources.segments[m],
+                            sources.segment_first_slots[m]);
+      }
+      return result;
+    }
+  }
+  return {{&sources, 0}};
+}
+
+// The `ObservedTensor`s named `tensor_names` (each once, in the order
+// requested) and their number of components
+template <typename Metavariables, typename Sources>
+std::pair<std::vector<ObservedTensor>, size_t> observed_tensors(
+    const std::vector<std::string>& tensor_names) {
+  using Universe = universe<Metavariables, Sources>;
+  std::vector<ObservedTensor> result{};
+  size_t number_of_columns = 0;
+  for (const std::string& name : tensor_names) {
+    if (alg::any_of(result, [&name](const auto& tensor) {
+          return tensor.name == name;
+        })) {
+      continue;
+    }
+    bool found = false;
+    tmpl::for_each<device_compute::observable_tags<Metavariables>>(
+        [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+          if constexpr (is_provided<device_compute::base_of<Tag>, Sources,
+                                    Universe>) {
+            if (not found and db::tag_name<Tag>() == name) {
+              found = true;
+              using TensorType = typename device_compute::base_of<Tag>::type;
+              result.push_back({name, number_of_columns,
+                                TensorType{}.get_vector_of_data().first});
+              number_of_columns += TensorType::size();
+            }
+          }
+        });
+    if (not found) {
+      ERROR("The tensor '" << name << "' can't be evaluated on the device.");
+    }
+  }
+  return {std::move(result), number_of_columns};
+}
+
+// The batch of each of the `tensors` for the elements of the `evaluator`
+template <typename Metavariables, typename Sources, typename Evaluator>
+std::vector<View> tensor_batches(Evaluator& evaluator,
+                                 const std::vector<ObservedTensor>& tensors) {
+  using Universe = universe<Metavariables, Sources>;
+  std::vector<View> result{};
+  result.reserve(tensors.size());
+  for (const auto& tensor : tensors) {
+    bool found = false;
+    tmpl::for_each<device_compute::observable_tags<Metavariables>>(
+        [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+          if constexpr (is_provided<device_compute::base_of<Tag>, Sources,
+                                    Universe>) {
+            if (not found and db::tag_name<Tag>() == tensor.name) {
+              found = true;
+              result.push_back(
+                  evaluator.template get<device_compute::base_of<Tag>>());
+            }
+          }
+        });
+  }
+  return result;
+}
+
+// Copies a batch (grid point, component, element) into the columns of a
+// buffer (point, column), the points of each element after those of the
+// elements before it
+struct CopyToColumns {
+  View batch;
+  Kokkos::View<double**, Kokkos::LayoutLeft> columns;
+  size_t first_column;
+  size_t number_of_grid_points;
+  size_t number_of_elements;
+
+  KOKKOS_FUNCTION void operator()(const size_t index) const {
+    const size_t point = index % number_of_grid_points;
+    const size_t element = (index / number_of_grid_points) % number_of_elements;
+    const size_t component =
+        index / (number_of_grid_points * number_of_elements);
+    columns(element * number_of_grid_points + point, first_column + component) =
+        batch(point, component, element);
+  }
+};
 }  // namespace detail
 
 template <typename Metavariables, typename Sources>
@@ -286,93 +387,144 @@ DeviceNormStatistics device_norm_statistics(
   const Kokkos::Profiling::ScopedRegion region{
       "device_compute::device_norm_statistics"};
   using Universe = universe<Metavariables, Sources>;
-  using ObservableTags = observable_tags<Metavariables>;
 
   // The layout of the statistics: each tensor once, in the order requested
   DeviceNormStatistics result{};
   size_t number_of_columns = 0;
-  for (const std::string& name : tensor_names) {
-    if (alg::any_of(result.tensors, [&name](const auto& tensor) {
-          return tensor.name == name;
-        })) {
-      continue;
-    }
-    bool found = false;
-    tmpl::for_each<ObservableTags>([&]<typename Tag>(
-                                       tmpl::type_<Tag> /*meta*/) {
-      if constexpr (is_provided<base_of<Tag>, Sources, Universe>) {
-        if (not found and db::tag_name<Tag>() == name) {
-          found = true;
-          using TensorType = typename base_of<Tag>::type;
-          result.tensors.push_back({name, number_of_columns,
-                                    TensorType{}.get_vector_of_data().first});
-          number_of_columns += TensorType::size();
-        }
-      }
-    });
-    if (not found) {
-      ERROR("The tensor '" << name << "' can't be evaluated on the device.");
-    }
-  }
+  std::tie(result.tensors, number_of_columns) =
+      detail::observed_tensors<Metavariables, Sources>(tensor_names);
 
   // Sources with elements of several meshes evaluate those of each mesh
   // separately (`segments`), into the rows of their slots
-  std::vector<std::pair<const Sources*, size_t>> parts{{&sources, 0}};
-  size_t number_of_rows = sources.number_of_elements();
-  if constexpr (detail::HasSegments<Sources>) {
-    if (not sources.segments.empty()) {
-      parts.clear();
-      number_of_rows = 0;
-      for (size_t m = 0; m < sources.segments.size(); ++m) {
-        parts.emplace_back(&sources.segments[m],
-                           sources.segment_first_slots[m]);
-        number_of_rows += sources.segments[m].number_of_elements();
-      }
-    }
+  const auto parts = detail::parts_of(sources);
+  size_t number_of_rows = 0;
+  for (const auto& [part, first_row] : parts) {
+    number_of_rows += part->number_of_elements();
   }
   const auto& statistics =
       sources.scratch().statistics(number_of_rows, number_of_columns + 1);
   for (const auto& [part, first_row] : parts) {
-  const size_t number_of_elements = part->number_of_elements();
-  const size_t number_of_grid_points = part->number_of_grid_points();
-  for (size_t first = 0; first < number_of_elements;
-       first += elements_per_chunk) {
-    const ElementRange range{
-        first, std::min(elements_per_chunk, number_of_elements - first)};
-    detail::Evaluator<Sources, Universe> evaluator{exec, *part, range};
-    std::vector<detail::Column> columns{};
-    columns.reserve(number_of_columns + 1);
-    for (const auto& tensor : result.tensors) {
-      tmpl::for_each<ObservableTags>(
-          [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-            if constexpr (is_provided<base_of<Tag>, Sources, Universe>) {
-              if (db::tag_name<Tag>() == tensor.name and
-                  columns.size() == tensor.first_component) {
-                const View view = evaluator.template get<base_of<Tag>>();
-                for (size_t c = 0; c < view.extent(1); ++c) {
-                  const auto component =
-                      Kokkos::subview(view, Kokkos::ALL(), c, Kokkos::ALL());
-                  columns.push_back({component.data(), component.stride(0),
-                                     component.stride(1)});
-                }
-              }
-            }
-          });
+    const size_t number_of_elements = part->number_of_elements();
+    const size_t number_of_grid_points = part->number_of_grid_points();
+    for (size_t first = 0; first < number_of_elements;
+         first += elements_per_chunk) {
+      const ElementRange range{
+          first, std::min(elements_per_chunk, number_of_elements - first)};
+      detail::Evaluator<Sources, Universe> evaluator{exec, *part, range};
+      std::vector<detail::Column> columns{};
+      columns.reserve(number_of_columns + 1);
+      for (const View& view : detail::tensor_batches<Metavariables, Sources>(
+               evaluator, result.tensors)) {
+        for (size_t c = 0; c < view.extent(1); ++c) {
+          const auto component =
+              Kokkos::subview(view, Kokkos::ALL(), c, Kokkos::ALL());
+          columns.push_back(
+              {component.data(), component.stride(0), component.stride(1)});
+        }
+      }
+      // The volume
+      columns.push_back({nullptr, 0, 0});
+      using DetInvJacobian =
+          ::domain::Tags::DetInvJacobian<Frame::ElementLogical,
+                                         Frame::Inertial>;
+      detail::norm_statistics_of_columns(
+          exec, statistics, columns, evaluator.template get<DetInvJacobian>(),
+          part->point_weights(), ElementRange{first_row + first, range.size},
+          number_of_grid_points);
     }
-    // The volume
-    columns.push_back({nullptr, 0, 0});
-    using DetInvJacobian =
-        ::domain::Tags::DetInvJacobian<Frame::ElementLogical, Frame::Inertial>;
-    detail::norm_statistics_of_columns(
-        exec, statistics, columns, evaluator.template get<DetInvJacobian>(),
-        part->point_weights(), ElementRange{first_row + first, range.size},
-        number_of_grid_points);
-  }
   }
   result.statistics =
       Kokkos::create_mirror_view(Kokkos::HostSpace{}, statistics);
   Kokkos::deep_copy(exec, result.statistics, statistics);
   exec.fence("device_compute::device_norm_statistics");
+  return result;
+}
+
+template <typename Metavariables, typename Sources>
+DeviceTensors device_tensors(const Kokkos::DefaultExecutionSpace& exec,
+                             const Sources& sources,
+                             const std::vector<std::string>& tensor_names,
+                             const size_t elements_per_chunk) {
+  const Kokkos::Profiling::ScopedRegion region{
+      "device_compute::device_tensors"};
+  using Universe = universe<Metavariables, Sources>;
+  DeviceTensors result{};
+  size_t number_of_columns = 0;
+  std::tie(result.tensors, number_of_columns) =
+      detail::observed_tensors<Metavariables, Sources>(tensor_names);
+
+  // The points and mesh of each slot
+  const auto parts = detail::parts_of(sources);
+  size_t number_of_slots = 0;
+  size_t largest_chunk = 0;
+  for (const auto& [part, first_slot] : parts) {
+    number_of_slots += part->number_of_elements();
+    largest_chunk =
+        std::max(largest_chunk,
+                 part->number_of_grid_points() *
+                     std::min(elements_per_chunk, part->number_of_elements()));
+  }
+  result.meshes.resize(number_of_slots);
+  std::vector<size_t> points_of_slots(number_of_slots);
+  for (const auto& [part, first_slot] : parts) {
+    for (size_t e = 0; e < part->number_of_elements(); ++e) {
+      result.meshes.at(first_slot + e) = part->observation_mesh();
+      points_of_slots.at(first_slot + e) = part->number_of_grid_points();
+    }
+  }
+  result.point_offsets.resize(number_of_slots + 1, 0);
+  for (size_t k = 0; k < number_of_slots; ++k) {
+    result.point_offsets[k + 1] = result.point_offsets[k] + points_of_slots[k];
+  }
+  result.values = Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>{
+      Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                         "device_compute::device_tensors"),
+      result.point_offsets.back(), number_of_columns};
+
+  // Each chunk is gathered into the columns of a buffer on the device and
+  // copied to the host, both contiguous for the points of the chunk
+  const Kokkos::View<double*> chunk_buffer{
+      Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                         "device_compute::device_tensors chunk"),
+      largest_chunk * number_of_columns};
+  const auto host_chunk_buffer =
+      Kokkos::create_mirror_view(Kokkos::HostSpace{}, chunk_buffer);
+  for (const auto& [part, first_slot] : parts) {
+    const size_t number_of_elements = part->number_of_elements();
+    const size_t number_of_grid_points = part->number_of_grid_points();
+    for (size_t first = 0; first < number_of_elements;
+         first += elements_per_chunk) {
+      const ElementRange range{
+          first, std::min(elements_per_chunk, number_of_elements - first)};
+      detail::Evaluator<Sources, Universe> evaluator{exec, *part, range};
+      const std::vector<View> batches =
+          detail::tensor_batches<Metavariables, Sources>(evaluator,
+                                                         result.tensors);
+      const size_t chunk_points = number_of_grid_points * range.size;
+      const Kokkos::View<double**, Kokkos::LayoutLeft> chunk{
+          chunk_buffer.data(), chunk_points, number_of_columns};
+      const Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>
+          host_chunk{host_chunk_buffer.data(), chunk_points, number_of_columns};
+      for (size_t t = 0; t < batches.size(); ++t) {
+        Kokkos::parallel_for(
+            "device_compute::device_tensors",
+            Kokkos::RangePolicy<>(
+                exec, 0,
+                number_of_grid_points * range.size * batches[t].extent(1)),
+            detail::CopyToColumns{batches[t], chunk,
+                                  result.tensors[t].first_component,
+                                  number_of_grid_points, range.size});
+      }
+      Kokkos::deep_copy(exec, host_chunk, chunk);
+      exec.fence("device_compute::device_tensors");
+      const size_t first_point = result.point_offsets[first_slot + first];
+      Kokkos::deep_copy(
+          Kokkos::subview(result.values,
+                          std::pair{first_point, first_point + chunk_points},
+                          Kokkos::ALL()),
+          host_chunk);
+    }
+  }
   return result;
 }
 }  // namespace evolution::patches::device_compute

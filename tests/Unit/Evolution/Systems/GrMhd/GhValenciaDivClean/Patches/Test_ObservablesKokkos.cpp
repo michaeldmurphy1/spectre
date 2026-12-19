@@ -40,6 +40,7 @@
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
 #include "ParallelAlgorithms/Events/NormStatistics.hpp"
 #include "ParallelAlgorithms/Events/ObserveNorms.hpp"
+#include "ParallelAlgorithms/Events/Tags.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "PointwiseFunctions/ConstraintDamping/GaussianSum.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeneralizedHarmonic/Christoffel.tpp"
@@ -118,7 +119,9 @@ struct Metavariables {
     using factory_classes = tmpl::map<tmpl::pair<
         Event,
         tmpl::list<Events::ObserveNorms<tmpl::push_front<
-                       observed_compute_tags, gr::Tags::Lapse<DataVector>,
+                       observed_compute_tags,
+                       Events::Tags::ObserverCoordinates<3, Frame::Inertial>,
+                       gr::Tags::Lapse<DataVector>,
                        gr::Tags::DetSpatialMetric<DataVector>,
                        hydro::Tags::RestMassDensity<DataVector>, Phi>>,
                    MeasurementEvent>>>;
@@ -418,6 +421,63 @@ void test_norm_statistics(const Setup& setup) {
   }
 }
 
+// The tensors of all elements on the host, each component in a column of the
+// points of all elements in the order of their slots
+void test_tensors(const Setup& setup) {
+  Device device{setup};
+  const Sources sources = device.sources();
+  const Kokkos::DefaultExecutionSpace exec{};
+  const std::vector<std::string> tensor_names{"GaugeConstraint",
+                                              "InertialCoordinates", "Lapse",
+                                              "RestMassDensity", "Lapse"};
+  for (const auto& name : tensor_names) {
+    CHECK(device_compute::is_device_observable<Metavariables, Sources>(name));
+  }
+  // One element at a time, so that the elements are evaluated in chunks
+  const auto result = device_compute::device_tensors<Metavariables>(
+      exec, sources, tensor_names, 1);
+  REQUIRE(result.tensors.size() == tensor_names.size() - 1);
+  const size_t number_of_points = mesh.number_of_grid_points();
+  CHECK(result.point_offsets ==
+        std::vector<size_t>{0, number_of_points, 2 * number_of_points});
+  CHECK(result.meshes == std::vector<Mesh<3>>(number_of_elements, mesh));
+  CHECK(result.values.extent(0) == number_of_elements * number_of_points);
+  CHECK(result.values.extent(1) == 4 + 3 + 1 + 1);
+
+  const Approx custom_approx = Approx::custom().epsilon(1.e-11).scale(1.0);
+  for (size_t e = 0; e < number_of_elements; ++e) {
+    CAPTURE(e);
+    const auto expected = host_values(
+        setup.evolved[e], setup.primitives[e], setup.geometry[e],
+        setup.grid_coordinates[e], setup.gamma2, setup.damped_harmonic);
+    const auto check = [&](const auto& tensor, const size_t column,
+                           const bool exact) {
+      for (size_t c = 0; c < tensor.size(); ++c) {
+        for (size_t i = 0; i < number_of_points; ++i) {
+          const double value =
+              result.values(result.point_offsets[e] + i, column + c);
+          if (exact) {
+            CHECK(value == tensor[c][i]);
+          } else {
+            CHECK(value == custom_approx(tensor[c][i]));
+          }
+        }
+      }
+    };
+    CHECK(result.tensors[0].first_component == 0);
+    check(get<gh::Tags::GaugeConstraint<DataVector, 3>>(expected.values), 0,
+          false);
+    CHECK(result.tensors[1].first_component == 4);
+    check(get<domain::Tags::Coordinates<3, Frame::Inertial>>(setup.geometry[e]),
+          4, true);
+    CHECK(result.tensors[2].first_component == 7);
+    check(get<gr::Tags::Lapse<DataVector>>(expected.values), 7, false);
+    CHECK(result.tensors[3].first_component == 8);
+    check(get<hydro::Tags::RestMassDensity<DataVector>>(setup.primitives[e]), 8,
+          true);
+  }
+}
+
 // The integrands of the measurement of the centers of the neutron stars
 // evaluate on the device, and their integrals over each element are those on
 // the host
@@ -475,6 +535,7 @@ SPECTRE_TEST_CASE(
   const Setup setup = make_setup(make_not_null(&gen));
   test_evaluation(setup);
   test_norm_statistics(setup);
+  test_tensors(setup);
   test_volume_integrals(setup);
   // The observables that depend on the gauge in the damped harmonic gauge
   Setup damped_harmonic_setup = setup;

@@ -172,7 +172,7 @@ void run_interpolation_events(const std::vector<const Event*>& events,
 // The patch contributes to `ObserveTimeStep` events once for all its elements
 // (see `observe_time_step`). With `Tags::ObserveOnDevice`, the events that the
 // patch can observe on the device run there instead (see
-// `observe_norms_on_device`).
+// `observe_norms_on_device` and `observe_fields_on_device`).
 template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
           typename Metavariables>
 void run_events_on_elements(const std::vector<const Event*>& events,
@@ -198,10 +198,14 @@ void run_events_on_elements(const std::vector<const Event*>& events,
       interpolations, box, cache, observation_value, dense_output);
   if constexpr (ComputesDeviceObservables<Patch>) {
     std::vector<const Event*> device_events{};
+    std::vector<const Event*> device_field_events{};
     for (const Event* const event : element_events) {
       if (Parallel::get<Tags::ObserveOnDevice>(cache) and
           observes_on_device<Patch, Metavariables>(*event)) {
         device_events.push_back(event);
+      } else if (Parallel::get<Tags::ObserveOnDevice>(cache) and
+                 observes_fields_on_device<Patch, Metavariables>(*event)) {
+        device_field_events.push_back(event);
       } else {
         host_events.push_back(event);
       }
@@ -209,6 +213,10 @@ void run_events_on_elements(const std::vector<const Event*>& events,
     if (not device_events.empty()) {
       observe_norms_on_device<PatchTag, ParallelComponent>(
           device_events, box, cache, observation_value, dense_output);
+    }
+    if (not device_field_events.empty()) {
+      observe_fields_on_device<PatchTag, ParallelComponent>(
+          device_field_events, box, cache, observation_value, dense_output);
     }
   } else {
     host_events = std::move(element_events);

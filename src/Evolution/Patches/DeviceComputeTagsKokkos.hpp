@@ -259,6 +259,16 @@ struct observable_tags<
       tmpl::filter<tmpl::list<Fields...>, db::is_compute_tag<tmpl::_1>>,
       tmpl::filter<NonTensorComputeTags, db::is_compute_tag<tmpl::_1>>>;
 };
+template <size_t VolumeDim, typename... Tensors, typename NonTensorComputeTags,
+          typename ArraySectionIdTag>
+struct observable_tags<
+    ::dg::Events::ObserveFields<VolumeDim, tmpl::list<Tensors...>,
+                                NonTensorComputeTags, ArraySectionIdTag>> {
+  using type = tmpl::list<Tensors...>;
+  using compute_tags = tmpl::append<
+      tmpl::filter<tmpl::list<Tensors...>, db::is_compute_tag<tmpl::_1>>,
+      tmpl::filter<NonTensorComputeTags, db::is_compute_tag<tmpl::_1>>>;
+};
 template <typename Event>
   requires IntegratesOverVolume<Event>
 struct observable_tags<Event> {
@@ -272,9 +282,11 @@ using event_compute_tags_t = typename observable_tags<Event>::compute_tags;
 }  // namespace detail
 
 /// The events of the executable whose tensors patches can evaluate on the
-/// device: the `ObserveNorms` events and the `volume_integrals_events`
+/// device: the `ObserveNorms` and `ObserveFields` events and the
+/// `volume_integrals_events`
 template <typename Metavariables>
 using observing_events = tmpl::append<observe_norms_events<Metavariables>,
+                                      observe_fields_events<Metavariables>,
                                       volume_integrals_events<Metavariables>>;
 
 /// The tags that the `observing_events` of the executable observe
@@ -309,18 +321,21 @@ bool is_device_observable(const std::string& name) {
   return result;
 }
 
+/// An observed tensor and the column of its first component in the results
+/// of `device_norm_statistics` and `device_tensors`
+struct ObservedTensor {
+  /// The name of the tensor
+  std::string name;
+  /// The column of the first component
+  size_t first_component;
+  /// The names of the components, as `Tensor::get_vector_of_data()`
+  std::vector<std::string> component_names;
+};
+
 /// The norm statistics of the observed tensors of all elements of a patch,
 /// on the host (see `device_norm_statistics`)
 struct DeviceNormStatistics {
-  /// An observed tensor and where its components are in `statistics`
-  struct ObservedTensor {
-    /// The name of the tensor
-    std::string name;
-    /// The column of the first component in `statistics`
-    size_t first_component;
-    /// The names of the components, as `Tensor::get_vector_of_data()`
-    std::vector<std::string> component_names;
-  };
+  using ObservedTensor = device_compute::ObservedTensor;
   /// The tensors, in the order of their components in `statistics`
   std::vector<ObservedTensor> tensors{};
   /// The statistics, indexed by element and column. The extra last column is
@@ -344,6 +359,40 @@ struct DeviceNormStatistics {
  */
 template <typename Metavariables, typename Sources>
 DeviceNormStatistics device_norm_statistics(
+    const Kokkos::DefaultExecutionSpace& exec, const Sources& sources,
+    const std::vector<std::string>& tensor_names,
+    size_t elements_per_chunk = default_elements_per_chunk);
+
+/// The observed tensors of all elements of a patch at their grid points, on
+/// the host (see `device_tensors`)
+struct DeviceTensors {
+  /// The tensors, in the order of their components in `values`
+  std::vector<ObservedTensor> tensors{};
+  /// The components, indexed by point and column. The points of all elements
+  /// are in the order of their slots, those of slot `k` from
+  /// `point_offsets[k]` to `point_offsets[k + 1]`, so each column holds a
+  /// component of all elements as a volume data file does.
+  Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace> values{};
+  /// The first point of each slot, and the number of points last
+  std::vector<size_t> point_offsets{};
+  /// The mesh of each slot
+  std::vector<Mesh<3>> meshes{};
+};
+
+/*!
+ * \brief The observable tensors named `tensor_names` of all elements of a
+ * patch, evaluated on the device (see `device_compute`) and copied to the
+ * host
+ *
+ * \details The elements are evaluated `elements_per_chunk` at a time, and the
+ * components of each chunk are copied to the host. This waits for `exec` to
+ * complete.
+ *
+ * Executables instantiate this in a separate file, as
+ * `device_norm_statistics`.
+ */
+template <typename Metavariables, typename Sources>
+DeviceTensors device_tensors(
     const Kokkos::DefaultExecutionSpace& exec, const Sources& sources,
     const std::vector<std::string>& tensor_names,
     size_t elements_per_chunk = default_elements_per_chunk);

@@ -56,6 +56,8 @@ using gamma_tags =
     tmpl::list<gh::Tags::ConstraintGamma0, gh::Tags::ConstraintGamma1,
                gh::Tags::ConstraintGamma2>;
 using GridCoordinates = ::Events::Tags::ObserverCoordinates<3, Frame::Grid>;
+using InertialCoordinates =
+    ::Events::Tags::ObserverCoordinates<3, Frame::Inertial>;
 
 // The first component of `Tag` in a `PatchVariables` of `TagsList`
 template <typename Tag, typename TagsList>
@@ -115,8 +117,9 @@ void constraint_gammas(
  * - the spatial metric, its inverse and the square root of its determinant
  *   that the patch computes for the fixing (which the host computes with the
  *   compute tags of the element),
- * - the geometry at the time of the observation and the grid coordinates (as
- *   the observer coordinates of the elements),
+ * - the geometry at the time of the observation and the grid coordinates
+ *   (with the inertial coordinates, the observer coordinates of the
+ *   elements),
  *
  * and tensors it computes when they are needed:
  * - the determinant of the spatial metric,
@@ -140,7 +143,8 @@ struct DeviceObservableSources {
   using geometry_tags = ::domain::inertial_geometry_tags<3, false>;
   using computed_tags =
       tmpl::append<tmpl::list<ObservablesKokkos_detail::DetSpatialMetric,
-                              ObservablesKokkos_detail::GridCoordinates>,
+                              ObservablesKokkos_detail::GridCoordinates,
+                              ObservablesKokkos_detail::InertialCoordinates>,
                    ObservablesKokkos_detail::gauge_source_tags,
                    ObservablesKokkos_detail::gamma_tags>;
   /// The tensors the patch provides
@@ -218,6 +222,11 @@ struct DeviceObservableSources {
       (void)evaluator;
       return Kokkos::subview(grid_coordinates, Kokkos::ALL(), Kokkos::ALL(),
                              std::pair{range.first, range.first + range.size});
+    } else if constexpr (std::is_same_v<Tag, detail::InertialCoordinates>) {
+      // The coordinates of the points of the observation
+      (void)exec;
+      return evaluator
+          .template get<::domain::Tags::Coordinates<3, Frame::Inertial>>();
     } else if constexpr (std::is_same_v<Tag, detail::DetSpatialMetric>) {
       const View result = evaluator.scratch("DetSpatialMetric", 1);
       detail::det_spatial_metric(

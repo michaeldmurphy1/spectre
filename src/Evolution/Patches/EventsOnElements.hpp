@@ -98,6 +98,23 @@ using observe_norms_events = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     IsObserveNorms<tmpl::_1>>;
 
+/// Whether `T` is a `dg::Events::ObserveFields`
+template <typename T>
+struct IsObserveFields : std::false_type {};
+/// \cond
+template <size_t VolumeDim, typename Tensors, typename NonTensorComputeTags,
+          typename ArraySectionIdTag>
+struct IsObserveFields<::dg::Events::ObserveFields<
+    VolumeDim, Tensors, NonTensorComputeTags, ArraySectionIdTag>>
+    : std::true_type {};
+/// \endcond
+
+/// The `ObserveFields` events of the executable
+template <typename Metavariables>
+using observe_fields_events = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    IsObserveFields<tmpl::_1>>;
+
 /// Whether `T` is an `intrp::Events::InterpolateWithoutInterpComponent`,
 /// which patches run on only the elements that contain target points (see
 /// `elements_with_points`)

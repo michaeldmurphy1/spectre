@@ -51,9 +51,10 @@ struct MaxElementsPerDgPatch {
 struct ObserveOnDevice {
   using type = bool;
   static constexpr Options::String help{
-      "Whether patches compute the observations they support (e.g. the norms "
-      "of ObserveNorms for the tensors the patch can compute on the device) "
-      "on the device, copying only their results to the host. Otherwise all "
+      "Whether patches compute the observations they support (the norms of "
+      "ObserveNorms and the volume data of ObserveFields, for the tensors the "
+      "patch can compute on the device) on the device, copying only their "
+      "results to the host. Otherwise all "
       "observations copy the variables of the elements to the host and "
       "evaluate the events on DataBoxes of the elements there."};
   using group = PatchesGroup;

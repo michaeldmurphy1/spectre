@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -64,6 +65,11 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  * Gauss-Lobatto points, so the data on them are the volume data at those
  * points.
  *
+ * In patches with several meshes (see `evolution::dg::dg_patch::PatchMeshes`)
+ * the volume data are batches of all grid points, and the faces of each
+ * direction are padded to the most points of a face: only the points of each
+ * element's face are gathered, used and added.
+ *
  * Only `BoundaryConditions::ConstraintPreservingFreeOutflow` is supported (see
  * `boundary_conditions`).
  */
@@ -103,8 +109,9 @@ class BoundaryFaces {
 
   /// Enqueue copying the data of the faces into pinned host memory on `exec`,
   /// from the volume data (the `geometry` is
-  /// `DgPatchElements::Geometry::inertial()`, and `volume_dt` the time
-  /// derivatives of the volume terms)
+  /// `DgPatchElements::Geometry::inertial()`, or
+  /// `DgPatchElements::inertial_of_all()` with several meshes, and
+  /// `volume_dt` the time derivatives of the volume terms)
   void gather(
       const Kokkos::DefaultExecutionSpace& exec,
       const PatchVariables<subcell::evolved_tags_on_device>& evolved_variables,
@@ -161,8 +168,17 @@ class BoundaryFaces {
   /// @}
 
  private:
+  // The volume points of the faces: with one mesh its extents, with several
+  // the extents and first grid point of each slot, and the points of each
+  // slot's face in each dimension
   Index<3> volume_extents_{};
+  Kokkos::View<const Kokkos::Array<size_t, 3>*> element_extents_{};
+  Kokkos::View<const size_t*> offsets_{};
+  std::array<Kokkos::View<const size_t*>, 3> face_points_of_slots_{};
   std::vector<Direction<3>> face_directions_{};
+  // The points of each face in each direction (fewer than the padded points
+  // of the direction in patches with several meshes)
+  std::vector<std::vector<size_t>> face_points_{};
   // For each face direction, the slots on the device and the boundary
   // conditions of the faces in it
   std::vector<Kokkos::View<size_t*>> slots_{};

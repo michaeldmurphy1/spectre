@@ -433,10 +433,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           dynamic_cast<BoundaryFaces::BoundaryCondition*>(
               condition->get_clone().release()));
     }
-    if (not patch_elements_.has_several_meshes()) {
-      boundary_faces_ =
-          BoundaryFaces{exec, patch_elements_, std::move(boundary_conditions)};
-    }
+    boundary_faces_ =
+        BoundaryFaces{exec, patch_elements_, std::move(boundary_conditions)};
   }
   const auto& face_directions = patch_elements_.face_directions();
   for (size_t face = 0; face < face_directions.size(); ++face) {
@@ -1123,7 +1121,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // conditions, which the host applies after the wait below
   if (not boundary_faces_.empty()) {
     boundary_faces_.gather(exec, evolved_variables, primitives, volume_terms_,
-                           volume_dt_, patch_elements_.geometry().inertial());
+                           volume_dt_,
+                           patch_elements_.has_several_meshes()
+                               ? patch_elements_.inertial_of_all()
+                               : patch_elements_.geometry().inertial());
   }
   // The packaged data on the mortars onto which it's projected, which the
   // neighbors of exchanged faces read too
@@ -1402,9 +1403,14 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       evolution::dg::dg_patch::scatter_elements(
           exec, exterior_data_[face].view(),
           boundary_faces_.exterior(face).view(), boundary_in_direction.slots);
-      boundary_terms_on_device(exec, make_not_null(&corrections_[face]),
-                               packaged_data_[face], exterior_data_[face],
-                               boundary_faces_.mask(face));
+      boundary_terms_on_device(
+          exec, make_not_null(&corrections_[face]), packaged_data_[face],
+          exterior_data_[face], boundary_faces_.mask(face),
+          meshes.has_several_meshes()
+              ? Kokkos::View<
+                    const size_t*>{meshes.device_tables().face_points
+                                       [face_directions[face].dimension()]}
+              : Kokkos::View<const size_t*>{});
     }
     if (meshes.has_several_meshes()) {
       ::dg::lift_flux_on_device(

@@ -5,6 +5,7 @@
 
 #ifdef SPECTRE_KOKKOS
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -101,16 +102,65 @@ void copy_points(const gsl::not_null<Variables<Tags>*> destination,
   }
 }
 
+// The volume point (grid point and element in the volume batches) of the point
+// `f` of the face in `dimension` (on the `upper` side) of the element in
+// `slot`: with one mesh (`offsets` empty) of the `extents`, else of the
+// `element_extents` of the slot, among the grid points of all elements
+// starting at `offsets(slot)`, whose faces have `face_points(slot)` points.
+// With several meshes, a batch of all grid points is either one element of
+// them or one grid point per element (`points_as_elements`, see
+// `evolution::dg::dg_patch::PatchMeshes::points_as_elements()`).
+struct VolumePoints {
+  KOKKOS_FUNCTION bool several_meshes() const { return offsets.extent(0) > 0; }
+  // Whether the point `f` is a point of the slot's face (not padding)
+  KOKKOS_FUNCTION bool on_face(const size_t f, const size_t slot) const {
+    return not several_meshes() or f < face_points(slot);
+  }
+  KOKKOS_FUNCTION Kokkos::pair<size_t, size_t> operator()(
+      const size_t f, const size_t slot,
+      const bool points_as_elements = false) const {
+    if (not several_meshes()) {
+      return {::dg::volume_point_on_face(extents, dimension, upper, f), slot};
+    }
+    const size_t point =
+        offsets(slot) +
+        ::dg::volume_point_on_face(element_extents(slot), dimension, upper, f);
+    return points_as_elements ? Kokkos::pair<size_t, size_t>{0, point}
+                              : Kokkos::pair<size_t, size_t>{point, 0};
+  }
+
+  Index<3> extents{};
+  Kokkos::View<const Kokkos::Array<size_t, 3>*> element_extents{};
+  Kokkos::View<const size_t*> offsets{};
+  Kokkos::View<const size_t*> face_points{};
+  size_t dimension = 0;
+  bool upper = false;
+};
+
+VolumePoints make_volume_points(
+    const Index<3>& extents,
+    const Kokkos::View<const Kokkos::Array<size_t, 3>*>& element_extents,
+    const Kokkos::View<const size_t*>& offsets,
+    const std::array<Kokkos::View<const size_t*>, 3>& face_points,
+    const Direction<3>& direction) {
+  return VolumePoints{
+      .extents = extents,
+      .element_extents = element_extents,
+      .offsets = offsets,
+      .face_points = gsl::at(face_points, direction.dimension()),
+      .dimension = direction.dimension(),
+      .upper = direction.side() == Side::Upper};
+}
+
 // Enqueue copying the components of the `CopiedTags` (contiguous in the
 // `VolumeTags` and the `FaceTags`) of the elements in the `slots` at the
-// points of their faces in `dimension` (on the `upper` side) from the
-// `volume` batch to the `faces` batch
+// points of their faces from the `volume` batch to the `faces` batch
 template <typename CopiedTags, typename VolumeTags, typename FaceTags,
           typename FaceView, typename VolumeView>
 void gather_tags(const Kokkos::DefaultExecutionSpace& exec,
                  const FaceView& faces, const VolumeView& volume,
-                 const Index<3>& volume_extents, const size_t dimension,
-                 const bool upper, const Kokkos::View<size_t*>& slots) {
+                 const VolumePoints& volume_points,
+                 const Kokkos::View<size_t*>& slots) {
   static_assert(contiguous(CopiedTags{}, VolumeTags{}) and
                     contiguous(CopiedTags{}, FaceTags{}),
                 "The copied tags must be contiguous in both batches");
@@ -118,6 +168,8 @@ void gather_tags(const Kokkos::DefaultExecutionSpace& exec,
       first_component<tmpl::front<CopiedTags>>(VolumeTags{});
   constexpr size_t face_first =
       first_component<tmpl::front<CopiedTags>>(FaceTags{});
+  const bool points_as_elements =
+      volume_points.several_meshes() and volume.extent(0) == 1;
   Kokkos::parallel_for(
       "grmhd::GhValenciaDivClean::dg_patch::BoundaryFaces::gather",
       Kokkos::MDRangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::Rank<3>>(
@@ -125,9 +177,12 @@ void gather_tags(const Kokkos::DefaultExecutionSpace& exec,
           {faces.extent(0), number_of_components(CopiedTags{}),
            slots.extent(0)}),
       KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t k) {
-        faces(f, face_first + c, k) = volume(
-            ::dg::volume_point_on_face(volume_extents, dimension, upper, f),
-            volume_first + c, slots(k));
+        if (not volume_points.on_face(f, slots(k))) {
+          return;
+        }
+        const auto [point, element] =
+            volume_points(f, slots(k), points_as_elements);
+        faces(f, face_first + c, k) = volume(point, volume_first + c, element);
       });
 }
 }  // namespace
@@ -136,9 +191,18 @@ BoundaryFaces::BoundaryFaces(
     const Kokkos::DefaultExecutionSpace& exec,
     const evolution::dg::dg_patch::DgPatchElements& elements,
     std::vector<std::unique_ptr<BoundaryCondition>> conditions)
-    : volume_extents_(elements.dg_mesh().extents()),
-      face_directions_(elements.face_directions()),
+    : face_directions_(elements.face_directions()),
       conditions_(std::move(conditions)) {
+  const auto& meshes = elements.meshes();
+  if (meshes.has_several_meshes()) {
+    element_extents_ = meshes.device_tables().extents;
+    offsets_ = meshes.device_tables().offsets;
+    for (size_t d = 0; d < 3; ++d) {
+      gsl::at(face_points_of_slots_, d) = meshes.device_tables().face_points[d];
+    }
+  } else {
+    volume_extents_ = meshes.mesh(0).extents();
+  }
   if (conditions_.size() != elements.boundary_faces().size()) {
     ERROR("Got " << conditions_.size() << " boundary conditions for "
                  << elements.boundary_faces().size() << " boundary faces");
@@ -151,6 +215,7 @@ BoundaryFaces::BoundaryFaces(
   inputs_.resize(number_of_faces);
   exterior_.resize(number_of_faces);
   dt_corrections_.resize(number_of_faces);
+  face_points_.resize(number_of_faces);
   for (size_t face = 0; face < number_of_faces; ++face) {
     const auto& in_direction = elements.boundary_faces_in_direction(face);
     if (in_direction.faces.empty()) {
@@ -171,14 +236,16 @@ BoundaryFaces::BoundaryFaces(
       conditions_in_direction_[face].push_back(conditions_[b].get());
       const size_t slot = elements.boundary_faces()[b].first;
       element_ids_[face].push_back(elements.elements()[slot].id());
+      face_points_[face].push_back(
+          meshes.face_points(face_directions_[face].dimension(), slot));
       host_mask(slot) = true;
     }
     Kokkos::deep_copy(exec, masks_[face], host_mask);
     exec.fence("BoundaryFaces");
+    // Padded to the most points of a face in the dimension, as the patch's
+    // faces (see `evolution::dg::dg_patch::PatchMeshes`)
     const size_t number_of_face_points =
-        elements.dg_mesh()
-            .slice_away(face_directions_[face].dimension())
-            .number_of_grid_points();
+        meshes.face_points(face_directions_[face].dimension());
     const size_t faces_in_direction = in_direction.faces.size();
     // The host applies the boundary conditions face by face, so the data of
     // each face is contiguous
@@ -206,49 +273,45 @@ void BoundaryFaces::gather(
       continue;
     }
     const auto& faces = inputs_[face].view();
-    const size_t dimension = face_directions_[face].dimension();
-    const bool upper = face_directions_[face].side() == Side::Upper;
+    const VolumePoints volume_points =
+        make_volume_points(volume_extents_, element_extents_, offsets_,
+                           face_points_of_slots_, face_directions_[face]);
     const auto& slots = slots_[face];
     gather_tags<subcell::gh_tags_on_device, subcell::evolved_tags_on_device,
                 input_tags>(exec, faces, evolved_variables.view(),
-                            volume_extents_, dimension, upper, slots);
+                            volume_points, slots);
     gather_tags<hydro::grmhd_tags<DataVector>, hydro::grmhd_tags<DataVector>,
-                input_tags>(exec, faces, primitives.view(), volume_extents_,
-                            dimension, upper, slots);
+                input_tags>(exec, faces, primitives.view(), volume_points,
+                            slots);
     gather_tags<
         tmpl::list<gh::Tags::ConstraintGamma1, gh::Tags::ConstraintGamma2>,
         VolumeTermsOnDevice::gamma_tags, input_tags>(
-        exec, faces, volume_terms.gammas().view(), volume_extents_, dimension,
-        upper, slots);
+        exec, faces, volume_terms.gammas().view(), volume_points, slots);
     gather_tags<
         tmpl::list<gr::Tags::Lapse<DataVector>, gr::Tags::Shift<DataVector, 3>,
                    gr::Tags::InverseSpatialMetric<DataVector, 3>>,
         gh::TimeDerivativeOnDevice::cache_tags, input_tags>(
-        exec, faces, volume_terms.gh_cache().view(), volume_extents_, dimension,
-        upper, slots);
+        exec, faces, volume_terms.gh_cache().view(), volume_points, slots);
     if (volume_terms.gauge().has_value()) {
       gather_tags<tmpl::list<gh::Tags::GaugeH<DataVector, 3>,
                              gh::Tags::SpacetimeDerivGaugeH<DataVector, 3>>,
                   gh::TimeDerivativeOnDevice::gauge_cache_tags, input_tags>(
-          exec, faces, volume_terms.gh_gauge_cache().view(), volume_extents_,
-          dimension, upper, slots);
+          exec, faces, volume_terms.gh_gauge_cache().view(), volume_points,
+          slots);
     }
     gather_tags<VolumeTermsOnDevice::deriv_tags,
                 VolumeTermsOnDevice::deriv_tags, input_tags>(
-        exec, faces, volume_terms.derivatives().view(), volume_extents_,
-        dimension, upper, slots);
+        exec, faces, volume_terms.derivatives().view(), volume_points, slots);
     gather_tags<db::wrap_tags_in<::Tags::dt, subcell::gh_tags_on_device>,
                 subcell::dt_tags_on_device, input_tags>(
-        exec, faces, volume_dt.view(), volume_extents_, dimension, upper,
-        slots);
+        exec, faces, volume_dt.view(), volume_points, slots);
     gather_tags<tmpl::list<domain::Tags::Coordinates<3, Frame::Inertial>,
                            domain::Tags::InverseJacobian<
                                3, Frame::ElementLogical, Frame::Inertial>>,
-                geometry_tags, input_tags>(
-        exec, faces, geometry.view(), volume_extents_, dimension, upper, slots);
+                geometry_tags, input_tags>(exec, faces, geometry.view(),
+                                           volume_points, slots);
     gather_tags<tmpl::list<domain::Tags::MeshVelocityTensor<3>>, geometry_tags,
-                input_tags>(exec, faces, geometry.view(), volume_extents_,
-                            dimension, upper, slots);
+                input_tags>(exec, faces, geometry.view(), volume_points, slots);
   }
 }
 
@@ -261,9 +324,11 @@ void BoundaryFaces::add_dt_corrections(
     }
     const auto corrections = dt_corrections_[face].view();
     const auto slots = slots_[face];
-    const Index<3> volume_extents = volume_extents_;
-    const size_t dimension = face_directions_[face].dimension();
-    const bool upper = face_directions_[face].side() == Side::Upper;
+    const VolumePoints volume_points =
+        make_volume_points(volume_extents_, element_extents_, offsets_,
+                           face_points_of_slots_, face_directions_[face]);
+    const bool points_as_elements =
+        volume_points.several_meshes() and dt_vars.extent(0) == 1;
     ASSERT(dt_vars.extent(1) == corrections.extent(1),
            "The time derivatives have " << dt_vars.extent(1)
                                         << " components instead of "
@@ -275,9 +340,12 @@ void BoundaryFaces::add_dt_corrections(
             exec, {0, 0, 0},
             {corrections.extent(0), corrections.extent(1), slots.extent(0)}),
         KOKKOS_LAMBDA(const size_t f, const size_t c, const size_t k) {
-          dt_vars(
-              ::dg::volume_point_on_face(volume_extents, dimension, upper, f),
-              c, slots(k)) += corrections(f, c, k);
+          if (not volume_points.on_face(f, slots(k))) {
+            return;
+          }
+          const auto [point, element] =
+              volume_points(f, slots(k), points_as_elements);
+          dt_vars(point, c, element) += corrections(f, c, k);
         });
   }
 }
@@ -353,8 +421,8 @@ void BoundaryFaces::apply(const BoundaryCorrectionOnDevice& boundary_correction,
   // outermost spherical shell)
   std::vector<PointsChunk> chunks{};
   for (size_t face = 0; face < face_directions_.size(); ++face) {
-    const size_t number_of_points = inputs_[face].number_of_grid_points();
     for (size_t k = 0; k < conditions_in_direction_[face].size(); ++k) {
+      const size_t number_of_points = face_points_[face][k];
       for (size_t first = 0; first < number_of_points;
            first += points_per_chunk) {
         chunks.push_back(

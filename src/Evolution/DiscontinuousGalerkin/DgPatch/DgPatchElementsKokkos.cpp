@@ -373,12 +373,11 @@ DgPatchElements::DgPatchElements(
                    << " has elements of different meshes and a moving mesh, "
                       "which patches with several meshes don't support yet.");
   }
-  if (has_several_meshes() and
-      not(nonconforming_and_fd_faces_.empty() and boundary_faces_.empty())) {
+  if (has_several_meshes() and not nonconforming_and_fd_faces_.empty()) {
     ERROR("Patch " << patch
                    << " has elements of different meshes and faces with FD or "
-                      "non-conforming neighbors or on external boundaries, "
-                      "which patches with several meshes don't support yet.");
+                      "non-conforming neighbors, which patches with several "
+                      "meshes don't support yet.");
   }
   update_geometry(exec, time, functions_of_time);
 }

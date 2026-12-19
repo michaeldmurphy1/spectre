@@ -119,6 +119,24 @@ std::pair<::Events::NormStatisticsOfTensors, double> combine_slot_statistics(
     const device_compute::DeviceNormStatistics& observables,
     const std::vector<size_t>& slots);
 
+/// The number of grid points of the elements in the `slots` of the patch
+/// whose device observations the `sources` describe: those of each slot if
+/// they differ (e.g. DG patches with several meshes), else the same for all
+template <typename Sources>
+size_t number_of_points_of_slots(const Sources& sources,
+                                 const std::vector<size_t>& slots) {
+  if constexpr (requires { sources.points_of_slots.size(); }) {
+    if (not sources.points_of_slots.empty()) {
+      size_t result = 0;
+      for (const size_t slot : slots) {
+        result += sources.points_of_slots[slot];
+      }
+      return result;
+    }
+  }
+  return sources.number_of_grid_points() * slots.size();
+}
+
 /*!
  * \brief Runs the `ObserveNorms` `events` (see `observes_on_device`) on the
  * device.
@@ -187,7 +205,6 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
   const auto& patch = db::get<PatchTag>(*box);
   const auto& element_ids = patch.patch_elements().element_ids();
   const auto& domain = db::get<::domain::Tags::Domain<dim>>(*box);
-  const size_t number_of_points = sources.number_of_grid_points();
   const std::optional<std::string> section_observation_key =
       observers::get_section_observation_key<void>(*box);
   for_each_event([&](const auto* const derived_event) {
@@ -200,8 +217,9 @@ void observe_norms_on_device(const std::vector<const Event*>& events,
       derived_event->contribute_statistics(
           cache, element_ids[slots.front()],
           static_cast<const ParallelComponent*>(nullptr), observation_value,
-          section_observation_key, domain, number_of_points * slots.size(),
-          volume, tensors_statistics);
+          section_observation_key, domain,
+          number_of_points_of_slots(sources, slots), volume,
+          tensors_statistics);
     }
   });
 }

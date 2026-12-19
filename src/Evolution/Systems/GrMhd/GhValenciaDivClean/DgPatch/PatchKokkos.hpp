@@ -370,7 +370,9 @@ class Patch {
    * that the elements observe. Derivatives can't be evaluated on meshes whose
    * derivatives don't act in each dimension separately (an error). The sources
    * refer to memory of the patch, and the next call overwrites the geometry of
-   * a moving mesh.
+   * a moving mesh. With several meshes, the sources of the elements of each
+   * mesh are the `segments` of the sources, views of the batches of all grid
+   * points.
    */
   device_observable_sources observable_sources(
       const Kokkos::DefaultExecutionSpace& exec,
@@ -590,6 +592,28 @@ class Patch {
       observation_gaussian_sums_{
           "GhValenciaDivClean DG patch damping functions of observations"};
   evolution::patches::device_compute::Scratch device_observables_scratch_{};
+  // With several meshes, `observable_sources()` of the elements of each mesh
+  template <typename WeightsOfMesh>
+  device_observable_sources several_meshes_observable_sources(
+      const Kokkos::DefaultExecutionSpace& exec,
+      const EvolvedVariables& evolved_variables,
+      const PrimitiveVariables& primitives, bool dense_output, double time,
+      const domain::FunctionsOfTimeMap& functions_of_time,
+      const WeightsOfMesh& weights_of_mesh);
+  // With several meshes, the observations of the elements of each mesh (see
+  // `device_observable_sources::segments`): the weights, the buffers, and the
+  // segments of the batches of all grid points of the last observation
+  std::vector<Kokkos::View<double*>> observation_weights_of_meshes_{};
+  std::vector<evolution::patches::device_compute::Scratch>
+      observation_scratches_{};
+  std::vector<EvolvedVariables> observed_evolved_variables_{};
+  std::vector<PrimitiveVariables> observed_primitives_{};
+  std::vector<PatchVariables<subcell::fixing_metric_tags>>
+      observed_fixing_metrics_{};
+  std::vector<PatchVariables<::domain::inertial_geometry_tags<3, true>>>
+      observed_geometries_{};
+  std::vector<PatchVariables<::domain::inertial_geometry_tags<3, false>>>
+      observed_moving_geometries_{};
   // The variables of the elements copied to the host for the element boxes
   evolution::patches::HostCopy<typename System::variables_tag::tags_list>
       host_evolved_variables_{};

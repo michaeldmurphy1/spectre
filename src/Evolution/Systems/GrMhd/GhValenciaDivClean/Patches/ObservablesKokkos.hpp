@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
@@ -175,6 +176,14 @@ struct DeviceObservableSources {
   /// inverse Jacobian
   Kokkos::View<const double*> weights;
   evolution::patches::device_compute::Scratch* buffers;
+  /// With elements of several meshes (DG patches with several meshes, see
+  /// `evolution::dg::dg_patch::PatchMeshes`), whose batches hold all grid
+  /// points: the sources of the elements of each mesh (with that mesh, its
+  /// weights and its own `buffers`), the slot of the first element of each,
+  /// and the number of points of each slot. Empty otherwise.
+  std::vector<DeviceObservableSources> segments{};
+  std::vector<size_t> segment_first_slots{};
+  std::vector<size_t> points_of_slots{};
 
   size_t number_of_grid_points() const {
     return evolved_variables->number_of_grid_points();

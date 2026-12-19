@@ -8,6 +8,7 @@
 #include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <string>
 #include <typeinfo>
@@ -268,6 +269,15 @@ class Evaluator {
 };
 }  // namespace detail
 
+namespace detail {
+// Whether the `Sources` can describe elements of several meshes as segments
+template <typename Sources>
+concept HasSegments = requires(const Sources& sources) {
+  { sources.segments.size() } -> std::convertible_to<size_t>;
+  { sources.segment_first_slots.size() } -> std::convertible_to<size_t>;
+};
+}  // namespace detail
+
 template <typename Metavariables, typename Sources>
 DeviceNormStatistics device_norm_statistics(
     const Kokkos::DefaultExecutionSpace& exec, const Sources& sources,
@@ -305,15 +315,31 @@ DeviceNormStatistics device_norm_statistics(
     }
   }
 
-  const size_t number_of_elements = sources.number_of_elements();
-  const size_t number_of_grid_points = sources.number_of_grid_points();
+  // Sources with elements of several meshes evaluate those of each mesh
+  // separately (`segments`), into the rows of their slots
+  std::vector<std::pair<const Sources*, size_t>> parts{{&sources, 0}};
+  size_t number_of_rows = sources.number_of_elements();
+  if constexpr (detail::HasSegments<Sources>) {
+    if (not sources.segments.empty()) {
+      parts.clear();
+      number_of_rows = 0;
+      for (size_t m = 0; m < sources.segments.size(); ++m) {
+        parts.emplace_back(&sources.segments[m],
+                           sources.segment_first_slots[m]);
+        number_of_rows += sources.segments[m].number_of_elements();
+      }
+    }
+  }
   const auto& statistics =
-      sources.scratch().statistics(number_of_elements, number_of_columns + 1);
+      sources.scratch().statistics(number_of_rows, number_of_columns + 1);
+  for (const auto& [part, first_row] : parts) {
+  const size_t number_of_elements = part->number_of_elements();
+  const size_t number_of_grid_points = part->number_of_grid_points();
   for (size_t first = 0; first < number_of_elements;
        first += elements_per_chunk) {
     const ElementRange range{
         first, std::min(elements_per_chunk, number_of_elements - first)};
-    detail::Evaluator<Sources, Universe> evaluator{exec, sources, range};
+    detail::Evaluator<Sources, Universe> evaluator{exec, *part, range};
     std::vector<detail::Column> columns{};
     columns.reserve(number_of_columns + 1);
     for (const auto& tensor : result.tensors) {
@@ -339,7 +365,9 @@ DeviceNormStatistics device_norm_statistics(
         ::domain::Tags::DetInvJacobian<Frame::ElementLogical, Frame::Inertial>;
     detail::norm_statistics_of_columns(
         exec, statistics, columns, evaluator.template get<DetInvJacobian>(),
-        sources.point_weights(), range, number_of_grid_points);
+        part->point_weights(), ElementRange{first_row + first, range.size},
+        number_of_grid_points);
+  }
   }
   result.statistics =
       Kokkos::create_mirror_view(Kokkos::HostSpace{}, statistics);

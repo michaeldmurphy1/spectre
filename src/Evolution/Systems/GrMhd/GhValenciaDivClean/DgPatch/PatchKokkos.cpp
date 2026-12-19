@@ -991,14 +991,10 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
         exec, patch_elements_, number_of_grid_points(), 0,
         MakeString{} << "the dense output at time " << time << " of ");
   }
-  if (patch_elements_.has_several_meshes()) {
-    ERROR("Patches with several meshes don't observe on the device yet.");
-  }
-  const Mesh<3>& mesh = patch_elements_.dg_mesh();
-  const size_t number_of_points = mesh.number_of_grid_points();
-  if (observation_weights_.extent(0) != number_of_points) {
-    // The weights of `definite_integral`, with which the elements compute
-    // their volume
+  // The quadrature weights of `definite_integral` on a mesh, with which the
+  // elements compute their volume
+  const auto weights_of_mesh = [&exec](const Mesh<3>& mesh) {
+    const size_t number_of_points = mesh.number_of_grid_points();
     const Kokkos::View<double*, Kokkos::HostSpace> host_weights{
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
                            "GhValenciaDivClean DG patch observation weights"),
@@ -1009,11 +1005,24 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
       host_weights(i) = definite_integral(unit, mesh);
       unit[i] = 0.0;
     }
-    observation_weights_ = Kokkos::View<double*>{
+    Kokkos::View<double*> weights{
         Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
                            "GhValenciaDivClean DG patch observation weights"),
         number_of_points};
-    Kokkos::deep_copy(exec, observation_weights_, host_weights);
+    Kokkos::deep_copy(exec, weights, host_weights);
+    // The host weights are freed when this returns
+    exec.fence("GhValenciaDivClean DG patch observation weights");
+    return weights;
+  };
+  if (patch_elements_.has_several_meshes()) {
+    return several_meshes_observable_sources(
+        exec, evolved_variables, primitives, dense_output, time,
+        functions_of_time, weights_of_mesh);
+  }
+  const Mesh<3>& mesh = patch_elements_.dg_mesh();
+  const size_t number_of_points = mesh.number_of_grid_points();
+  if (observation_weights_.extent(0) != number_of_points) {
+    observation_weights_ = weights_of_mesh(mesh);
   }
   // The geometry at the time of the observation: that of the last substep
   // unless the mesh moves
@@ -1054,6 +1063,130 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
       .mesh = mesh,
       .weights = observation_weights_,
       .buffers = &device_observables_scratch_};
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+template <typename WeightsOfMesh>
+auto Patch<OrderedListOfPrimitiveRecoverySchemes>::
+    several_meshes_observable_sources(
+        const Kokkos::DefaultExecutionSpace& exec,
+        const EvolvedVariables& evolved_variables,
+        const PrimitiveVariables& primitives, const bool dense_output,
+        const double time, const domain::FunctionsOfTimeMap& functions_of_time,
+        const WeightsOfMesh& weights_of_mesh) -> device_observable_sources {
+  const auto& meshes = patch_elements_.meshes();
+  const size_t number_of_meshes = meshes.number_of_meshes();
+  if (observation_weights_of_meshes_.size() != number_of_meshes) {
+    observation_weights_of_meshes_.clear();
+    for (size_t m = 0; m < number_of_meshes; ++m) {
+      observation_weights_of_meshes_.push_back(weights_of_mesh(meshes.mesh(m)));
+    }
+    observation_scratches_ =
+        std::vector<evolution::patches::device_compute::Scratch>(
+            number_of_meshes);
+  }
+  // The geometry of all grid points at the time of the observation: that of
+  // the last substep unless the mesh moves
+  const bool moving = patch_elements_.mesh_is_moving();
+  if (moving) {
+    if (observation_geometry_.number_of_grid_points() !=
+        meshes.number_of_points()) {
+      observation_geometry_ =
+          PatchVariables<::domain::inertial_geometry_tags<3, false>>{
+              exec, meshes.number_of_points(), 1};
+    }
+    ::domain::inertial_geometry_on_device<false>(
+        exec, make_not_null(&observation_geometry_),
+        patch_elements_.logical_to_grid_of_all(),
+        patch_elements_.device_maps_at(exec, time, functions_of_time),
+        meshes.device_tables().offsets);
+  }
+  // The damping functions at the time of the observation
+  std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(gaussian_sums, i) = gsl::at(damping_functions_, i)
+                                    ->as_gaussian_sum(time, functions_of_time);
+  }
+  observation_gaussian_sums_.set(exec, gaussian_sums);
+
+  // The batches of all grid points and their segments for each mesh, which
+  // are kept until the next observation since the sources refer to them
+  const EvolvedVariables& evolved =
+      dense_output ? dense_evolved_variables_ : evolved_variables;
+  const PrimitiveVariables& prims =
+      dense_output ? dense_primitives_ : primitives;
+  const PatchVariables<subcell::fixing_metric_tags>& fixing_metric =
+      dense_output ? dense_fixing_metric_ : fixing_metric_;
+  const auto& logical_to_grid = patch_elements_.logical_to_grid_of_all();
+  observed_evolved_variables_.clear();
+  observed_primitives_.clear();
+  observed_fixing_metrics_.clear();
+  observed_geometries_.clear();
+  observed_moving_geometries_.clear();
+  for (size_t m = 0; m < number_of_meshes; ++m) {
+    observed_evolved_variables_.push_back(meshes.segment(evolved, m));
+    observed_primitives_.push_back(meshes.segment(prims, m));
+    observed_fixing_metrics_.push_back(meshes.segment(fixing_metric, m));
+    if (moving) {
+      observed_moving_geometries_.push_back(
+          meshes.segment(observation_geometry_, m));
+    } else {
+      observed_geometries_.push_back(
+          meshes.segment(patch_elements_.inertial_of_all(), m));
+    }
+  }
+  const auto grid_coordinates_of = [](const auto& batch) {
+    return patches::ObservablesKokkos_detail::components<
+        ::domain::Tags::Coordinates<3, Frame::Grid>>(
+        batch, {0, batch.number_of_elements()});
+  };
+  std::vector<device_observable_sources> segments{};
+  std::vector<size_t> first_slots{};
+  segments.reserve(number_of_meshes);
+  for (size_t m = 0; m < number_of_meshes; ++m) {
+    typename device_observable_sources::Geometry geometry{};
+    if (moving) {
+      geometry = &observed_moving_geometries_[m];
+    } else {
+      geometry = &observed_geometries_[m];
+    }
+    segments.push_back(device_observable_sources{
+        .evolved_variables = &observed_evolved_variables_[m],
+        .primitives = &observed_primitives_[m],
+        .fixing_metric = &observed_fixing_metrics_[m],
+        .geometry = geometry,
+        .grid_coordinates =
+            grid_coordinates_of(meshes.segment(logical_to_grid, m)),
+        .damping_functions = observation_gaussian_sums_.device_array(),
+        .gauge = gauge_,
+        .mesh = meshes.mesh(m),
+        .weights = observation_weights_of_meshes_[m],
+        .buffers = &observation_scratches_[m]});
+    first_slots.push_back(meshes.first_slot(m));
+  }
+  std::vector<size_t> points_of_slots(meshes.number_of_elements());
+  for (size_t slot = 0; slot < points_of_slots.size(); ++slot) {
+    points_of_slots[slot] = meshes.slot_mesh(slot).number_of_grid_points();
+  }
+  typename device_observable_sources::Geometry geometry{
+      &patch_elements_.inertial_of_all()};
+  if (moving) {
+    geometry = &observation_geometry_;
+  }
+  return device_observable_sources{
+      .evolved_variables = &evolved,
+      .primitives = &prims,
+      .fixing_metric = &fixing_metric,
+      .geometry = geometry,
+      .grid_coordinates = grid_coordinates_of(logical_to_grid),
+      .damping_functions = observation_gaussian_sums_.device_array(),
+      .gauge = gauge_,
+      .mesh = meshes.mesh(0),
+      .weights = observation_weights_of_meshes_.front(),
+      .buffers = &device_observables_scratch_,
+      .segments = std::move(segments),
+      .segment_first_slots = std::move(first_slots),
+      .points_of_slots = std::move(points_of_slots)};
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

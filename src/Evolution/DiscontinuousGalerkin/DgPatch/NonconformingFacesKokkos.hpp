@@ -60,7 +60,9 @@ class DeviceNonconformingFaces {
   /// of the neighbor's face (see
   /// `NonconformingAndFdFaces::matrix_to_neighbor()`). If the neighbor's face
   /// has one neighbor too (`neighbor_interpolates`), the neighbor interpolates
-  /// the face's data itself, so the face sends it as it is.
+  /// the face's data itself, so the face sends it as it is. The face has
+  /// `points` points (zero for the `face_points` of its direction, e.g. fewer
+  /// in a patch with several meshes, whose faces are padded).
   struct InterpolatingFace {
     size_t face = 0;
     size_t slot = 0;
@@ -71,20 +73,24 @@ class DeviceNonconformingFaces {
     Matrix to_neighbor{};
     std::vector<size_t> neighbor_points{};
     bool neighbor_interpolates = false;
+    size_t points = 0;
   };
   /// A face with several non-conforming neighbors: its direction, its slot,
-  /// its direction and element, and the patch and face of each neighbor, in
-  /// the order of the sums
+  /// its direction and element, the patch and face of each neighbor, in
+  /// the order of the sums, and its points (as those of an
+  /// `InterpolatingFace`)
   struct AveragingFace {
     size_t face = 0;
     size_t slot = 0;
     DirectionalId<3> id{};
     std::vector<std::pair<size_t, DirectionalId<3>>> neighbors{};
+    size_t points = 0;
   };
 
   DeviceNonconformingFaces() = default;
   /// The faces of the `patch`, whose faces in each direction have
-  /// `face_points` points and whose packaged data has `number_of_components`
+  /// `face_points` points (in the batches of their data, at most, see the
+  /// faces' `points`) and whose packaged data has `number_of_components`
   /// components. The `interpolated_faces` interpolate the neighbors' data of
   /// the `interpolating` faces. Publishes the patch's outbox in the process.
   DeviceNonconformingFaces(const Kokkos::DefaultExecutionSpace& exec,
@@ -126,9 +132,11 @@ class DeviceNonconformingFaces {
  private:
   // The faces of one kind in a direction
   struct InDirection {
-    // The faces' slots and offsets in the outbox
+    // The faces' slots, offsets in the outbox and points, and the most points
     Kokkos::View<size_t*> slots{};
     Kokkos::View<size_t*> offsets{};
+    Kokkos::View<size_t*> points{};
+    size_t max_points = 0;
     // Interpolating faces: the rows of their matrices, the most rows, and the
     // offsets of the matrices
     Kokkos::View<size_t*> rows{};
@@ -147,6 +155,11 @@ class DeviceNonconformingFaces {
     evolution::patches::DeviceBlockCopies to_staged{};
   };
   void build_reads(const Kokkos::DefaultExecutionSpace& exec);
+  // The points of a face
+  template <typename Face>
+  size_t points_of(const Face& face) const {
+    return face.points == 0 ? face_points_[face.face] : face.points;
+  }
 
   size_t patch_ = 0;
   size_t number_of_components_ = 0;

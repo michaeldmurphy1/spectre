@@ -175,11 +175,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
 
   const auto& meshes = patch_elements_.meshes();
-  // A representative mesh for the faces with non-conforming neighbors, which
-  // patches with several meshes don't have (see below)
-  const Mesh<3>& mesh = patch_elements_.slot_meshes().empty()
-                            ? patch_elements_.dg_mesh()
-                            : patch_elements_.slot_meshes().front();
   const size_t number_of_elements = patch_elements_.number_of_elements();
   volume_terms_ = VolumeTermsOnDevice{exec, meshes, gauge_};
   // The fixing and the recovery decide some things per element (e.g. whether
@@ -301,22 +296,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           initial_refinement_levels,
           initial_extents,
           quadrature};
-  if (meshes.has_several_meshes()) {
-    for (size_t f = 0; f < nonconforming_and_fd_faces_.size(); ++f) {
-      if (not nonconforming_and_fd_faces_.neighbor_is_fd(f)) {
-        const auto [slot, face] =
-            patch_elements_.nonconforming_and_fd_faces()[f];
-        ERROR("Patch " << patch
-                       << " has elements of different meshes and a face with "
-                          "non-conforming neighbors (of the element "
-                       << patch_elements_.elements()[slot].id()
-                       << " in the direction "
-                       << patch_elements_.face_directions()[face]
-                       << "), which patches with several meshes don't support "
-                          "yet.");
-      }
-    }
-  }
   // The faces with FD neighbors, of the elements of each mesh
   {
     std::vector<std::vector<FdNeighborFaces::Face>> fd_neighbor_faces(
@@ -405,6 +384,10 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       const Element<3>& element = patch_elements_.elements()[slot];
       const Direction<3>& direction = patch_elements_.face_directions()[face];
       const auto& neighbors = element.neighbors().at(direction);
+      // The points of the face, at the first of its (padded) points
+      const size_t points = meshes.slot_mesh(slot)
+                                .slice_away(direction.dimension())
+                                .number_of_grid_points();
       // The neighbor's face, by its direction and element
       const auto neighbor_face = [&](const ElementId<3>& neighbor) {
         return std::pair{patch_table.location(neighbor).patch,
@@ -418,7 +401,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                 .face = face,
                 .slot = slot,
                 .id = DirectionalId<3>{direction, element.id()},
-                .neighbors = {}});
+                .neighbors = {},
+                .points = points});
         for (const auto& neighbor : neighbors) {
           averaging_face.neighbors.push_back(neighbor_face(neighbor));
         }
@@ -437,13 +421,16 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
             .to_neighbor = nonconforming_and_fd_faces_.matrix_to_neighbor(f),
             .neighbor_points = nonconforming_and_fd_faces_.neighbor_points(f),
             .neighbor_interpolates =
-                nonconforming_and_fd_faces_.neighbor_interpolates(f)});
+                nonconforming_and_fd_faces_.neighbor_interpolates(f),
+            .points = points});
       }
     }
+    // The points of the (padded) faces in each direction
     std::vector<size_t> face_points{};
     for (const auto& direction : patch_elements_.face_directions()) {
-      face_points.push_back(
-          mesh.slice_away(direction.dimension()).number_of_grid_points());
+      face_points.push_back(number_of_elements == 0
+                                ? 0
+                                : meshes.face_points(direction.dimension()));
     }
     nonconforming_faces_ = NonconformingFaces{
         exec,

@@ -44,14 +44,14 @@ struct InterpolationsToNeighbors {
   Kokkos::View<size_t*> offsets{};
   Kokkos::View<size_t*> face_rows{};
   Kokkos::View<size_t*> matrix_offsets{};
-  size_t number_of_points = 0;
+  Kokkos::View<size_t*> face_points{};
   Kokkos::View<double*> matrices{};
   DeviceNonconformingFaces::ConstView batch{};
   Kokkos::View<double*> outbox{};
 
   KOKKOS_FUNCTION size_t rows(const size_t p) const { return face_rows(p); }
-  KOKKOS_FUNCTION size_t columns(const size_t /*p*/) const {
-    return number_of_points;
+  KOKKOS_FUNCTION size_t columns(const size_t p) const {
+    return face_points(p);
   }
   KOKKOS_FUNCTION double matrix(const size_t p, const size_t i,
                                 const size_t k) const {
@@ -88,16 +88,32 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
   size_t outbox_size = 0;
   std::vector<std::vector<size_t>> slots(number_of_directions);
   std::vector<std::vector<size_t>> offsets(number_of_directions);
+  std::vector<std::vector<size_t>> points(number_of_directions);
+  // The faces' points on the device
+  const auto set_points = [&exec](InDirection& in_direction,
+                                  std::vector<size_t>& face_points) {
+    in_direction.points =
+        to_device(exec, face_points, "DG patch non-conforming face points");
+    in_direction.max_points =
+        face_points.empty() ? 0 : *std::ranges::max_element(face_points);
+    face_points.clear();
+  };
   for (const AveragingFace& face : averaging_) {
     if (face.face >= number_of_directions) {
       ERROR("The direction " << face.face << " of the face " << face.id
                              << " isn't one of the " << number_of_directions
                              << " directions of the patch");
     }
-    const size_t size = face_points_[face.face] * number_of_components_;
+    if (points_of(face) > face_points_[face.face]) {
+      ERROR("The face " << face.id << " has " << points_of(face)
+                        << " points, more than the " << face_points_[face.face]
+                        << " of its direction");
+    }
+    const size_t size = points_of(face) * number_of_components_;
     outbox_.faces.emplace(face.id, std::pair{outbox_size, size});
     slots[face.face].push_back(face.slot);
     offsets[face.face].push_back(outbox_size);
+    points[face.face].push_back(points_of(face));
     outbox_size += size;
     for (const auto& neighbor : face.neighbors) {
       read_patches_.push_back(neighbor.first);
@@ -110,6 +126,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
         to_device(exec, slots[face], "DG patch averaging non-conforming faces");
     in_direction.offsets = to_device(exec, offsets[face],
                                      "DG patch averaging non-conforming faces");
+    set_points(in_direction, points[face]);
     slots[face].clear();
     offsets[face].clear();
   }
@@ -117,6 +134,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
   std::vector<std::vector<size_t>> matrix_offsets(number_of_directions);
   std::vector<std::vector<size_t>> raw_slots(number_of_directions);
   std::vector<std::vector<size_t>> raw_offsets(number_of_directions);
+  std::vector<std::vector<size_t>> raw_points(number_of_directions);
   size_t matrix_size = 0;
   interpolated_data_ = interpolated_faces.device_neighbor_data();
   for (const InterpolatingFace& face : interpolating_) {
@@ -134,27 +152,34 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
         interpolated_faces.data_offset(face.interpolated),
         interpolated_faces.data_size(face.interpolated));
     read_patches_.push_back(face.neighbor_patch);
+    if (points_of(face) > face_points_[face.face]) {
+      ERROR("The face " << face.id << " has " << points_of(face)
+                        << " points, more than the " << face_points_[face.face]
+                        << " of its direction");
+    }
     if (face.neighbor_interpolates) {
       // The neighbor interpolates the face's data itself
-      const size_t size = face_points_[face.face] * number_of_components_;
+      const size_t size = points_of(face) * number_of_components_;
       outbox_.faces.emplace(face.id, std::pair{outbox_size, size});
       raw_slots[face.face].push_back(face.slot);
       raw_offsets[face.face].push_back(outbox_size);
+      raw_points[face.face].push_back(points_of(face));
       outbox_size += size;
       continue;
     }
-    if (face.to_neighbor.columns() != face_points_[face.face] or
+    if (face.to_neighbor.columns() != points_of(face) or
         face.to_neighbor.rows() != face.neighbor_points.size()) {
       ERROR("The matrix of the face "
             << face.id << " is " << face.to_neighbor.rows() << "x"
             << face.to_neighbor.columns() << " instead of "
-            << face.neighbor_points.size() << "x" << face_points_[face.face]);
+            << face.neighbor_points.size() << "x" << points_of(face));
     }
     const size_t size = face.neighbor_points.size() * number_of_components_;
     outbox_.faces.emplace(face.id, std::pair{outbox_size, size});
     outbox_.points.emplace(face.id, face.neighbor_points);
     slots[face.face].push_back(face.slot);
     offsets[face.face].push_back(outbox_size);
+    points[face.face].push_back(points_of(face));
     rows[face.face].push_back(face.to_neighbor.rows());
     matrix_offsets[face.face].push_back(matrix_size);
     outbox_size += size;
@@ -166,6 +191,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
         exec, raw_slots[face], "DG patch non-conforming faces with raw data");
     raw_in_direction_[face].offsets = to_device(
         exec, raw_offsets[face], "DG patch non-conforming faces with raw data");
+    set_points(raw_in_direction_[face], raw_points[face]);
   }
   interpolating_in_direction_.resize(number_of_directions);
   for (size_t face = 0; face < number_of_directions; ++face) {
@@ -181,6 +207,7 @@ DeviceNonconformingFaces::DeviceNonconformingFaces(
                   "DG patch interpolating non-conforming faces");
     in_direction.max_rows =
         rows[face].empty() ? 0 : *std::ranges::max_element(rows[face]);
+    set_points(in_direction, points[face]);
   }
   matrices_ = Kokkos::View<double*>{
       Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
@@ -232,7 +259,6 @@ void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
   const size_t number_of_components = number_of_components_;
   for (size_t face = 0; face < face_points_.size(); ++face) {
     const ConstView& batch = batches[face];
-    const size_t number_of_points = face_points_[face];
     // The faces with several neighbors, and those whose neighbor interpolates
     // their data itself: their data, as it is
     for (const InDirection* const raw :
@@ -242,15 +268,19 @@ void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
       }
       const auto slots = raw->slots;
       const auto offsets = raw->offsets;
-      const size_t size = number_of_points * number_of_components;
+      const auto points = raw->points;
+      const size_t max_size = raw->max_points * number_of_components;
       Kokkos::parallel_for(
           "dg_patch::DeviceNonconformingFaces::write_raw",
-          Kokkos::RangePolicy<>(exec, 0, slots.extent(0) * size),
+          Kokkos::RangePolicy<>(exec, 0, slots.extent(0) * max_size),
           KOKKOS_LAMBDA(const size_t index) {
-            const size_t i = index % size;
-            const size_t j = index / size;
-            outbox(offsets(j) + i) =
-                batch(i % number_of_points, i / number_of_points, slots(j));
+            const size_t i = index % max_size;
+            const size_t j = index / max_size;
+            const size_t number_of_points = points(j);
+            if (i < number_of_points * number_of_components) {
+              outbox(offsets(j) + i) =
+                  batch(i % number_of_points, i / number_of_points, slots(j));
+            }
           });
     }
     // The faces with one neighbor: their data interpolated to the points of
@@ -267,7 +297,7 @@ void DeviceNonconformingFaces::write(const Kokkos::DefaultExecutionSpace& exec,
               .offsets = interpolating.offsets,
               .face_rows = interpolating.rows,
               .matrix_offsets = interpolating.matrix_offsets,
-              .number_of_points = number_of_points,
+              .face_points = interpolating.points,
               .matrices = matrices_,
               .batch = batch,
               .outbox = outbox});
@@ -328,7 +358,7 @@ void DeviceNonconformingFaces::build_reads(
   std::vector<size_t> entry_strides{};
   std::vector<std::vector<size_t>> point_offsets(face_points_.size());
   for (const AveragingFace& face : averaging_) {
-    const size_t number_of_points = face_points_[face.face];
+    const size_t number_of_points = points_of(face);
     point_offsets[face.face].push_back(entries_begin.size() - 1);
     std::vector<std::vector<std::pair<size_t, size_t>>> point_entries(
         number_of_points);
@@ -449,18 +479,22 @@ void DeviceNonconformingFaces::apply(const Kokkos::DefaultExecutionSpace& exec,
   const auto entry_values = entry_values_;
   const auto entry_strides = entry_strides_;
   const auto staged = staged_;
-  const size_t number_of_points = face_points_[direction];
+  const auto points = in_direction.points;
+  const size_t max_points = in_direction.max_points;
   const size_t number_of_components = number_of_components_;
   // A thread for each point, component and face, summing the values at the
   // point as an element's `receive_boundary_data` does, starting from zero
   Kokkos::parallel_for(
       "dg_patch::DeviceNonconformingFaces::apply",
       Kokkos::RangePolicy<>(
-          exec, 0, slots.extent(0) * number_of_components * number_of_points),
+          exec, 0, slots.extent(0) * number_of_components * max_points),
       KOKKOS_LAMBDA(const size_t index) {
-        const size_t i = index % number_of_points;
-        const size_t c = (index / number_of_points) % number_of_components;
-        const size_t j = index / (number_of_points * number_of_components);
+        const size_t i = index % max_points;
+        const size_t c = (index / max_points) % number_of_components;
+        const size_t j = index / (max_points * number_of_components);
+        if (i >= points(j)) {
+          return;
+        }
         const size_t point = point_offsets(j) + i;
         const size_t begin = entries_begin(point);
         const size_t end = entries_begin(point + 1);

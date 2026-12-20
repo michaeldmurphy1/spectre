@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <pup.h>
@@ -110,11 +111,12 @@ class Received {
 };
 }  // namespace
 
-RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
-                               const size_t patch,
-                               const std::vector<Element<3>>& elements,
-                               const PatchTable<3>& patch_table)
-    : patch_(patch) {
+RemoteOutboxes::RemoteOutboxes(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t patch,
+    const std::vector<Element<3>>& elements, const PatchTable<3>& patch_table,
+    const std::function<bool(const std::string&)>& include_outbox,
+    const size_t number_of_buffers)
+    : patch_(patch), number_of_buffers_(number_of_buffers) {
   if (not has_remote_patches()) {
     return;
   }
@@ -122,7 +124,12 @@ RemoteOutboxes::RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec,
   for (const Element<3>& element : elements) {
     elements_by_id.emplace(element.id(), &element);
   }
-  const auto outboxes = published_device_outboxes(patch);
+  auto outboxes = published_device_outboxes(patch);
+  if (include_outbox) {
+    std::erase_if(outboxes, [&include_outbox](const auto& name_and_outbox) {
+      return not include_outbox(name_and_outbox.first);
+    });
+  }
   // The faces of each outbox in a fixed order, so that the data is the same
   // in every run
   std::vector<std::vector<DirectionalId<3>>> keys(outboxes.size());
@@ -246,7 +253,16 @@ void RemoteOutboxes::enqueue(const Kokkos::DefaultExecutionSpace& exec,
   const Kokkos::Profiling::ScopedRegion region{"RemoteOutboxes::enqueue"};
   for (const Reader& reader : reader_data_) {
     for (const Reads& reads : reader.reads) {
-      reads.copies.apply(exec, reader.buffer, gsl::at(reads.buffers, buffer));
+      // The substep `buffer` of the ring (each buffer holds every other
+      // substep)
+      const Kokkos::View<double*>& ring_buffer =
+          gsl::at(reads.buffers, buffer % 2);
+      const size_t offset =
+          (buffer / 2) * (ring_buffer.extent(0) / (number_of_buffers_ / 2));
+      reads.copies.apply(
+          exec, reader.buffer,
+          Kokkos::subview(ring_buffer,
+                          std::pair{offset, ring_buffer.extent(0)}));
     }
     Kokkos::deep_copy(exec, reader.host_buffer, reader.buffer);
   }

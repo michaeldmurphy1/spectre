@@ -15,6 +15,7 @@
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Time/TimeStepId.hpp"
@@ -58,10 +59,15 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  * computed, so that each substep computes only the couplings of new data,
  * and sums the weighted couplings in one kernel per direction.
  *
+ * Neighbors in other processes (remote, see
+ * `evolution::patches::set_remote_patches()`) send the data of their faces of
+ * each substep in a message instead (`evolution::patches::RemoteOutboxes` of
+ * the outboxes for local time stepping), which the patch keeps until it reads
+ * it.
+ *
  * The patch's elements may have neighbors in patches of other ratios only on
  * faces that are conforming and have the same mesh on both sides (no
- * projection, h refinement, FD or non-conforming neighbors), in patches of
- * the same process.
+ * projection, h refinement, FD or non-conforming neighbors).
  */
 class LtsFaces {
  public:
@@ -70,8 +76,10 @@ class LtsFaces {
   using View = Kokkos::View<double***, Kokkos::LayoutStride>;
   using ConstView = Kokkos::View<const double***, Kokkos::LayoutStride>;
   using MagnitudeView = Kokkos::View<const double**, Kokkos::LayoutStride>;
-  /// Filter the boundary corrections on the faces in the direction `face`
-  using Filter = std::function<void(size_t face, const View& corrections)>;
+  /// Filter the boundary corrections on the faces in the direction `face`;
+  /// only those of the group `group` (see `groups()`) are needed
+  using Filter =
+      std::function<void(size_t face, const View& corrections, size_t group)>;
   /// Lift the boundary corrections on the faces in the direction `face`,
   /// with the magnitude of the normal, into the updated variables
   using Lift = std::function<void(size_t face, const ConstView& corrections,
@@ -116,6 +124,12 @@ class LtsFaces {
   /// The neighbor patches with other step ratios, in increasing order
   std::vector<size_t> neighbor_patches() const;
 
+  /// The groups of the faces with neighbors of other step ratios: for each
+  /// neighbor patch and direction, the direction (index in the face
+  /// directions) and the slots of the elements whose faces in that direction
+  /// have neighbors in that patch
+  std::vector<std::pair<size_t, std::vector<size_t>>> groups() const;
+
   /// Write the packaged data of the faces into the next substep of the
   /// outboxes, from the `batches` of the exchange. The patch notifies the
   /// neighbors with `buffer()` after waiting for the device.
@@ -124,12 +138,27 @@ class LtsFaces {
   /// The substep of the outboxes that the last `write()` wrote
   size_t buffer() const { return buffer_; }
 
+  /// The data of the last `write()` for the remote neighbors with other step
+  /// ratios (see `evolution::patches::RemoteOutboxes::data()`), after the
+  /// patch waited for the device
+  std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
+    return remote_outboxes_.data();
+  }
+
+  /// The neighbors with other step ratios that read the data in device
+  /// memory (those in the process), in increasing order
+  std::vector<size_t> device_neighbor_patches() const;
+
+  /// Call after the patch waited for the device: the copies of the data of
+  /// remote neighbors that `receive()` enqueued before have completed
+  void device_waited();
+
   /*!
    * \brief Read the data of the neighbors that the time stepper needs before
    * the patch takes the substep to `next_time_step_id`, as an element does
    * for its mortars (`LtsTimeStepper::neighbor_data_required`), from the
-   * notices in the `inbox`, which are removed. Returns whether all of it was
-   * there.
+   * notices in the `inbox` (or the data of remote neighbors in the
+   * `remote_inbox`), which are removed. Returns whether all of it was there.
    *
    * \details A neighbor's data of a substep is valid until its next substep,
    * whose `TimeStepId` follows from its step ratio. The data is gathered
@@ -141,6 +170,8 @@ class LtsFaces {
   bool receive(
       const Kokkos::DefaultExecutionSpace& exec,
       gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+      gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+          remote_inbox,
       const LtsTimeStepper& time_stepper, const TimeStepId& time_step_id,
       const TimeStepId& next_time_step_id);
 
@@ -187,7 +218,10 @@ class LtsFaces {
     // neighbor, and for each the slots of their elements (the faces of the
     // compact batches) and, with several meshes, their numbers of points
     std::vector<size_t> faces{};
+    std::vector<std::vector<size_t>> host_slots{};
     std::vector<Kokkos::View<size_t*>> slots{};
+    // The group (see `groups()`) of the first of the `faces`
+    size_t first_group = 0;
     std::vector<Kokkos::View<size_t*>> points{};
     TimeSteppers::BoundarySlotHistory history{};
     // The data of the slots of the history, for each of the `faces`
@@ -207,6 +241,14 @@ class LtsFaces {
     // The `TimeStepId` of the neighbor's next data (that of its next
     // substep after the last data read), as `Tags::MortarNextTemporalId`
     std::optional<TimeStepId> next_remote_id{};
+    // For a remote neighbor, the copy of its outboxes in device memory that
+    // the data of a message is copied to and read from (see
+    // `set_remote_device_outbox()`), and the host data of the messages whose
+    // copies may not have completed yet (until the patch's next wait for the
+    // device)
+    bool is_remote = false;
+    Kokkos::View<double*> remote_copy{};
+    std::vector<std::vector<double>> host_data_in_flight{};
   };
 
   // The entry of the coupling of the local data in `local_slot` with the
@@ -216,6 +258,27 @@ class LtsFaces {
   size_t coupling(const Kokkos::DefaultExecutionSpace& exec,
                   gsl::not_null<Neighbor*> neighbor, size_t local_slot,
                   size_t remote_slot, const Filter* filter);
+  // Read the next data of a neighbor in the process (from its notice in the
+  // `inbox`) or of a remote neighbor (from its message in the
+  // `remote_inbox`) into a new remote entry, whose compact batches start at
+  // `first_batch` of the exchange. Returns false if it isn't there yet.
+  bool receive_local(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<Neighbor*> neighbor,
+      gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+      size_t first_batch);
+  bool receive_remote(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<Neighbor*> neighbor,
+      gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+          remote_inbox,
+      size_t first_batch);
+  // A new remote entry, returning its slot (whose storage it allocates if
+  // needed)
+  size_t insert_remote(const Kokkos::DefaultExecutionSpace& exec,
+                       gsl::not_null<Neighbor*> neighbor,
+                       const TimeStepId& time_step_id,
+                       size_t integration_order);
   // Forget the couplings of the data that a new entry replaces in its slot
   static void forget_couplings(gsl::not_null<Neighbor*> neighbor,
                                std::optional<size_t> local_slot,
@@ -225,11 +288,13 @@ class LtsFaces {
                  const std::vector<TimeSteppers::BoundarySlotTerm>& terms,
                  const Filter* filter, const Lift& lift);
 
+  size_t patch_ = 0;
   std::vector<bool> exchanged_{};
   std::vector<std::vector<size_t>> slots_{};
   std::vector<size_t> face_points_{};
   std::vector<Neighbor> neighbors_{};
   evolution::dg::dg_patch::DeviceFaceExchange exchange_{};
+  evolution::patches::RemoteOutboxes remote_outboxes_{};
   size_t buffer_ = 0;
   // Scratch data of the faces in each direction (all elements, zero but for
   // the faces with neighbors of other ratios): the corrections of a coupling

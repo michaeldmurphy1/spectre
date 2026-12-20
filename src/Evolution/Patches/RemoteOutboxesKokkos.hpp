@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -93,10 +94,15 @@ class RemoteOutboxes {
   RemoteOutboxes() = default;
   /// The remote readers of the outboxes that the `patch` of the `patch_table`
   /// with the `elements` published in this process. All outboxes of the patch
-  /// must be published.
-  RemoteOutboxes(const Kokkos::DefaultExecutionSpace& exec, size_t patch,
-                 const std::vector<Element<3>>& elements,
-                 const PatchTable<3>& patch_table);
+  /// must be published. With `include_outbox`, only the outboxes whose names
+  /// it accepts, and with `number_of_buffers` other than 2, outboxes that
+  /// hold that many substeps (a ring in their two buffers, see
+  /// `evolution::dg::dg_patch::DeviceFaceExchange`).
+  RemoteOutboxes(
+      const Kokkos::DefaultExecutionSpace& exec, size_t patch,
+      const std::vector<Element<3>>& elements, const PatchTable<3>& patch_table,
+      const std::function<bool(const std::string&)>& include_outbox = {},
+      size_t number_of_buffers = 2);
 
   /// The remote patches that read the outboxes, in increasing order
   const std::vector<size_t>& readers() const { return readers_; }
@@ -107,8 +113,8 @@ class RemoteOutboxes {
   void check_readers(const std::vector<size_t>& neighbor_patches) const;
 
   /// Enqueue gathering the data of the readers from the `buffer` of the
-  /// outboxes and copying it to the host, on `exec`. The patch must wait for
-  /// the device before `data()`.
+  /// outboxes (the substep of the ring) and copying it to the host, on
+  /// `exec`. The patch must wait for the device before `data()`.
   void enqueue(const Kokkos::DefaultExecutionSpace& exec, size_t buffer);
 
   /// The data of the last `enqueue()` for each reader, after the device
@@ -131,6 +137,7 @@ class RemoteOutboxes {
     bool layout_sent = false;
   };
   size_t patch_ = 0;
+  size_t number_of_buffers_ = 2;
   std::vector<size_t> readers_{};
   std::vector<Reader> reader_data_{};
 };

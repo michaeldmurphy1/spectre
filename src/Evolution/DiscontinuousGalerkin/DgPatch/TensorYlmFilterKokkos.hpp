@@ -154,9 +154,12 @@ class DeviceTensorYlmFilter {
 
   /// Filter the `data` (the variables, indexed by point, component and slot of
   /// all elements of the patch) of the filter's elements in place, enqueued on
-  /// `exec`. The `geometry` is needed if the mesh moves.
+  /// `exec`. The `geometry` is needed if the mesh moves. If `slots` isn't
+  /// empty, only the elements in those slots (some of the filter's) are
+  /// filtered.
   void apply(const Kokkos::DefaultExecutionSpace& exec, const View& data,
-             const std::optional<Geometry>& geometry);
+             const std::optional<Geometry>& geometry,
+             const Kokkos::View<const size_t*>& slots = {});
 
  private:
   Index<3> volume_extents_{};
@@ -214,10 +217,13 @@ class DeviceShellFilter {
 
   /// Filter the `corrections` on the face `face` in place, enqueued on
   /// `exec`. Does nothing on faces that the filter doesn't act on (e.g. the
-  /// faces of a shell in angular directions, which don't exist).
+  /// faces of a shell in angular directions, which don't exist). If `slots`
+  /// isn't empty, only the faces of the elements in those slots (some of the
+  /// filter's `slots()`) are filtered.
   void apply_on_face(const Kokkos::DefaultExecutionSpace& exec, size_t face,
                      const View& corrections,
-                     const std::optional<Geometry>& geometry);
+                     const std::optional<Geometry>& geometry,
+                     const Kokkos::View<const size_t*>& slots = {});
 
  private:
   std::optional<DeviceTensorYlmFilter> volume_{};

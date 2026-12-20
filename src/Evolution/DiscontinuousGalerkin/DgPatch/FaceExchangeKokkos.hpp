@@ -149,7 +149,11 @@ class DeviceFaceExchange {
     Kokkos::View<size_t*> faces{};
     Kokkos::View<size_t*> elements{};
   };
-  void build_gathers(const Kokkos::DefaultExecutionSpace& exec);
+  // The gathers of the faces whose neighbors are in the `neighbor_patches`
+  // (whose outboxes must be there, e.g. the copies of those of remote
+  // patches once their first data arrived)
+  void build_gathers(const Kokkos::DefaultExecutionSpace& exec,
+                     const std::vector<size_t>& neighbor_patches);
   void build_local_gathers(
       const Kokkos::DefaultExecutionSpace& exec,
       const std::vector<std::pair<size_t, size_t>>& sources);
@@ -181,10 +185,10 @@ class DeviceFaceExchange {
   std::vector<Write> writes_{};
   std::array<Kokkos::View<double*>, 2> buffers_{};
   size_t points_per_face_ = 0;
-  // Built at the first `gather()`, when the neighbors have published their
-  // outboxes
+  // Built at the first `gather()` from each neighbor patch, when the
+  // neighbor has published its outboxes
   std::vector<Gather> gathers_{};
-  bool gathers_built_ = false;
+  std::vector<size_t> gathered_patches_{};
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

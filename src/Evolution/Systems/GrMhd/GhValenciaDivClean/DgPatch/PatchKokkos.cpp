@@ -50,6 +50,7 @@
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeStepperOnDeviceKokkos.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
+#include "Utilities/Algorithm.hpp"
 #include "Utilities/CallWithDynamicType.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
@@ -795,6 +796,31 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                           face_points,
                           std::move(points_of_faces),
                           LtsFaces::number_of_buffers(patch_table)};
+    // The elements of each group among those of each shell filter, which
+    // filter only those
+    for (const auto& [face, group_slots] : lts_faces_.groups()) {
+      auto& filter_slots = lts_shell_filter_slots_.emplace_back();
+      for (size_t k = 0; k < shell_filters_.size(); ++k) {
+        const size_t mesh_index = shell_filter_meshes_[k];
+        std::vector<size_t> local_slots{};
+        for (const size_t slot : group_slots) {
+          if (meshes.mesh_of_slot(slot) == mesh_index) {
+            const size_t local_slot = slot - meshes.first_slot(mesh_index);
+            if (alg::found(shell_filters_[k].slots(), local_slot)) {
+              local_slots.push_back(local_slot);
+            }
+          }
+        }
+        auto& device_slots = filter_slots.emplace_back(
+            Kokkos::view_alloc(exec, "DG patch LTS filter slots"),
+            local_slots.size());
+        const auto host_slots = Kokkos::create_mirror_view(device_slots);
+        for (size_t i = 0; i < local_slots.size(); ++i) {
+          host_slots(i) = local_slots[i];
+        }
+        Kokkos::deep_copy(exec, device_slots, host_slots);
+      }
+    }
     for (size_t face = 0; face < face_directions.size(); ++face) {
       const auto& slots =
           lts_faces_.empty() ? std::vector<size_t>{} : lts_faces_.slots()[face];
@@ -855,8 +881,11 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   std::ranges::set_union(dg_neighbor_patches, fd_neighbor_patches,
                          std::back_inserter(device_neighbor_patches_));
   // The remote patches among them get the data of the outboxes in messages
+  // (The faces with neighbors of other step ratios have their own, see
+  // `LtsFaces`)
   remote_outboxes_ = evolution::patches::RemoteOutboxes{
-      exec, patch, patch_elements_.elements(), patch_table};
+      exec, patch, patch_elements_.elements(), patch_table,
+      [](const std::string& name) { return not name.starts_with("dg_lts_"); }};
   remote_outboxes_.check_readers(device_neighbor_patches_);
 }
 
@@ -1453,6 +1482,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
+  lts_faces_.device_waited();
   if (not boundary_faces_.empty()) {
     // The host reads the data of the faces on external boundaries
     exec.fence("GhValenciaDivClean::dg_patch::host_read_faces");
@@ -1714,7 +1744,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::filter_corrections(
     const Kokkos::DefaultExecutionSpace& exec, const size_t face,
-    const Kokkos::View<double***, Kokkos::LayoutStride>& corrections) {
+    const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
+    const std::optional<size_t> lts_group) {
   const auto& meshes = patch_elements_.meshes();
   if (meshes.has_several_meshes()) {
     for (const auto& filter : several_meshes_filters_) {
@@ -1730,14 +1761,23 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::filter_corrections(
     }
   }
   for (size_t k = 0; k < shell_filters_.size(); ++k) {
-    if (shell_filters_[k].filters_faces(step_complete_)) {
-      shell_filters_[k].apply_on_face(
-          exec, face,
-          meshes.face_segment(
-              corrections, patch_elements_.face_directions()[face].dimension(),
-              shell_filter_meshes_[k]),
-          shell_filter_geometry(shell_filter_meshes_[k]));
+    if (not shell_filters_[k].filters_faces(step_complete_)) {
+      continue;
     }
+    // Only the faces of the group
+    Kokkos::View<const size_t*> slots{};
+    if (lts_group.has_value()) {
+      slots = lts_shell_filter_slots_[*lts_group][k];
+      if (slots.extent(0) == 0) {
+        continue;
+      }
+    }
+    shell_filters_[k].apply_on_face(
+        exec, face,
+        meshes.face_segment(corrections,
+                            patch_elements_.face_directions()[face].dimension(),
+                            shell_filter_meshes_[k]),
+        shell_filter_geometry(shell_filter_meshes_[k]), slots);
   }
 }
 
@@ -1777,6 +1817,8 @@ template <typename OrderedListOfPrimitiveRecoverySchemes>
 bool Patch<OrderedListOfPrimitiveRecoverySchemes>::receive_lts(
     const Kokkos::DefaultExecutionSpace& exec,
     const gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+    const gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+        remote_inbox,
     const TimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id) {
   if (lts_faces_.empty()) {
@@ -1784,8 +1826,9 @@ bool Patch<OrderedListOfPrimitiveRecoverySchemes>::receive_lts(
   }
   const Kokkos::Profiling::ScopedRegion region{
       "GhValenciaDivClean::dg_patch::Patch::receive_lts"};
-  return lts_faces_.receive(exec, inbox, lts_time_stepper(time_stepper),
-                            time_step_id, next_time_step_id);
+  return lts_faces_.receive(exec, inbox, remote_inbox,
+                            lts_time_stepper(time_stepper), time_step_id,
+                            next_time_step_id);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -1812,8 +1855,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
         exec, lts_stepper, time_step,
         [this, &exec](
             const size_t face,
-            const Kokkos::View<double***, Kokkos::LayoutStride>& corrections) {
-          filter_corrections(exec, face, corrections);
+            const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
+            const size_t group) {
+          filter_corrections(exec, face, corrections, group);
         },
         [this, &exec, &variables](
             const size_t face,

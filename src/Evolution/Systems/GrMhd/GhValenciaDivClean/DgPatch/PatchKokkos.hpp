@@ -275,21 +275,29 @@ class Patch {
 
   /// @{
   /// With local time stepping, the neighbor patches with other step ratios
-  /// (see `LtsFaces`), in increasing order, and the substep of the outboxes
-  /// for them that the last `prepare_send()` wrote
+  /// in the process (see `LtsFaces`), in increasing order, the substep of the
+  /// outboxes for them that the last `prepare_send()` wrote, and the data of
+  /// that substep for the remote ones
   std::vector<size_t> lts_neighbor_patches() const {
-    return lts_faces_.neighbor_patches();
+    return lts_faces_.device_neighbor_patches();
   }
   size_t lts_buffer() const { return lts_faces_.buffer(); }
+  std::vector<std::pair<size_t, evolution::patches::RemoteData>>
+  lts_remote_data() {
+    return lts_faces_.remote_data();
+  }
   /// @}
 
   /// Read the data of the neighbor patches with other step ratios that the
-  /// substep to `next_time_step_id` needs from the notices in the `inbox`
-  /// (see `LtsFaces::receive()`). Returns whether all of it was there. Call
-  /// after `prepare_send()` and before `update_variables()`.
+  /// substep to `next_time_step_id` needs from the notices in the `inbox` and
+  /// the messages of remote patches in the `remote_inbox` (see
+  /// `LtsFaces::receive()`). Returns whether all of it was there. Call after
+  /// `prepare_send()` and before `update_variables()`.
   bool receive_lts(
       const Kokkos::DefaultExecutionSpace& exec,
       gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+      gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+          remote_inbox,
       const TimeStepper& time_stepper, const TimeStepId& time_step_id,
       const TimeStepId& next_time_step_id);
 
@@ -462,10 +470,13 @@ class Patch {
   shell_filter_geometry(size_t mesh_index) const;
   // Filter the boundary corrections of the faces in the direction `face`, as
   // `ApplyBoundaryCorrections` does before lifting them (in substeps where
-  // the filters act on the faces)
+  // the filters act on the faces). With an `lts_group` (see
+  // `LtsFaces::groups()`), only those faces are needed, so the TensorYlm
+  // filters act only on them.
   void filter_corrections(
       const Kokkos::DefaultExecutionSpace& exec, size_t face,
-      const Kokkos::View<double***, Kokkos::LayoutStride>& corrections);
+      const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
+      std::optional<size_t> lts_group = std::nullopt);
   // Lift the boundary corrections of the faces in the direction `face`, with
   // the magnitude of the normal, into the `variables` (time derivatives or,
   // with local time stepping, variables)
@@ -508,6 +519,10 @@ class Patch {
   // corrections aren't part of the time derivative
   LtsFaces lts_faces_{};
   std::vector<Kokkos::View<size_t*>> lts_slots_{};
+  // For each group of `lts_faces_` (see `LtsFaces::groups()`), the slots of
+  // its elements among those of each of the `shell_filters_` (in their mesh's
+  // segment)
+  std::vector<std::vector<Kokkos::View<size_t*>>> lts_shell_filter_slots_{};
   // The data of the outboxes for remote patches
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   ValenciaDivClean::patches::FixingAndRecovery<

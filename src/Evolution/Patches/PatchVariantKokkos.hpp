@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include <cstddef>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -157,6 +159,15 @@ class PatchVariant {
     return visit([](const auto& patch) -> std::vector<size_t> {
       if constexpr (requires { patch.lts_neighbor_patches(); }) {
         return patch.lts_neighbor_patches();
+      } else {
+        return {};
+      }
+    });
+  }
+  std::vector<std::pair<size_t, RemoteData>> lts_remote_data() {
+    return visit([](auto& patch) -> std::vector<std::pair<size_t, RemoteData>> {
+      if constexpr (requires { patch.lts_remote_data(); }) {
+        return patch.lts_remote_data();
       } else {
         return {};
       }

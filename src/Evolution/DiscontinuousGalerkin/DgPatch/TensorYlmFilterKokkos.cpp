@@ -664,14 +664,17 @@ DeviceTensorYlmFilter::DeviceTensorYlmFilter(
 
 void DeviceTensorYlmFilter::apply(const Kokkos::DefaultExecutionSpace& exec,
                                   const View& data,
-                                  const std::optional<Geometry>& geometry) {
+                                  const std::optional<Geometry>& geometry,
+                                  const Kokkos::View<const size_t*>& slots) {
+  const Kokkos::View<const size_t*> filtered_slots =
+      slots.extent(0) > 0 ? slots : Kokkos::View<const size_t*>{slots_};
   const size_t number_of_points = number_of_radii_ * number_of_angles_;
   ASSERT(data.extent(0) == number_of_points and
              data.extent(1) == number_of_components_,
          "The data has " << data.extent(0) << " points and " << data.extent(1)
                          << " components instead of " << number_of_points
                          << " and " << number_of_components_);
-  const size_t number_of_slots = slots_.extent(0);
+  const size_t number_of_slots = filtered_slots.extent(0);
   const size_t components =
       std::max(number_of_components_, number_of_piece_components_);
   const size_t size = number_of_radii_ *
@@ -697,8 +700,8 @@ void DeviceTensorYlmFilter::apply(const Kokkos::DefaultExecutionSpace& exec,
   const Buffer modes =
       buffer(2, number_of_modal_points, number_of_piece_components_);
 
-  gather(exec, variables, data, slots_);
-  transform(exec, pieces, variables, to_pieces_, geometry, slots_,
+  gather(exec, variables, data, filtered_slots);
+  transform(exec, pieces, variables, to_pieces_, geometry, filtered_slots,
             volume_extents_, face_dimension_, upper_face_, true);
   to_modes_.apply(exec, modes, pieces);
   for (const auto& blocks : mode_blocks_) {
@@ -706,15 +709,15 @@ void DeviceTensorYlmFilter::apply(const Kokkos::DefaultExecutionSpace& exec,
   }
   from_modes_.apply(exec, pieces, modes);
   const Buffer filtered = buffer(2, number_of_points, number_of_components_);
-  transform(exec, filtered, pieces, from_pieces_, geometry, slots_,
+  transform(exec, filtered, pieces, from_pieces_, geometry, filtered_slots,
             volume_extents_, face_dimension_, upper_face_, false);
   if (radial_filter_.has_value()) {
     const Buffer radially_filtered =
         buffer(0, number_of_points, number_of_components_);
     radial_filter_->apply(exec, radially_filtered, filtered);
-    scatter(exec, data, radially_filtered, slots_);
+    scatter(exec, data, radially_filtered, filtered_slots);
   } else {
-    scatter(exec, data, filtered, slots_);
+    scatter(exec, data, filtered, filtered_slots);
   }
 }
 
@@ -746,13 +749,13 @@ void DeviceShellFilter::apply_in_volume(
   volume_->apply(exec, variables, geometry);
 }
 
-void DeviceShellFilter::apply_on_face(const Kokkos::DefaultExecutionSpace& exec,
-                                      const size_t face,
-                                      const View& corrections,
-                                      const std::optional<Geometry>& geometry) {
+void DeviceShellFilter::apply_on_face(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const View& corrections, const std::optional<Geometry>& geometry,
+    const Kokkos::View<const size_t*>& slots) {
   ASSERT(face < faces_.size(), "The filter doesn't act on the face " << face);
   if (faces_[face].has_value()) {
-    faces_[face]->apply(exec, corrections, geometry);
+    faces_[face]->apply(exec, corrections, geometry, slots);
   }
 }
 }  // namespace evolution::dg::dg_patch

@@ -292,7 +292,8 @@ size_t DeviceFaceExchange::write(const Kokkos::DefaultExecutionSpace& exec,
 }
 
 void DeviceFaceExchange::build_gathers(
-    const Kokkos::DefaultExecutionSpace& exec) {
+    const Kokkos::DefaultExecutionSpace& exec,
+    const std::vector<size_t>& neighbor_patches) {
   // The outboxes of the neighbor patches, as they are needed
   std::map<std::pair<size_t, std::string>, evolution::patches::DeviceOutbox>
       outboxes{};
@@ -314,7 +315,8 @@ void DeviceFaceExchange::build_gathers(
       groups{};
   for (size_t k = 0; k < number_of_faces_; ++k) {
     // Faces whose neighbors are in the patch are read from the batches
-    if (local_[k]) {
+    if (local_[k] or
+        not alg::found(neighbor_patches, exchanged_faces_[k].neighbor_patch)) {
       continue;
     }
     const auto key =
@@ -412,7 +414,8 @@ void DeviceFaceExchange::build_gathers(
     exec.fence("DeviceFaceExchange");
     gathers_.push_back(std::move(gather));
   }
-  gathers_built_ = true;
+  gathered_patches_.insert(gathered_patches_.end(), neighbor_patches.begin(),
+                           neighbor_patches.end());
 }
 
 void DeviceFaceExchange::gather(
@@ -456,8 +459,20 @@ void DeviceFaceExchange::gather(
               source(points(f, j), c, source_elements(j));
         });
   }
-  if (not gathers_built_) {
-    build_gathers(exec);
+  // The gathers of the neighbors whose data is read for the first time
+  std::vector<size_t> new_patches{};
+  if (only_noticed) {
+    for (const auto& [neighbor_patch, buffer] : notices) {
+      if (not alg::found(gathered_patches_, neighbor_patch)) {
+        new_patches.push_back(neighbor_patch);
+      }
+    }
+  } else if (gathered_patches_.empty()) {
+    new_patches = neighbor_patches_;
+    new_patches.push_back(patch_);
+  }
+  if (not new_patches.empty()) {
+    build_gathers(exec, new_patches);
   }
   for (const Gather& gather : gathers_) {
     if (gather.destination != destination) {

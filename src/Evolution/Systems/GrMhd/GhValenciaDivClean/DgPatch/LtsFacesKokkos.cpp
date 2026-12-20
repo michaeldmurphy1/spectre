@@ -21,6 +21,7 @@
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
@@ -120,7 +121,7 @@ LtsFaces::LtsFaces(
     const std::vector<size_t>& face_points,
     std::vector<Kokkos::View<const size_t*>> points_of_faces,
     const size_t number_of_buffers)
-    : face_points_(face_points) {
+    : patch_(patch), face_points_(face_points) {
   const size_t step_ratio = patch_table.step_ratio(patch);
   const auto other_ratio = [&](const size_t neighbor_patch) {
     return patch_table.step_ratio(neighbor_patch) != step_ratio;
@@ -165,14 +166,6 @@ LtsFaces::LtsFaces(
                "conforming with the same mesh on both sides, which local "
                "time stepping in patches doesn't support.");
     }
-    if (evolution::patches::is_remote(patch, face.neighbor_patch)) {
-      ERROR("The neighbor patch " << face.neighbor_patch << " of the patch "
-                                  << patch
-                                  << " has another step ratio and is remote "
-                                     "(in another process), which local "
-                                     "time stepping in patches doesn't "
-                                     "support yet.");
-    }
     exchanged_[k] = true;
     slots_[face.face].push_back(face.slot);
     auto& slots = neighbor_slots[face.neighbor_patch];
@@ -191,6 +184,8 @@ LtsFaces::LtsFaces(
     Neighbor& neighbor = neighbors_.emplace_back();
     neighbor.patch = neighbor_patch;
     neighbor.step_ratio = patch_table.step_ratio(neighbor_patch);
+    neighbor.first_group = batch;
+    neighbor.is_remote = evolution::patches::is_remote(patch, neighbor_patch);
     for (size_t face = 0; face < number_of_directions; ++face) {
       if (slots[face].empty()) {
         continue;
@@ -206,6 +201,7 @@ LtsFaces::LtsFaces(
       }
       ++batch;
       neighbor.faces.push_back(face);
+      neighbor.host_slots.push_back(slots[face]);
       neighbor.slots.push_back(to_device(exec, slots[face]));
       if (points_of_faces[face].extent(0) > 0) {
         const auto host_points = Kokkos::create_mirror_view_and_copy(
@@ -242,6 +238,15 @@ LtsFaces::LtsFaces(
       exchanged_,
       "dg_lts",
       number_of_buffers};
+  // The remote neighbors get the data of these outboxes in messages
+  remote_outboxes_ = evolution::patches::RemoteOutboxes{
+      exec,
+      patch,
+      elements.elements(),
+      patch_table,
+      [](const std::string& name) { return name.starts_with("dg_lts_"); },
+      number_of_buffers};
+  remote_outboxes_.check_readers(neighbor_patches());
   for (size_t face = 0; face < number_of_directions; ++face) {
     // Zero, so that the filters read valid values on the other faces
     filtered_.emplace_back(exec, face_points_[face], number_of_slots);
@@ -279,17 +284,46 @@ std::vector<size_t> LtsFaces::neighbor_patches() const {
   return result;
 }
 
+std::vector<std::pair<size_t, std::vector<size_t>>> LtsFaces::groups() const {
+  std::vector<std::pair<size_t, std::vector<size_t>>> result{};
+  for (const Neighbor& neighbor : neighbors_) {
+    for (size_t i = 0; i < neighbor.faces.size(); ++i) {
+      result.emplace_back(neighbor.faces[i], neighbor.host_slots[i]);
+    }
+  }
+  return result;
+}
+
 void LtsFaces::write(const Kokkos::DefaultExecutionSpace& exec,
                      const std::vector<ConstView>& batches) {
   if (empty()) {
     return;
   }
   buffer_ = exchange_.write(exec, batches);
+  remote_outboxes_.enqueue(exec, buffer_);
+}
+
+std::vector<size_t> LtsFaces::device_neighbor_patches() const {
+  std::vector<size_t> result{};
+  for (const Neighbor& neighbor : neighbors_) {
+    if (not neighbor.is_remote) {
+      result.push_back(neighbor.patch);
+    }
+  }
+  return result;
+}
+
+void LtsFaces::device_waited() {
+  for (Neighbor& neighbor : neighbors_) {
+    neighbor.host_data_in_flight.clear();
+  }
 }
 
 bool LtsFaces::receive(
     const Kokkos::DefaultExecutionSpace& exec,
     const gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+    const gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+        remote_inbox,
     const LtsTimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id) {
   bool received_all = true;
@@ -303,42 +337,135 @@ bool LtsFaces::receive(
     }
     while (time_stepper.neighbor_data_required(next_time_step_id,
                                                *neighbor.next_remote_id)) {
-      const auto messages = inbox->find(*neighbor.next_remote_id);
-      if (messages == inbox->end()) {
+      if (not(neighbor.is_remote
+                  ? receive_remote(exec, make_not_null(&neighbor), remote_inbox,
+                                   first_batch)
+                  : receive_local(exec, make_not_null(&neighbor), inbox,
+                                  first_batch))) {
         received_all = false;
         break;
-      }
-      const auto notice = std::ranges::find_if(
-          messages->second,
-          [&neighbor](const evolution::patches::Tags::LtsNotice& entry) {
-            return entry.patch == neighbor.patch;
-          });
-      if (notice == messages->second.end()) {
-        received_all = false;
-        break;
-      }
-      const size_t slot = neighbor.history.insert_remote(
-          messages->first, notice->integration_order);
-      forget_couplings(make_not_null(&neighbor), std::nullopt, slot);
-      if (slot >= neighbor.remote.size()) {
-        auto& batches = neighbor.remote.emplace_back();
-        for (size_t i = 0; i < neighbor.faces.size(); ++i) {
-          batches.emplace_back(exec, face_points_[neighbor.faces[i]],
-                               neighbor.slots[i].extent(0));
-        }
-      }
-      for (size_t i = 0; i < neighbor.faces.size(); ++i) {
-        exchange_.gather(exec, neighbor.remote[slot][i].view(), first_batch + i,
-                         {}, {{neighbor.patch, notice->buffer}}, true);
-      }
-      neighbor.next_remote_id = notice->next_time_step_id;
-      messages->second.erase(notice);
-      if (messages->second.empty()) {
-        inbox->erase(messages);
       }
     }
   }
   return received_all;
+}
+
+bool LtsFaces::receive_local(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<Neighbor*> neighbor,
+    const gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+    const size_t first_batch) {
+  const auto messages = inbox->find(*neighbor->next_remote_id);
+  if (messages == inbox->end()) {
+    return false;
+  }
+  const auto notice = std::ranges::find_if(
+      messages->second,
+      [&neighbor](const evolution::patches::Tags::LtsNotice& entry) {
+        return entry.patch == neighbor->patch;
+      });
+  if (notice == messages->second.end()) {
+    return false;
+  }
+  const size_t slot =
+      insert_remote(exec, neighbor, messages->first, notice->integration_order);
+  for (size_t i = 0; i < neighbor->faces.size(); ++i) {
+    exchange_.gather(exec, neighbor->remote[slot][i].view(), first_batch + i,
+                     {}, {{neighbor->patch, notice->buffer}}, true);
+  }
+  neighbor->next_remote_id = notice->next_time_step_id;
+  messages->second.erase(notice);
+  if (messages->second.empty()) {
+    inbox->erase(messages);
+  }
+  return true;
+}
+
+bool LtsFaces::receive_remote(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<Neighbor*> neighbor,
+    const gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
+        remote_inbox,
+    const size_t first_batch) {
+  const auto messages = remote_inbox->find(*neighbor->next_remote_id);
+  if (messages == remote_inbox->end()) {
+    return false;
+  }
+  const auto message = std::ranges::find_if(
+      messages->second,
+      [&neighbor](const evolution::patches::Tags::LtsRemoteData& entry) {
+        return entry.data.writer == neighbor->patch;
+      });
+  if (message == messages->second.end()) {
+    return false;
+  }
+  const size_t slot = insert_remote(exec, neighbor, messages->first,
+                                    message->integration_order);
+  // The first message has the layout of the data, from which the patch makes
+  // its copy of the neighbor's outboxes, as `receive_remote_data()` does
+  auto& remote_data = message->data;
+  if (remote_data.layout.has_value()) {
+    neighbor->remote_copy = Kokkos::View<double*>{
+        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                           "Copy of remote outboxes for LTS"),
+        remote_data.layout->size};
+    for (const auto& layout : remote_data.layout->outboxes) {
+      evolution::patches::DeviceOutbox outbox{
+          .buffers = {{neighbor->remote_copy, neighbor->remote_copy}},
+          .faces = {},
+          .points = {}};
+      for (const auto& face : layout.faces) {
+        outbox.faces.emplace(face.key, std::pair{face.offset, face.size});
+        if (face.points.has_value()) {
+          outbox.points.emplace(face.key, *face.points);
+        }
+      }
+      evolution::patches::set_remote_device_outbox(
+          patch_, neighbor->patch, layout.name, std::move(outbox));
+    }
+  }
+  if (neighbor->remote_copy.size() != remote_data.data.size()) {
+    ERROR("The patch " << patch_ << " got " << remote_data.data.size()
+                       << " values from the remote patch " << neighbor->patch
+                       << " instead of " << neighbor->remote_copy.size()
+                       << " (the first data after the patch was built has "
+                          "the layout)");
+  }
+  // Kept until the patch's next wait for the device, so that the copy can
+  // complete asynchronously
+  const auto& host_data =
+      neighbor->host_data_in_flight.emplace_back(std::move(remote_data.data));
+  Kokkos::deep_copy(
+      exec, neighbor->remote_copy,
+      Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>{
+          host_data.data(), host_data.size()});
+  for (size_t i = 0; i < neighbor->faces.size(); ++i) {
+    exchange_.gather(exec, neighbor->remote[slot][i].view(), first_batch + i,
+                     {}, {{neighbor->patch, 0}}, true);
+  }
+  neighbor->next_remote_id = message->next_time_step_id;
+  messages->second.erase(message);
+  if (messages->second.empty()) {
+    remote_inbox->erase(messages);
+  }
+  return true;
+}
+
+size_t LtsFaces::insert_remote(const Kokkos::DefaultExecutionSpace& exec,
+                               const gsl::not_null<Neighbor*> neighbor,
+                               const TimeStepId& time_step_id,
+                               const size_t integration_order) {
+  const size_t slot =
+      neighbor->history.insert_remote(time_step_id, integration_order);
+  forget_couplings(neighbor, std::nullopt, slot);
+  if (slot >= neighbor->remote.size()) {
+    auto& batches = neighbor->remote.emplace_back();
+    for (size_t i = 0; i < neighbor->faces.size(); ++i) {
+      batches.emplace_back(exec, face_points_[neighbor->faces[i]],
+                           neighbor->slots[i].extent(0));
+    }
+  }
+  return slot;
 }
 
 void LtsFaces::record(const Kokkos::DefaultExecutionSpace& exec,
@@ -422,7 +549,7 @@ size_t LtsFaces::coupling(const Kokkos::DefaultExecutionSpace& exec,
       evolution::dg::dg_patch::scatter_device_elements(
           exec, filtered_[face].view(), neighbor->corrections[i].view(),
           neighbor->slots[i]);
-      (*filter)(face, filtered_[face].view());
+      (*filter)(face, filtered_[face].view(), neighbor->first_group + i);
       evolution::dg::dg_patch::gather_device_elements(
           exec, neighbor->corrections[i].view(), filtered_[face].view(),
           neighbor->slots[i]);

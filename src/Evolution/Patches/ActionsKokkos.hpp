@@ -101,16 +101,29 @@ struct SendBoundaryData {
       }
     }
     // With local time stepping, the neighbor patches with other step ratios
+    // in the process, and the remote ones
     if constexpr (requires { patch.lts_neighbor_patches(); }) {
+      const size_t integration_order =
+          db::get<history_tag<DbTagsList>>(box).integration_order();
       for (const size_t neighbor : patch.lts_neighbor_patches()) {
         Parallel::receive_data<Tags::LtsDataInbox>(
             patch_proxy[static_cast<int>(neighbor)], time_step_id,
-            Tags::LtsNotice{
-                .patch = patch_index,
-                .buffer = patch.lts_buffer(),
-                .integration_order =
-                    db::get<history_tag<DbTagsList>>(box).integration_order(),
-                .next_time_step_id = next_time_step_id});
+            Tags::LtsNotice{.patch = patch_index,
+                            .buffer = patch.lts_buffer(),
+                            .integration_order = integration_order,
+                            .next_time_step_id = next_time_step_id});
+      }
+      auto lts_remote_data = db::mutate<PatchTag>(
+          [](const auto mutable_patch) {
+            return mutable_patch->lts_remote_data();
+          },
+          make_not_null(&box));
+      for (auto& [reader, data] : lts_remote_data) {
+        Parallel::receive_data<Tags::LtsRemoteDataInbox>(
+            patch_proxy[static_cast<int>(reader)], time_step_id,
+            Tags::LtsRemoteData{.data = std::move(data),
+                                .integration_order = integration_order,
+                                .next_time_step_id = next_time_step_id});
       }
     }
     auto remote_data = db::mutate<PatchTag>(
@@ -136,7 +149,7 @@ struct SendBoundaryData {
 template <typename PatchTag>
 struct ReceiveBoundaryData {
   using inbox_tags = tmpl::list<Tags::DeviceDataInbox, Tags::RemoteDataInbox,
-                                Tags::LtsDataInbox>;
+                                Tags::LtsDataInbox, Tags::LtsRemoteDataInbox>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -170,12 +183,14 @@ struct ReceiveBoundaryData {
                     patch.lts_neighbor_patches();
                   }) {
       auto& lts_inbox = tuples::get<Tags::LtsDataInbox>(inboxes);
+      auto& lts_remote_inbox = tuples::get<Tags::LtsRemoteDataInbox>(inboxes);
       const bool received_lts = db::mutate<PatchTag>(
           [&](const auto patch, const TimeStepper& time_stepper,
               const TimeStepId& next_time_step_id) {
-            return patch->receive_lts(Parallel::device_execution_space(),
-                                      make_not_null(&lts_inbox), time_stepper,
-                                      time_step_id, next_time_step_id);
+            return patch->receive_lts(
+                Parallel::device_execution_space(), make_not_null(&lts_inbox),
+                make_not_null(&lts_remote_inbox), time_stepper, time_step_id,
+                next_time_step_id);
           },
           make_not_null(&box), db::get<::Tags::TimeStepper<TimeStepper>>(box),
           db::get<::Tags::Next<::Tags::TimeStepId>>(box));

@@ -8,6 +8,7 @@ spectre_target_sources(
   AdamsCoefficients.cpp
   AdamsLts.cpp
   AdamsMoultonPc.cpp
+  BoundarySlotHistory.cpp
   ClassicalRungeKutta4.cpp
   DormandPrince5.cpp
   Heun2.cpp
@@ -34,6 +35,7 @@ spectre_target_headers(
   AdamsCoefficients.hpp
   AdamsLts.hpp
   AdamsMoultonPc.hpp
+  BoundarySlotHistory.hpp
   ClassicalRungeKutta4.hpp
   DormandPrince5.hpp
   Factory.hpp

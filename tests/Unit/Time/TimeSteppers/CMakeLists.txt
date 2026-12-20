@@ -6,6 +6,7 @@ set(TIME_STEPPERS_SOURCES
   TimeSteppers/Test_AdamsCoefficients.cpp
   TimeSteppers/Test_AdamsLts.cpp
   TimeSteppers/Test_AdamsMoultonPc.cpp
+  TimeSteppers/Test_BoundarySlotHistory.cpp
   TimeSteppers/Test_ClassicalRungeKutta4.cpp
   TimeSteppers/Test_DormandPrince5.cpp
   TimeSteppers/Test_Factory.cpp

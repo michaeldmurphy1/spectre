@@ -14,6 +14,7 @@
 #include "DataStructures/Index.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "Domain/Block.hpp"
+#include "Domain/CreateInitialElement.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/DomainHelpers.hpp"
 #include "Domain/Structure/Element.hpp"
@@ -581,6 +582,34 @@ void test_multi_mesh() {
                         "mesh"));
   CHECK(serialize_and_deserialize(table) == table);
   CHECK(table != single);
+  // Split into one element per DG patch, each patch has the mesh of its
+  // element
+  const evolution::patches::PatchTable<2> split{
+      domain.blocks(), refinement, patch_kind, std::nullopt, 1, 1,
+      nullptr,         true};
+  check_locations(split);
+  for (size_t patch = 0; patch < split.number_of_patches(); ++patch) {
+    if (split.method(patch) == Method::DiscontinuousGalerkin) {
+      REQUIRE(split.element_ids(patch).size() == 1);
+      CHECK_FALSE(split.has_several_meshes(patch));
+      CHECK(split.dg_mesh(patch) == patch_kind(domain::create_initial_element(
+                                                   split.element_ids(patch)[0],
+                                                   domain.blocks(), refinement))
+                                        .dg_mesh);
+    }
+  }
+  // Pieces of several meshes keep the step ratio of their kind
+  const auto halved_step_kind = [&](const Element<2>& element) {
+    Kind<2> kind = patch_kind(element);
+    kind.step_ratio = 2;
+    return kind;
+  };
+  const evolution::patches::PatchTable<2> halved_steps{
+      domain.blocks(), refinement, halved_step_kind, std::nullopt, 2, 1,
+      nullptr,         true};
+  for (size_t patch = 0; patch < halved_steps.number_of_patches(); ++patch) {
+    CHECK(halved_steps.step_ratio(patch) == 2);
+  }
   // A layout isn't supported yet
   CHECK_THROWS_WITH(
       (evolution::patches::PatchTable<2>{domain.blocks(), refinement,

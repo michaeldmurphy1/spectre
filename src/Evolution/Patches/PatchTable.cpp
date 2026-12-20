@@ -444,6 +444,12 @@ PatchTable<Dim>::PatchTable(
         for (const auto& id : patch_element_ids) {
           meshes.push_back(mesh_of(id));
         }
+      }
+      // The kind of the patch has the mesh of its first slot: a piece of a
+      // group of kinds may have elements of only one of them
+      Kind patch_kind = kind;
+      if (not meshes.empty()) {
+        patch_kind.dg_mesh = meshes.front();
         if (alg::all_of(meshes, [&meshes](const Mesh<Dim>& mesh) {
               return mesh == meshes.front();
             })) {
@@ -455,8 +461,7 @@ PatchTable<Dim>::PatchTable(
         locations_.emplace(patch_element_ids[slot], Location{patch, slot});
       }
       element_ids_.push_back(std::move(patch_element_ids));
-      kinds_.push_back(meshes.empty() ? kind
-                                      : Kind{kind.method, meshes.front()});
+      kinds_.push_back(std::move(patch_kind));
       partitions_.push_back(partition);
       slot_meshes_.push_back(std::move(meshes));
     }

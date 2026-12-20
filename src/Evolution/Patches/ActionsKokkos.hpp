@@ -100,6 +100,19 @@ struct SendBoundaryData {
             std::pair{patch_index, patch.device_data_buffer()});
       }
     }
+    // With local time stepping, the neighbor patches with other step ratios
+    if constexpr (requires { patch.lts_neighbor_patches(); }) {
+      for (const size_t neighbor : patch.lts_neighbor_patches()) {
+        Parallel::receive_data<Tags::LtsDataInbox>(
+            patch_proxy[static_cast<int>(neighbor)], time_step_id,
+            Tags::LtsNotice{
+                .patch = patch_index,
+                .buffer = patch.lts_buffer(),
+                .integration_order =
+                    db::get<history_tag<DbTagsList>>(box).integration_order(),
+                .next_time_step_id = next_time_step_id});
+      }
+    }
     auto remote_data = db::mutate<PatchTag>(
         [](const auto mutable_patch) { return mutable_patch->remote_data(); },
         make_not_null(&box));
@@ -122,7 +135,8 @@ struct SendBoundaryData {
  */
 template <typename PatchTag>
 struct ReceiveBoundaryData {
-  using inbox_tags = tmpl::list<Tags::DeviceDataInbox, Tags::RemoteDataInbox>;
+  using inbox_tags = tmpl::list<Tags::DeviceDataInbox, Tags::RemoteDataInbox,
+                                Tags::LtsDataInbox>;
 
   template <typename DbTagsList, typename... InboxTags, typename Metavariables,
             typename ActionList, typename ParallelComponent>
@@ -148,6 +162,26 @@ struct ReceiveBoundaryData {
     }
     if (not db::get<PatchTag>(box).received_all(notices)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+    }
+    // With local time stepping, the data of the neighbor patches with other
+    // step ratios that the substep needs, which may have arrived in earlier
+    // substeps
+    if constexpr (requires(typename PatchTag::type& patch) {
+                    patch.lts_neighbor_patches();
+                  }) {
+      auto& lts_inbox = tuples::get<Tags::LtsDataInbox>(inboxes);
+      const bool received_lts = db::mutate<PatchTag>(
+          [&](const auto patch, const TimeStepper& time_stepper,
+              const TimeStepId& next_time_step_id) {
+            return patch->receive_lts(Parallel::device_execution_space(),
+                                      make_not_null(&lts_inbox), time_stepper,
+                                      time_step_id, next_time_step_id);
+          },
+          make_not_null(&box), db::get<::Tags::TimeStepper<TimeStepper>>(box),
+          db::get<::Tags::Next<::Tags::TimeStepId>>(box));
+      if (not received_lts) {
+        return {Parallel::AlgorithmExecution::Retry, std::nullopt};
+      }
     }
     if (remote_messages != remote_inbox.end()) {
       for (RemoteData& data : remote_messages->second) {

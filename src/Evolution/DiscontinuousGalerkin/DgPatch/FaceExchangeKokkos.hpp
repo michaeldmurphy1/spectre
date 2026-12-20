@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,16 @@ namespace evolution::dg::dg_patch {
  * symmetric (the neighbors' exchanged faces are the patch's) and each patch
  * to wait for the device between reading the neighbors' outboxes and writing
  * its next outbox, as DG patches do in `prepare_send()`.
+ *
+ * An exchange may hold only some of the exchanged faces (those of the
+ * `included` faces), e.g. those with neighbors in patches with other step
+ * sizes (local time stepping), in outboxes with another `outbox_prefix`. Such
+ * neighbors read a substep's data only when they need it, after the patch
+ * may have written several more substeps, so its outboxes hold the data of
+ * `number_of_buffers` substeps (a ring, alternating between the two buffers
+ * of the outboxes, each holding half of the ring) instead of two, and
+ * `write()` returns the index in the ring. Both sides must use the same
+ * number of buffers.
  */
 class DeviceFaceExchange {
  public:
@@ -62,13 +73,19 @@ class DeviceFaceExchange {
   /// The exchange of the faces of the `patch` with the `elements`, whose
   /// packaged data has `number_of_components` components, with the `sources`
   /// and `destinations` of the data of each of the
-  /// `elements.exchanged_faces()` (batch, element). Publishes the patch's
-  /// outbox in the process.
-  DeviceFaceExchange(
-      const Kokkos::DefaultExecutionSpace& exec, size_t patch,
-      const DgPatchElements& elements, size_t number_of_components,
-      const std::vector<std::pair<size_t, size_t>>& sources,
-      const std::vector<std::pair<size_t, size_t>>& destinations);
+  /// `elements.exchanged_faces()` (batch, element). Only the exchanged faces
+  /// with `included` true are exchanged (all if `included` is empty), through
+  /// outboxes named with the `outbox_prefix` that hold the data of
+  /// `number_of_buffers` substeps (an even number, see the class description).
+  /// Publishes the patch's outbox in the process.
+  DeviceFaceExchange(const Kokkos::DefaultExecutionSpace& exec, size_t patch,
+                     const DgPatchElements& elements,
+                     size_t number_of_components,
+                     const std::vector<std::pair<size_t, size_t>>& sources,
+                     const std::vector<std::pair<size_t, size_t>>& destinations,
+                     const std::vector<bool>& included = {},
+                     std::string outbox_prefix = "dg",
+                     size_t number_of_buffers = 2);
 
   /// The other patches that read the faces of this patch, in increasing order
   const std::vector<size_t>& neighbor_patches() const {
@@ -87,10 +104,13 @@ class DeviceFaceExchange {
   /// from the buffers of the outboxes of the neighbor patches that the
   /// `notices` (neighbor patch and buffer) name, and for neighbors in the
   /// patch from the source `batches` (as in `write()`), enqueued on `exec`.
-  /// Entries of other faces are left unchanged.
+  /// Entries of other faces are left unchanged. With `only_noticed`, only the
+  /// faces of the neighbor patches in the `notices` are gathered (and none
+  /// in the patch); otherwise a missing notice is an error.
   void gather(const Kokkos::DefaultExecutionSpace& exec, const View& exterior,
               size_t destination, const std::vector<ConstView>& batches,
-              const std::vector<std::pair<size_t, size_t>>& notices);
+              const std::vector<std::pair<size_t, size_t>>& notices,
+              bool only_noticed = false);
 
  private:
   // The faces of one destination batch whose exterior data is in one
@@ -134,7 +154,18 @@ class DeviceFaceExchange {
       const Kokkos::DefaultExecutionSpace& exec,
       const std::vector<std::pair<size_t, size_t>>& sources);
 
+  // The outbox of the face with the neighbor's data and its key (see
+  // `neighbor_block()` in the .cpp)
+  std::pair<std::string, DirectionalId<3>> neighbor_block(size_t k) const;
+  // The buffer and the offset in it of the substep `ring_index` in the ring
+  // of outboxes whose two buffers are `buffers` (see the class description)
+  std::pair<Kokkos::View<double*>, size_t> ring_slot(
+      const std::array<Kokkos::View<double*>, 2>& buffers,
+      size_t ring_index) const;
+
   size_t patch_ = 0;
+  std::string outbox_prefix_ = "dg";
+  size_t number_of_buffers_ = 2;
   size_t next_buffer_ = 0;
   size_t last_buffer_ = 0;
   size_t number_of_faces_ = 0;

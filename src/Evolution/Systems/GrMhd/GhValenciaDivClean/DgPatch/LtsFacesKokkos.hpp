@@ -1,0 +1,243 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "DataStructures/PatchVariablesKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
+#include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/PatchTable.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
+#include "Time/TimeStepId.hpp"
+#include "Time/TimeSteppers/BoundarySlotHistory.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/Kokkos/KokkosCore.hpp"
+
+/// \cond
+class LtsTimeStepper;
+class TimeDelta;
+/// \endcond
+
+#ifdef SPECTRE_KOKKOS
+namespace grmhd::GhValenciaDivClean::dg_patch {
+/*!
+ * \brief The faces of a DG patch whose neighbors are in patches with other
+ * step sizes (local time stepping), and their boundary corrections.
+ *
+ * \details With local time stepping, the elements of a patch step at the slab
+ * size over the `step_ratio` of the patch (see
+ * `evolution::patches::PatchTable`). The faces between patches of different
+ * ratios get the conservative boundary corrections of local time stepping, as
+ * the mortars of elements on the host with `LtsMode::Conservative` do: their
+ * corrections aren't part of the time derivative, and after each update of
+ * the variables (and in dense output) the patch adds
+ * \f$\sum_k c_k C(L_k, R_k)\f$, where the couplings \f$C\f$ are the lifted
+ * boundary corrections of the patch's packaged data \f$L\f$ of a substep and
+ * the neighbor's \f$R\f$ of one of its substeps, and the coefficients \f$c\f$
+ * come from the time stepper (`LtsTimeStepper::add_boundary_delta` and
+ * `LtsTimeStepper::boundary_dense_output`, through
+ * `TimeSteppers::BoundarySlotHistory`).
+ *
+ * For each neighbor patch with another ratio, the patch keeps the history of
+ * the packaged data of the faces with it on both sides (and the magnitudes of
+ * the normals of its faces) in device memory, in compact batches of only
+ * those faces in each direction. The neighbors exchange the data through a
+ * `evolution::dg::dg_patch::DeviceFaceExchange` with outboxes that hold
+ * `number_of_buffers` substeps (see `receive()`), which gathers it into the
+ * compact batches. As `TimeSteppers::BoundaryHistory` does on the host, the
+ * patch keeps the coupling of each pair of the data in device memory once
+ * computed, so that each substep computes only the couplings of new data,
+ * and sums the weighted couplings in one kernel per direction.
+ *
+ * The patch's elements may have neighbors in patches of other ratios only on
+ * faces that are conforming and have the same mesh on both sides (no
+ * projection, h refinement, FD or non-conforming neighbors), in patches of
+ * the same process.
+ */
+class LtsFaces {
+ public:
+  using PackagedData = PatchVariables<packaged_data_tags>;
+  using Corrections = PatchVariables<subcell::evolved_tags_on_device>;
+  using View = Kokkos::View<double***, Kokkos::LayoutStride>;
+  using ConstView = Kokkos::View<const double***, Kokkos::LayoutStride>;
+  using MagnitudeView = Kokkos::View<const double**, Kokkos::LayoutStride>;
+  /// Filter the boundary corrections on the faces in the direction `face`
+  using Filter = std::function<void(size_t face, const View& corrections)>;
+  /// Lift the boundary corrections on the faces in the direction `face`,
+  /// with the magnitude of the normal, into the updated variables
+  using Lift = std::function<void(size_t face, const ConstView& corrections,
+                                  const MagnitudeView& magnitude_of_normal)>;
+
+  LtsFaces() = default;
+
+  /// The faces of the `patch` of the `patch_table` among the
+  /// `elements.exchanged_faces()` (whose data is in the batches
+  /// `exchange_batches`, see `DeviceFaceExchange`) whose neighbors are in
+  /// patches of other step ratios. `face_points` are the points of the faces
+  /// in each direction (padded with several meshes, when
+  /// `points_of_faces[face]` are the points of each element's face, else it
+  /// is empty). ERRORs for faces that aren't supported (see the class
+  /// description).
+  LtsFaces(const Kokkos::DefaultExecutionSpace& exec, size_t patch,
+           const evolution::patches::PatchTable<3>& patch_table,
+           const evolution::dg::dg_patch::DgPatchElements& elements,
+           const std::vector<std::pair<size_t, size_t>>& exchange_batches,
+           const std::vector<size_t>& face_points,
+           std::vector<Kokkos::View<const size_t*>> points_of_faces,
+           size_t number_of_buffers);
+
+  /// The number of substeps of the outboxes for local time stepping (an
+  /// upper bound of how many substeps a patch can write before a neighbor
+  /// with another step size reads them), the same for all patches of the
+  /// `patch_table`
+  static size_t number_of_buffers(
+      const evolution::patches::PatchTable<3>& patch_table);
+
+  /// Whether the patch has faces with neighbors of other step ratios
+  bool empty() const { return neighbors_.empty(); }
+
+  /// Whether each of the `DgPatchElements::exchanged_faces()` is one of the
+  /// faces with neighbors of other step ratios
+  const std::vector<bool>& exchanged() const { return exchanged_; }
+
+  /// The slots of the elements whose faces in each direction have neighbors
+  /// of other step ratios
+  const std::vector<std::vector<size_t>>& slots() const { return slots_; }
+
+  /// The neighbor patches with other step ratios, in increasing order
+  std::vector<size_t> neighbor_patches() const;
+
+  /// Write the packaged data of the faces into the next substep of the
+  /// outboxes, from the `batches` of the exchange. The patch notifies the
+  /// neighbors with `buffer()` after waiting for the device.
+  void write(const Kokkos::DefaultExecutionSpace& exec,
+             const std::vector<ConstView>& batches);
+  /// The substep of the outboxes that the last `write()` wrote
+  size_t buffer() const { return buffer_; }
+
+  /*!
+   * \brief Read the data of the neighbors that the time stepper needs before
+   * the patch takes the substep to `next_time_step_id`, as an element does
+   * for its mortars (`LtsTimeStepper::neighbor_data_required`), from the
+   * notices in the `inbox`, which are removed. Returns whether all of it was
+   * there.
+   *
+   * \details A neighbor's data of a substep is valid until its next substep,
+   * whose `TimeStepId` follows from its step ratio. The data is gathered
+   * from the neighbor's outboxes on `exec`, so the neighbor must not write
+   * the substep of its outbox again before the patch's next wait for the
+   * device: it can't, since it would need the patch's later data first, as
+   * long as the outboxes hold `number_of_buffers()` substeps.
+   */
+  bool receive(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+      const LtsTimeStepper& time_stepper, const TimeStepId& time_step_id,
+      const TimeStepId& next_time_step_id);
+
+  /// Record the patch's packaged data of the faces and the magnitudes of
+  /// their normals (in the batches of each direction) at the substep
+  /// `time_step_id` with the `integration_order` of its step
+  void record(const Kokkos::DefaultExecutionSpace& exec,
+              const TimeStepId& time_step_id, size_t integration_order,
+              const std::vector<PackagedData>& packaged_data,
+              const std::vector<MagnitudeView>& magnitudes_of_normals);
+
+  /// Add the boundary corrections of local time stepping for the step of
+  /// size `time_step` after the update of the variables, filtered with the
+  /// `filter` and lifted with the `lift`, as
+  /// `evolution::dg::Actions::ApplyLtsBoundaryCorrections` does
+  void add_boundary_delta(const Kokkos::DefaultExecutionSpace& exec,
+                          const LtsTimeStepper& time_stepper,
+                          const TimeDelta& time_step, const Filter& filter,
+                          const Lift& lift);
+
+  /// Add the boundary corrections of local time stepping to the dense output
+  /// at `time`, lifted with the `lift` (unfiltered, as on the host)
+  void add_dense_output(const Kokkos::DefaultExecutionSpace& exec,
+                        const LtsTimeStepper& time_stepper, double time,
+                        const Lift& lift);
+
+  /// Remove the entries of the histories that the time stepper no longer
+  /// needs, after the update and dense output of a substep
+  void clean(const LtsTimeStepper& time_stepper);
+
+ private:
+  // The couplings of the pairs of data of a neighbor in one direction, each
+  // the boundary corrections of the pair's faces, filtered or not (see
+  // `coupling()`), times the magnitude of the normal of the local data:
+  // indexed by face point, component, face and entry
+  using CouplingStorage = Kokkos::View<double****, Kokkos::LayoutLeft,
+                                       Kokkos::DefaultExecutionSpace>;
+
+  // A neighbor patch with another step ratio
+  struct Neighbor {
+    size_t patch = 0;
+    size_t step_ratio = 1;
+    // The directions (indices of the face directions) with faces with the
+    // neighbor, and for each the slots of their elements (the faces of the
+    // compact batches) and, with several meshes, their numbers of points
+    std::vector<size_t> faces{};
+    std::vector<Kokkos::View<size_t*>> slots{};
+    std::vector<Kokkos::View<size_t*>> points{};
+    TimeSteppers::BoundarySlotHistory history{};
+    // The data of the slots of the history, for each of the `faces`
+    std::vector<std::vector<PackagedData>> local{};
+    std::vector<std::vector<Kokkos::View<double**>>> local_magnitudes{};
+    std::vector<std::vector<PackagedData>> remote{};
+    // The couplings: for each of the `faces` their storage, and the entry of
+    // each pair of slots (local, remote), with the free entries
+    std::vector<CouplingStorage> couplings{};
+    std::map<std::pair<size_t, size_t>, size_t> coupling_entries{};
+    std::vector<size_t> free_entries{};
+    size_t number_of_entries = 0;
+    // Scratch data for each of the `faces`: the corrections of a coupling
+    // and the weighted sum of the couplings
+    std::vector<Corrections> corrections{};
+    std::vector<Corrections> sums{};
+    // The `TimeStepId` of the neighbor's next data (that of its next
+    // substep after the last data read), as `Tags::MortarNextTemporalId`
+    std::optional<TimeStepId> next_remote_id{};
+  };
+
+  // The entry of the coupling of the local data in `local_slot` with the
+  // remote data in `remote_slot`, computed (with the `filter` if given) if it
+  // isn't there yet. As on the host, a coupling first computed for dense
+  // output stays unfiltered.
+  size_t coupling(const Kokkos::DefaultExecutionSpace& exec,
+                  gsl::not_null<Neighbor*> neighbor, size_t local_slot,
+                  size_t remote_slot, const Filter* filter);
+  // Forget the couplings of the data that a new entry replaces in its slot
+  static void forget_couplings(gsl::not_null<Neighbor*> neighbor,
+                               std::optional<size_t> local_slot,
+                               std::optional<size_t> remote_slot);
+  void add_terms(const Kokkos::DefaultExecutionSpace& exec,
+                 gsl::not_null<Neighbor*> neighbor,
+                 const std::vector<TimeSteppers::BoundarySlotTerm>& terms,
+                 const Filter* filter, const Lift& lift);
+
+  std::vector<bool> exchanged_{};
+  std::vector<std::vector<size_t>> slots_{};
+  std::vector<size_t> face_points_{};
+  std::vector<Neighbor> neighbors_{};
+  evolution::dg::dg_patch::DeviceFaceExchange exchange_{};
+  size_t buffer_ = 0;
+  // Scratch data of the faces in each direction (all elements, zero but for
+  // the faces with neighbors of other ratios): the corrections of a coupling
+  // for the filters, the sums for the lift, and a magnitude of the normal of
+  // one
+  std::vector<Corrections> filtered_{};
+  std::vector<Corrections> sums_{};
+  std::vector<Kokkos::View<double**>> ones_{};
+};
+}  // namespace grmhd::GhValenciaDivClean::dg_patch
+#endif  // SPECTRE_KOKKOS

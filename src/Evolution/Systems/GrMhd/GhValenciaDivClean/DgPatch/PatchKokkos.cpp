@@ -772,15 +772,72 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       }
     }
   }
+  // With local time stepping, the faces with neighbors of other step ratios,
+  // which are exchanged separately and whose corrections aren't part of the
+  // time derivative
+  {
+    std::vector<size_t> face_points{};
+    std::vector<Kokkos::View<const size_t*>> points_of_faces{};
+    for (size_t face = 0; face < face_directions.size(); ++face) {
+      face_points.push_back(packaged_data_[face].number_of_grid_points());
+      points_of_faces.emplace_back(
+          meshes.has_several_meshes()
+              ? Kokkos::View<
+                    const size_t*>{meshes.device_tables().face_points
+                                       [face_directions[face].dimension()]}
+              : Kokkos::View<const size_t*>{});
+    }
+    lts_faces_ = LtsFaces{exec,
+                          patch,
+                          patch_table,
+                          patch_elements_,
+                          exchange_batches,
+                          face_points,
+                          std::move(points_of_faces),
+                          LtsFaces::number_of_buffers(patch_table)};
+    for (size_t face = 0; face < face_directions.size(); ++face) {
+      const auto& slots =
+          lts_faces_.empty() ? std::vector<size_t>{} : lts_faces_.slots()[face];
+      auto& device_slots = lts_slots_.emplace_back(
+          Kokkos::view_alloc(exec, "DG patch LTS faces"), slots.size());
+      const auto host_slots = Kokkos::create_mirror_view(device_slots);
+      for (size_t k = 0; k < slots.size(); ++k) {
+        host_slots(k) = slots[k];
+      }
+      Kokkos::deep_copy(exec, device_slots, host_slots);
+      if (not slots.empty()) {
+        // Their exterior data isn't gathered
+        const auto host_at_face_points = Kokkos::create_mirror(
+            Kokkos::HostSpace{}, boundary_terms_at_face_points_[face]);
+        Kokkos::deep_copy(exec, host_at_face_points,
+                          boundary_terms_at_face_points_[face]);
+        exec.fence("DG patch LTS faces");
+        for (const size_t slot : slots) {
+          host_at_face_points(slot) = false;
+        }
+        Kokkos::deep_copy(exec, boundary_terms_at_face_points_[face],
+                          host_at_face_points);
+      }
+      exec.fence("DG patch LTS faces");
+    }
+  }
   // Each side sends its data on the mortar and receives the neighbor's there,
   // so the sources are the destinations
+  std::vector<bool> exchanged_with_same_ratio(
+      patch_elements_.exchanged_faces().size(), true);
+  if (not lts_faces_.empty()) {
+    for (size_t k = 0; k < exchanged_with_same_ratio.size(); ++k) {
+      exchanged_with_same_ratio[k] = not lts_faces_.exchanged()[k];
+    }
+  }
   face_exchange_ = evolution::dg::dg_patch::DeviceFaceExchange{
       exec,
       patch,
       patch_elements_,
       Variables<packaged_data_tags>::number_of_independent_components,
       exchange_batches,
-      exchange_batches};
+      exchange_batches,
+      exchanged_with_same_ratio};
   // The patches that exchange data with this one in device memory: DG patches
   // (`face_exchange_` and `nonconforming_faces_`) and FD patches
   // (`fd_neighbor_faces_`)
@@ -986,6 +1043,21 @@ bool Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_output(
           exec, make_not_null(&dense_evolved_variables_), history, time_stepper,
           time)) {
     return false;
+  }
+  if (not lts_faces_.empty()) {
+    // As `evolution::dg::ApplyLtsDenseBoundaryCorrections`
+    const auto variables = dense_evolved_variables_.view();
+    lts_faces_.add_dense_output(
+        exec, lts_time_stepper(time_stepper), time,
+        [this, &exec, &variables](
+            const size_t face,
+            const Kokkos::View<const double***, Kokkos::LayoutStride>&
+                corrections,
+            const Kokkos::View<const double**, Kokkos::LayoutStride>&
+                magnitude_of_normal) {
+          lift_corrections(exec, face, variables, corrections,
+                           magnitude_of_normal);
+        });
   }
   deep_copy(exec, make_not_null(&dense_primitives_), primitives);
   dense_statuses_.reset(exec);
@@ -1353,6 +1425,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The faces that other patches read in device memory, complete after the
   // wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
+  // The faces with neighbors of other step ratios, in their own outboxes
+  lts_faces_.write(exec, exchange_batches());
   // The faces of non-conforming interfaces exchanged in device memory, in the
   // same buffer
   nonconforming_faces_.write(exec, exchange_batches(), device_data_buffer_);
@@ -1573,30 +1647,13 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     if (not boundary_faces_.empty()) {
       boundary_faces_.zero_corrections(exec, corrections_[face].view(), face);
     }
-    // As `ApplyBoundaryCorrections` filters the corrections before lifting
-    if (meshes.has_several_meshes()) {
-      for (const auto& filter : several_meshes_filters_) {
-        if (filter.filters_faces(step_complete_)) {
-          filter.apply_on_face(exec, face, corrections_[face].view());
-        }
-      }
-    } else {
-      for (auto& filter : filters_) {
-        if (filter.filters_faces(step_complete_)) {
-          filter.apply_on_face(exec, face, corrections_[face].view());
-        }
-      }
+    // The faces with neighbors of other step ratios get their corrections
+    // after the update (local time stepping)
+    if (lts_slots_[face].extent(0) > 0) {
+      evolution::dg::dg_patch::zero_device_elements(
+          exec, corrections_[face].view(), lts_slots_[face]);
     }
-    for (size_t k = 0; k < shell_filters_.size(); ++k) {
-      if (shell_filters_[k].filters_faces(step_complete_)) {
-        shell_filters_[k].apply_on_face(
-            exec, face,
-            meshes.face_segment(corrections_[face].view(),
-                                face_directions[face].dimension(),
-                                shell_filter_meshes_[k]),
-            shell_filter_geometry(shell_filter_meshes_[k]));
-      }
-    }
+    filter_corrections(exec, face, corrections_[face].view());
   }
   // The boundary conditions on external boundaries, from the data of the last
   // `prepare_send()`, into pinned memory that the device reads below. The
@@ -1627,20 +1684,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                                        [face_directions[face].dimension()]}
               : Kokkos::View<const size_t*>{});
     }
-    if (meshes.has_several_meshes()) {
-      ::dg::lift_flux_on_device(
-          exec, dt_variables.view(), 0, meshes.device_tables().extents,
-          meshes.device_tables().offsets, lift_factors_[face],
-          face_directions[face], corrections_[face].view(),
-          get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
-              normals_[face])));
-    } else {
-      ::dg::lift_flux_on_device(
-          exec, dt_variables.view(), 0, meshes.mesh(0), face_directions[face],
-          corrections_[face].view(),
-          get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
-              normals_[face])));
-    }
+    lift_corrections(
+        exec, face, dt_variables.view(), corrections_[face].view(),
+        get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
+            normals_[face])));
   }
   // The corrections of the boundary conditions at the points of the faces on
   // external boundaries
@@ -1648,6 +1695,97 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     boundary_faces_.add_dt_corrections(exec, dt_variables.view());
   }
   TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
+  if (not lts_faces_.empty()) {
+    // The data of the faces with neighbors of other step ratios, as an
+    // element records its mortar data with `LtsMode::Conservative`
+    std::vector<Kokkos::View<const double**, Kokkos::LayoutStride>>
+        magnitudes{};
+    magnitudes.reserve(normals_.size());
+    for (const auto& normals : normals_) {
+      magnitudes.emplace_back(
+          get(get<::Tags::PatchView<evolution::dg::Tags::MagnitudeOfNormal>>(
+              normals)));
+    }
+    lts_faces_.record(exec, time_step_id, history->integration_order(),
+                      packaged_data_, magnitudes);
+  }
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::filter_corrections(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& corrections) {
+  const auto& meshes = patch_elements_.meshes();
+  if (meshes.has_several_meshes()) {
+    for (const auto& filter : several_meshes_filters_) {
+      if (filter.filters_faces(step_complete_)) {
+        filter.apply_on_face(exec, face, corrections);
+      }
+    }
+  } else {
+    for (auto& filter : filters_) {
+      if (filter.filters_faces(step_complete_)) {
+        filter.apply_on_face(exec, face, corrections);
+      }
+    }
+  }
+  for (size_t k = 0; k < shell_filters_.size(); ++k) {
+    if (shell_filters_[k].filters_faces(step_complete_)) {
+      shell_filters_[k].apply_on_face(
+          exec, face,
+          meshes.face_segment(
+              corrections, patch_elements_.face_directions()[face].dimension(),
+              shell_filter_meshes_[k]),
+          shell_filter_geometry(shell_filter_meshes_[k]));
+    }
+  }
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::lift_corrections(
+    const Kokkos::DefaultExecutionSpace& exec, const size_t face,
+    const Kokkos::View<double***, Kokkos::LayoutStride>& variables,
+    const Kokkos::View<const double***, Kokkos::LayoutStride>& corrections,
+    const Kokkos::View<const double**, Kokkos::LayoutStride>&
+        magnitude_of_normal) const {
+  const auto& meshes = patch_elements_.meshes();
+  const auto& direction = patch_elements_.face_directions()[face];
+  if (meshes.has_several_meshes()) {
+    ::dg::lift_flux_on_device(
+        exec, variables, 0, meshes.device_tables().extents,
+        meshes.device_tables().offsets, lift_factors_[face], direction,
+        corrections, magnitude_of_normal);
+  } else {
+    ::dg::lift_flux_on_device(exec, variables, 0, meshes.mesh(0), direction,
+                              corrections, magnitude_of_normal);
+  }
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+const LtsTimeStepper&
+Patch<OrderedListOfPrimitiveRecoverySchemes>::lts_time_stepper(
+    const TimeStepper& time_stepper) {
+  const auto* const lts_time_stepper =
+      dynamic_cast<const LtsTimeStepper*>(&time_stepper);
+  if (lts_time_stepper == nullptr) {
+    ERROR("Local time stepping needs an LtsTimeStepper.");
+  }
+  return *lts_time_stepper;
+}
+
+template <typename OrderedListOfPrimitiveRecoverySchemes>
+bool Patch<OrderedListOfPrimitiveRecoverySchemes>::receive_lts(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+    const TimeStepper& time_stepper, const TimeStepId& time_step_id,
+    const TimeStepId& next_time_step_id) {
+  if (lts_faces_.empty()) {
+    return true;
+  }
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::Patch::receive_lts"};
+  return lts_faces_.receive(exec, inbox, lts_time_stepper(time_stepper),
+                            time_step_id, next_time_step_id);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -1664,6 +1802,30 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       exec, evolved_variables, make_not_null(&stepper_errors_), history,
       time_stepper, time_step_id, next_time_step_id, time_step, false,
       StepperErrorTolerances{});
+  if (not lts_faces_.empty()) {
+    // As `evolution::dg::Actions::ApplyLtsBoundaryCorrections` after the
+    // update, and `CleanMortarHistory`
+    region.emplace("GhValenciaDivClean::dg_patch::Patch::lts_corrections");
+    const LtsTimeStepper& lts_stepper = lts_time_stepper(time_stepper);
+    const auto variables = evolved_variables->view();
+    lts_faces_.add_boundary_delta(
+        exec, lts_stepper, time_step,
+        [this, &exec](
+            const size_t face,
+            const Kokkos::View<double***, Kokkos::LayoutStride>& corrections) {
+          filter_corrections(exec, face, corrections);
+        },
+        [this, &exec, &variables](
+            const size_t face,
+            const Kokkos::View<const double***, Kokkos::LayoutStride>&
+                corrections,
+            const Kokkos::View<const double**, Kokkos::LayoutStride>&
+                magnitude_of_normal) {
+          lift_corrections(exec, face, variables, corrections,
+                           magnitude_of_normal);
+        });
+    lts_faces_.clean(lts_stepper);
+  }
   // As `dg::Actions::SpectralFilter` after the update
   const bool step_complete = next_time_step_id.substep() == 0;
   if (patch_elements_.has_several_meshes()) {

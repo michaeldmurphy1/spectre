@@ -6,6 +6,7 @@ spectre_target_sources(
   PRIVATE
   BoundaryFacesKokkos.cpp
   FdNeighborFacesKokkos.cpp
+  LtsFacesKokkos.cpp
   PatchKokkos.cpp
   ShellFilterKokkos.cpp
   )
@@ -16,6 +17,7 @@ spectre_target_headers(
   HEADERS
   BoundaryFacesKokkos.hpp
   FdNeighborFacesKokkos.hpp
+  LtsFacesKokkos.hpp
   PatchKokkos.hpp
   ShellFilterKokkos.hpp
   )

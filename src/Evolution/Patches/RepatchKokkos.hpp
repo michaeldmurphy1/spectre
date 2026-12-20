@@ -27,6 +27,8 @@
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
 #include "Parallel/Printf/Printf.hpp"
+#include "Time/LtsMode.hpp"
+#include "Time/Tags/LtsMode.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
@@ -338,6 +340,14 @@ struct ReceiveTroubledElements {
           [](const gsl::not_null<bool*> change) { *change = false; },
           make_not_null(&box));
       return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    // Rebuilt patches would lose the histories of the boundary data of their
+    // faces with neighbors of other step ratios
+    if constexpr (db::tag_is_retrievable_v<::Tags::LtsMode,
+                                           db::DataBox<DbTagsList>>) {
+      if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
+        ERROR("Repatching doesn't support local time stepping.");
+      }
     }
     auto& inbox = tuples::get<Tags::TroubledElementsInbox<Dim>>(inboxes);
     const auto messages = inbox.find(db::get<Tags::NumberOfRepatches>(box));

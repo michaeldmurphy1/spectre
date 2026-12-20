@@ -36,6 +36,7 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/BoundaryFacesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/FdNeighborFacesKokkos.hpp"
+#include "Evolution/Systems/GrMhd/GhValenciaDivClean/DgPatch/LtsFacesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/FiniteDifference/Reconstructor.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ElementVariablesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ObservablesKokkos.hpp"
@@ -272,6 +273,26 @@ class Patch {
   size_t device_data_buffer() const { return device_data_buffer_; }
   /// @}
 
+  /// @{
+  /// With local time stepping, the neighbor patches with other step ratios
+  /// (see `LtsFaces`), in increasing order, and the substep of the outboxes
+  /// for them that the last `prepare_send()` wrote
+  std::vector<size_t> lts_neighbor_patches() const {
+    return lts_faces_.neighbor_patches();
+  }
+  size_t lts_buffer() const { return lts_faces_.buffer(); }
+  /// @}
+
+  /// Read the data of the neighbor patches with other step ratios that the
+  /// substep to `next_time_step_id` needs from the notices in the `inbox`
+  /// (see `LtsFaces::receive()`). Returns whether all of it was there. Call
+  /// after `prepare_send()` and before `update_variables()`.
+  bool receive_lts(
+      const Kokkos::DefaultExecutionSpace& exec,
+      gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
+      const TimeStepper& time_stepper, const TimeStepId& time_step_id,
+      const TimeStepId& next_time_step_id);
+
   /// The data of the outboxes of the last `prepare_send()` for the remote
   /// patches that read them (see `evolution::patches::RemoteOutboxes`)
   std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
@@ -439,6 +460,24 @@ class Patch {
   // the elements of the mesh `mesh_index`
   std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
   shell_filter_geometry(size_t mesh_index) const;
+  // Filter the boundary corrections of the faces in the direction `face`, as
+  // `ApplyBoundaryCorrections` does before lifting them (in substeps where
+  // the filters act on the faces)
+  void filter_corrections(
+      const Kokkos::DefaultExecutionSpace& exec, size_t face,
+      const Kokkos::View<double***, Kokkos::LayoutStride>& corrections);
+  // Lift the boundary corrections of the faces in the direction `face`, with
+  // the magnitude of the normal, into the `variables` (time derivatives or,
+  // with local time stepping, variables)
+  void lift_corrections(
+      const Kokkos::DefaultExecutionSpace& exec, size_t face,
+      const Kokkos::View<double***, Kokkos::LayoutStride>& variables,
+      const Kokkos::View<const double***, Kokkos::LayoutStride>& corrections,
+      const Kokkos::View<const double**, Kokkos::LayoutStride>&
+          magnitude_of_normal) const;
+  // The time stepper as an `LtsTimeStepper` (an ERROR if it isn't one)
+  static const LtsTimeStepper& lts_time_stepper(
+      const TimeStepper& time_stepper);
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   // The faces with FD and non-conforming neighbors
@@ -464,6 +503,11 @@ class Patch {
   size_t device_data_buffer_ = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
   std::vector<size_t> device_neighbor_patches_{};
+  // With local time stepping, the faces with neighbors of other step ratios,
+  // and for each face direction the slots of their elements, whose
+  // corrections aren't part of the time derivative
+  LtsFaces lts_faces_{};
+  std::vector<Kokkos::View<size_t*>> lts_slots_{};
   // The data of the outboxes for remote patches
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   ValenciaDivClean::patches::FixingAndRecovery<

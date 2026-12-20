@@ -151,6 +151,39 @@ class PatchVariant {
     return visit(
         [](auto& patch) -> decltype(auto) { return patch.remote_data(); });
   }
+  /// With local time stepping, the patches whose step ratios differ from the
+  /// patch's (none for patches without `lts_neighbor_patches()`)
+  std::vector<size_t> lts_neighbor_patches() const {
+    return visit([](const auto& patch) -> std::vector<size_t> {
+      if constexpr (requires { patch.lts_neighbor_patches(); }) {
+        return patch.lts_neighbor_patches();
+      } else {
+        return {};
+      }
+    });
+  }
+  size_t lts_buffer() const {
+    return visit([](const auto& patch) -> size_t {
+      if constexpr (requires { patch.lts_buffer(); }) {
+        return patch.lts_buffer();
+      } else {
+        return 0;
+      }
+    });
+  }
+  /// Returns true for patches without `receive_lts()`
+  template <typename... Args>
+  bool receive_lts(Args&&... args) {
+    return visit([&](auto& patch) -> bool {
+      if constexpr (requires {
+                      patch.receive_lts(std::forward<Args>(args)...);
+                    }) {
+        return patch.receive_lts(std::forward<Args>(args)...);
+      } else {
+        return true;
+      }
+    });
+  }
   template <typename... Args>
   decltype(auto) save_initial_values(Args&&... args) {
     return visit([&](auto& patch) -> decltype(auto) {

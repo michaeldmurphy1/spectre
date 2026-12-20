@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 
 #include "DataStructures/DataBox/Tag.hpp"
@@ -92,6 +93,21 @@ struct TreatAllPatchesAsRemote {
       "For testing the exchange between processes in one process."};
   using group = PatchesGroup;
 };
+/// \ingroup OptionTagsGroup
+/// The ratio of the slab size to the step size of the elements of each block
+/// with local time stepping (see `evolution::patches::PatchTable`)
+struct StepRatios {
+  using type =
+      Options::Auto<std::map<std::string, size_t>, Options::AutoLabel::None>;
+  static constexpr Options::String help{
+      "With local time stepping (LocalTimeStepping: Conservative), the ratio "
+      "of the slab size to the step size of the elements of each block or "
+      "block group, a power of 2 (1 for the blocks not listed). Patches hold "
+      "elements of one ratio and step at the slab size over it. 'None' for "
+      "global time stepping."};
+  using group = PatchesGroup;
+};
+
 }  // namespace evolution::patches::OptionTags
 
 namespace evolution::patches::Tags {

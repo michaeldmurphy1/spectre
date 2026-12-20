@@ -13,8 +13,6 @@
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Framework/ActionTesting.hpp"
 #include "NumericalAlgorithms/FiniteDifference/DerivativeOrder.hpp"
-#include "Time/LtsMode.hpp"
-#include "Time/Tags/LtsMode.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace {
@@ -52,7 +50,6 @@ evolution::dg::subcell::SubcellOptions subcell_options(
 
 // Checks the options with the `subcell_points_coefficients` in the cache
 void check(const evolution::dg::subcell::SubcellOptions& options,
-           const LtsMode lts_mode,
            const std::array<int, 3>& subcell_points_coefficients =
                evolution::dg::auto_number_of_subcell_points_coefficients) {
   using component = Component<Metavariables>;
@@ -61,33 +58,30 @@ void check(const evolution::dg::subcell::SubcellOptions& options,
   ActionTesting::emplace_array_component<component>(
       make_not_null(&runner), ActionTesting::NodeId{0},
       ActionTesting::LocalCoreId{0}, 0);
-  const auto box = db::create<db::AddSimpleTags<
-      evolution::dg::subcell::Tags::SubcellOptions<3>, ::Tags::LtsMode>>(
-      options, lts_mode);
+  const auto box = db::create<
+      db::AddSimpleTags<evolution::dg::subcell::Tags::SubcellOptions<3>>>(
+      options);
   evolution::dg::subcell::patches::check_options(
       box, ActionTesting::cache<component>(runner, 0));
 }
 
 void test_check_options() {
   const auto valid = subcell_options(true, ::fd::DerivativeOrder::Two);
-  check(valid, LtsMode::Off);
+  check(valid);
 
   CHECK_THROWS_WITH(
-      check(subcell_options(false, ::fd::DerivativeOrder::Two), LtsMode::Off),
+      check(subcell_options(false, ::fd::DerivativeOrder::Two)),
       Catch::Matchers::ContainsSubstring("Patches need AlwaysUseSubcells."));
   CHECK_THROWS_WITH(
-      check(subcell_options(true, ::fd::DerivativeOrder::Four), LtsMode::Off),
+      check(subcell_options(true, ::fd::DerivativeOrder::Four)),
       Catch::Matchers::ContainsSubstring(
           "Patches only support FiniteDifferenceDerivativeOrder: 2, but "
           "got 4"));
   CHECK_THROWS_WITH(
-      check(valid, LtsMode::Off, std::array<int, 3>{{0, 3, -2}}),
+      check(valid, std::array<int, 3>{{0, 3, -2}}),
       Catch::Matchers::ContainsSubstring(
           "Patches only support the default NumberOfSubcellPoints") and
           Catch::Matchers::ContainsSubstring("(0,3,-2)"));
-  CHECK_THROWS_WITH(check(valid, LtsMode::Conservative),
-                    Catch::Matchers::ContainsSubstring(
-                        "Patches don't support local time stepping"));
 }
 }  // namespace
 

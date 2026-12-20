@@ -1043,7 +1043,9 @@ struct GhValenciaDivCleanTemplateBase<
       evolution::patches::Actions::ReceiveBoundaryData<patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<patch_tag>,
       evolution::patches::Actions::RunEventsAndDenseTriggers<patch_tag>,
-      evolution::patches::Actions::UpdateVariables<patch_tag>>;
+      evolution::patches::Actions::UpdateVariables<patch_tag>,
+      evolution::patches::Actions::ChangeTimeStepperOrder<patch_tag>,
+      evolution::patches::Actions::CleanHistory<patch_tag>>;
   using patch_component = evolution::patches::PatchElementArray<
       derived_metavars,
       tmpl::flatten<tmpl::list<

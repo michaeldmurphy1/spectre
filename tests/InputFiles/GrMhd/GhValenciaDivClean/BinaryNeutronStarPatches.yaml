@@ -28,6 +28,8 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
 
 PhaseChangeAndTriggers:
   - Trigger:
@@ -563,5 +565,6 @@ Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
+  StepRatios: None
   ObserveOnDevice: true
   TreatAllPatchesAsRemote: false

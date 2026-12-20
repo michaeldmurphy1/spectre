@@ -398,7 +398,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       exec, evolved_variables, make_not_null(&stepper_errors_), history,
       time_stepper, time_step_id, next_time_step_id, time_step, false,
       StepperErrorTolerances{});
-  history->clean(time_stepper);
 
   // Fix the conserved variables, recover the primitive variables, fix them to
   // the atmosphere and recompute the conserved variables

@@ -29,8 +29,6 @@ HostComparison:
       Events:
     Evolution:
       LtsStepChoosers:
-      VariableOrderAlgorithm:
-        GoalOrder: 3
   Reductions:
   - Subfile: Norms.dat
   - Subfile: DenseNorms.dat
@@ -55,6 +53,8 @@ Evolution:
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
 
 PhaseChangeAndTriggers:
 
@@ -318,6 +318,7 @@ Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
+  StepRatios: None
   ObserveOnDevice: false
   TreatAllPatchesAsRemote: true
 

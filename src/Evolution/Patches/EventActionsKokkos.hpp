@@ -43,12 +43,13 @@
 #include "ParallelAlgorithms/Interpolation/PointInfoTag.hpp"
 #include "Time/ChangeSlabSize/Event.hpp"
 #include "Time/EvolutionOrdering.hpp"
-#include "Time/LtsMode.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
+#include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
+#include "Time/TimeStepRequest.hpp"
 #include "Time/TimeStepRequestProcessor.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -354,13 +355,29 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
   }
   const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(*box);
   TimeStepRequestProcessor step_requests(time_step_id.time_runs_forward());
-  // The step choosers (e.g. `Cfl`) may use the variables. Patches step
-  // globally.
+  // The step choosers (e.g. `Cfl`) may use the variables. The elements of the
+  // patch step at the slab size over the step ratio of the patch (1 with
+  // global time stepping), so the slab size they request is that many of the
+  // steps the step choosers request, as the host's
+  // `evolution::dg::StepChoosers::FixedLtsRatio` requests it for elements
+  // with a fixed ratio. The time limits (`end`) stay.
+  const TimeDelta& time_step = db::get<::Tags::TimeStep>(*box);
+  const auto step_ratio =
+      static_cast<double>(abs(time_step).fraction().denominator());
   for_each_element_box<PatchTag>(
       box, cache, ElementVariables::State,
       [&](const auto& /*element_id*/, const auto& element_box) {
-        event.request_step_sizes(make_not_null(&step_requests), time_step_id,
-                                 LtsMode::Off, element_box);
+        for (const auto& step_chooser : event.step_choosers()) {
+          TimeStepRequest request =
+              step_chooser->desired_step(time_step.value(), element_box);
+          for (auto* const size :
+               {&request.size_goal, &request.size, &request.size_hard_limit}) {
+            if (size->has_value()) {
+              **size *= step_ratio;
+            }
+          }
+          step_requests.process(request);
+        }
       });
   event.template send_requests<ParallelComponent>(
       box, cache, array_index, event.slab_to_change(time_step_id),
@@ -498,7 +515,12 @@ struct RunEventsAndTriggers {
       const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
       Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
-    if (db::get<::Tags::TimeStepId>(box).substep() != 0) {
+    // As on the host, the events at slabs run at slab boundaries, which with
+    // local time stepping aren't at every step
+    if (const auto& time_step_id = db::get<::Tags::TimeStepId>(box);
+        time_step_id.substep() != 0 or
+        (WhenToCheck == Triggers::WhenToCheck::AtSlabs and
+         not time_step_id.is_at_slab_boundary())) {
       return {Parallel::AlgorithmExecution::Continue, std::nullopt};
     }
     const Kokkos::Profiling::ScopedRegion region{

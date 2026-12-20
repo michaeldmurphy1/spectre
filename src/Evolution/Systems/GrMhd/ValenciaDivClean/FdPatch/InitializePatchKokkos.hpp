@@ -48,6 +48,7 @@
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
+#include "Time/LtsMode.hpp"
 #include "Time/Tags/DeviceHistoryEvolvedVariablesKokkos.hpp"
 #include "Time/Tags/LtsMode.hpp"
 #include "Time/Tags/StepperErrorEstimatesEnabled.hpp"
@@ -81,6 +82,12 @@ fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
     const db::DataBox<DbTagsList>& box,
     const Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
   evolution::dg::subcell::patches::check_options(box, cache);
+  if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
+    ERROR(
+        "ValenciaDivClean FD patches don't support local time stepping, but "
+        "LtsMode is "
+        << db::get<::Tags::LtsMode>(box));
+  }
   const auto patch = static_cast<size_t>(array_index);
   const Domain<3>& domain = db::get<domain::Tags::Domain<3>>(box);
   const auto& patch_table =

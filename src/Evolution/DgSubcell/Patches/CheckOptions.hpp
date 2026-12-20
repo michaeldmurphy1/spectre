@@ -8,8 +8,6 @@
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "NumericalAlgorithms/FiniteDifference/DerivativeOrder.hpp"
 #include "Parallel/GlobalCache.hpp"
-#include "Time/LtsMode.hpp"
-#include "Time/Tags/LtsMode.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 
 namespace evolution::dg::subcell::patches {
@@ -27,8 +25,10 @@ namespace evolution::dg::subcell::patches {
  *   moved between patches);
  * - FD derivative order 2, since the FD time derivatives on the device
  *   compute only second-order FD derivatives of the fluxes (no high-order
- *   flux corrections);
- * - global time stepping, since a patch steps all its elements together.
+ *   flux corrections).
+ *
+ * (See `evolution::patches::check_local_time_stepping` for the time
+ * stepping.)
  *
  * (Executables with patches have no `EventsAndTriggersAtCheckpoints` and
  * `EventsRunAtCleanup`, and the actions that run the other events check which
@@ -37,8 +37,7 @@ namespace evolution::dg::subcell::patches {
  * `evolution::patches::Actions::RunEventsAndDenseTriggers`.)
  *
  * The `box` is that of a patch, with the
- * `evolution::dg::subcell::Tags::SubcellOptions<3>` and the
- * `::Tags::LtsMode`. The `cache` holds the
+ * `evolution::dg::subcell::Tags::SubcellOptions<3>`. The `cache` holds the
  * `evolution::dg::Tags::NumberOfSubcellPointsCoefficients`.
  */
 template <typename DbTagsList, typename Metavariables>
@@ -63,10 +62,6 @@ void check_options(const db::DataBox<DbTagsList>& box,
       ::fd::DerivativeOrder::Two) {
     ERROR("Patches only support FiniteDifferenceDerivativeOrder: 2, but got "
           << subcell_options.finite_difference_derivative_order());
-  }
-  if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
-    ERROR("Patches don't support local time stepping, but LtsMode is "
-          << db::get<::Tags::LtsMode>(box));
   }
 }
 }  // namespace evolution::dg::subcell::patches

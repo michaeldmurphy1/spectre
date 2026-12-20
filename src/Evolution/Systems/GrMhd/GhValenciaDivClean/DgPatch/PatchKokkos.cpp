@@ -1664,7 +1664,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       exec, evolved_variables, make_not_null(&stepper_errors_), history,
       time_stepper, time_step_id, next_time_step_id, time_step, false,
       StepperErrorTolerances{});
-  history->clean(time_stepper);
   // As `dg::Actions::SpectralFilter` after the update
   const bool step_complete = next_time_step_id.substep() == 0;
   if (patch_elements_.has_several_meshes()) {

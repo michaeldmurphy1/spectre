@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <utility>
@@ -10,6 +12,7 @@
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "DataStructures/TaggedVariant.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/PatchState.hpp"
@@ -17,12 +20,17 @@
 #include "Parallel/AlgorithmExecution.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
+#include "Time/StepperErrorEstimate.hpp"
+#include "Time/StepperErrorTolerances.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
+#include "Time/Tags/VariableOrderAlgorithm.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
+#include "Time/VariableOrderAlgorithm.hpp"
+#include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/TMPL.hpp"
@@ -221,6 +229,84 @@ struct UpdateVariables {
                                   state_and_history..., time_stepper,
                                   time_step_id, next_time_step_id, time_step);
         });
+    return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+  }
+};
+
+/*!
+ * \brief Change the integration order of the time stepper history of the
+ * patch with a variable-order time stepper, as `::ChangeTimeStepperOrder` does
+ * for an element, after `UpdateVariables` and before `CleanHistory`.
+ *
+ * \details Only the `VariableOrderAlgorithm`s that don't need error estimates
+ * (`GoalOrder`) are supported, since the patches don't estimate errors.
+ */
+template <typename PatchTag>
+struct ChangeTimeStepperOrder {
+  using const_global_cache_tags = tmpl::list<::Tags::VariableOrderAlgorithm>;
+
+  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
+            typename ActionList, typename ParallelComponent>
+  static Parallel::iterable_action_return_t apply(
+      db::DataBox<DbTagsList>& box,
+      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
+      const Parallel::GlobalCache<Metavariables>& /*cache*/,
+      const int /*array_index*/, ActionList /*meta*/,
+      const ParallelComponent* const /*meta*/) {
+    if (db::get<::Tags::Next<::Tags::TimeStepId>>(box).substep() != 0) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    const auto order_variant =
+        db::get<::Tags::TimeStepper<TimeStepper>>(box).order();
+    const auto* const stepper_order =
+        variants::get_if<TimeSteppers::Tags::VariableOrder>(&order_variant);
+    if (stepper_order == nullptr) {
+      return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+    }
+    const auto& order_algorithm = db::get<::Tags::VariableOrderAlgorithm>(box);
+    if (order_algorithm.required_estimates() !=
+        StepperErrorTolerances::Estimates::None) {
+      ERROR(
+          "Patches support only the VariableOrderAlgorithms that don't need "
+          "error estimates (GoalOrder).");
+    }
+    db::mutate<history_tag<DbTagsList>>(
+        [&](const auto history) {
+          // `choose_order` takes the histories of variables tags; the
+          // bookkeeping of the device history is a `History<double>`
+          struct Bookkeeping {
+            using type = double;
+          };
+          const std::array<std::optional<StepperErrorEstimate>, 2> no_errors{};
+          history->integration_order(
+              std::clamp(order_algorithm.template choose_order<Bookkeeping>(
+                             history->bookkeeping(), no_errors),
+                         stepper_order->minimum, stepper_order->maximum));
+        },
+        make_not_null(&box));
+    return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+  }
+};
+
+/// \brief Remove the entries of the time stepper history of the patch that
+/// the time stepper no longer needs, as `::CleanHistory` does for an element,
+/// after `UpdateVariables` (and `ChangeTimeStepperOrder`, since the new order
+/// decides which entries are kept).
+template <typename PatchTag>
+struct CleanHistory {
+  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
+            typename ActionList, typename ParallelComponent>
+  static Parallel::iterable_action_return_t apply(
+      db::DataBox<DbTagsList>& box,
+      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
+      const Parallel::GlobalCache<Metavariables>& /*cache*/,
+      const int /*array_index*/, ActionList /*meta*/,
+      const ParallelComponent* const /*meta*/) {
+    db::mutate<history_tag<DbTagsList>>(
+        [](const auto history, const TimeStepper& time_stepper) {
+          history->clean(time_stepper);
+        },
+        make_not_null(&box), db::get<::Tags::TimeStepper<TimeStepper>>(box));
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };

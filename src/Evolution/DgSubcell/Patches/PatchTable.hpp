@@ -6,9 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -63,6 +65,10 @@ namespace evolution::dg::subcell::patches {
  * Without a maximum number of elements per patch, the elements of each kind
  * in a partition form patches of about equal cost, about
  * `patches_per_partition` per partition (see `evolution::patches::PatchTable`).
+ *
+ * With local time stepping, `block_step_ratios` are the ratios of the slab size
+ * to the step size of the elements of each block (the `step_ratio` of their
+ * kind); empty for 1 everywhere.
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -76,7 +82,8 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries = {},
     const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
-    size_t number_of_partitions = 1, size_t patches_per_partition = 1);
+    size_t number_of_partitions = 1, size_t patches_per_partition = 1,
+    const std::vector<size_t>& block_step_ratios = {});
 
 /// The patches per partition (a GPU) without a maximum number of elements per
 /// patch (see `patch_table()`): 4, with which the work of the patches on the
@@ -84,6 +91,16 @@ evolution::patches::PatchTable<Dim> patch_table(
 /// on a GH200), or the value of the environment variable
 /// `SPECTRE_PATCHES_PER_PARTITION` (for experiments)
 size_t automatic_patches_per_partition();
+
+/// The ratio of the slab size to the step size of the elements of each block
+/// from the `evolution::patches::OptionTags::StepRatios` (by block or block
+/// group name; 1 for the blocks not listed), empty without them. ERRORs for
+/// ratios that aren't powers of 2 and for blocks listed more than once.
+std::vector<size_t> block_step_ratios(
+    const std::optional<std::map<std::string, size_t>>& step_ratios,
+    const std::vector<std::string>& block_names,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>&
+        block_groups);
 
 /*!
  * \brief The patch table of `initial_table` (a table of `patch_table()`, with
@@ -129,7 +146,8 @@ struct PatchTable : db::SimpleTag {
                  evolution::dg::OptionTags::Quadrature,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
                  evolution::patches::OptionTags::MaxElementsPerDgPatch,
-                 evolution::patches::OptionTags::Partitions>;
+                 evolution::patches::OptionTags::Partitions,
+                 evolution::patches::OptionTags::StepRatios>;
 
   static constexpr bool pass_metavariables = true;
   template <typename Metavariables>
@@ -140,7 +158,8 @@ struct PatchTable : db::SimpleTag {
       const Spectral::Quadrature i1_quadrature,
       const std::optional<size_t>& max_elements_per_patch,
       const std::optional<size_t>& max_elements_per_dg_patch,
-      const std::optional<size_t>& number_of_partitions) {
+      const std::optional<size_t>& number_of_partitions,
+      const std::optional<std::map<std::string, size_t>>& step_ratios) {
     constexpr bool dg_patches =
         requires { typename Metavariables::dg_patch_boundary_conditions; };
     const auto domain = domain_creator->create_domain();
@@ -176,7 +195,9 @@ struct PatchTable : db::SimpleTag {
         max_elements_per_dg_patch,
         number_of_partitions.value_or(
             static_cast<size_t>(sys::number_of_nodes())),
-        automatic_patches_per_partition());
+        automatic_patches_per_partition(),
+        block_step_ratios(step_ratios, domain_creator->block_names(),
+                          domain_creator->block_groups()));
   }
 };
 }  // namespace Tags

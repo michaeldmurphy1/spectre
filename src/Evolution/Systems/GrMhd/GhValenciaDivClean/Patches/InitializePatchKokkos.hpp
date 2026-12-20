@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
+#include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/TaggedTuple.hpp"
@@ -55,6 +56,7 @@
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
+#include "Evolution/Patches/LocalTimeStepping.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PatchVariantKokkos.hpp"
@@ -103,11 +105,15 @@
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
+#include "Time/LtsMode.hpp"
 #include "Time/Tags/DeviceHistoryEvolvedVariablesKokkos.hpp"
 #include "Time/Tags/LtsMode.hpp"
 #include "Time/Tags/StepperErrorEstimatesEnabled.hpp"
 #include "Time/Tags/Time.hpp"
+#include "Time/Tags/TimeStep.hpp"
+#include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
+#include "Time/Time.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/CallWithDynamicType.hpp"
@@ -232,6 +238,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
     const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
     const evolution::patches::PatchTable<3>& patch_table) {
   check_options(box, cache);
+  evolution::patches::check_local_time_stepping(
+      db::get<::Tags::LtsMode>(box),
+      db::get<::Tags::TimeStepper<TimeStepper>>(box), patch_table);
   const auto patch = static_cast<size_t>(array_index);
   const auto& procs = db::get<Tags::PatchProcs>(box);
   if (procs.size() != patch_table.number_of_patches()) {
@@ -1031,6 +1040,17 @@ struct InitializePatch {
     detail::print_patch(patch_table, cache, array_index);
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index, patch_table);
+    if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
+      // The elements of the patch step at the slab size over its step ratio
+      const TimeDelta time_step = evolution::patches::patch_time_step(
+          db::get<::Tags::Next<::Tags::TimeStepId>>(box),
+          patch_table.step_ratio(static_cast<size_t>(array_index)));
+      db::mutate<::Tags::TimeStep>(
+          [&time_step](const gsl::not_null<TimeDelta*> patch_time_step) {
+            *patch_time_step = time_step;
+          },
+          make_not_null(&box));
+    }
     const double time = db::get<::Tags::Time>(box);
     const auto& functions_of_time =
         Parallel::get<domain::Tags::FunctionsOfTime>(cache);

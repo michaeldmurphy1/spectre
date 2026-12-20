@@ -6,14 +6,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "Domain/Block.hpp"
 #include "Domain/CreateInitialElement.hpp"
+#include "Domain/Structure/BlockGroups.hpp"
 #include "Domain/Structure/CreateInitialMesh.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/Element.hpp"
@@ -51,8 +54,13 @@ evolution::patches::PatchTable<Dim> patch_table(
     const std::vector<std::unordered_set<Direction<Dim>>>&
         dg_patch_external_boundaries,
     const std::optional<size_t>& max_elements_per_dg_patch,
-    const size_t number_of_partitions, const size_t patches_per_partition) {
+    const size_t number_of_partitions, const size_t patches_per_partition,
+    const std::vector<size_t>& block_step_ratios) {
   using Kind = typename evolution::patches::PatchTable<Dim>::Kind;
+  const auto step_ratio = [&block_step_ratios](const ElementId<Dim>& id) {
+    return block_step_ratios.empty() ? size_t{1}
+                                     : block_step_ratios.at(id.block_id());
+  };
   return evolution::patches::PatchTable<Dim>{
       blocks,
       initial_refinement_levels,
@@ -78,7 +86,7 @@ evolution::patches::PatchTable<Dim> patch_table(
         Mesh<Dim> dg_mesh = dg_mesh_of(element);
         if (always_fd(element)) {
           return Kind{evolution::patches::Method::FiniteDifference,
-                      std::move(dg_mesh)};
+                      std::move(dg_mesh), step_ratio(element.id())};
         }
         if (not never_fd(element)) {
           ERROR("The element "
@@ -126,7 +134,7 @@ evolution::patches::PatchTable<Dim> patch_table(
           }
         }
         return Kind{evolution::patches::Method::DiscontinuousGalerkin,
-                    std::move(dg_mesh)};
+                    std::move(dg_mesh), step_ratio(element.id())};
       },
       max_elements_per_patch,
       max_elements_per_dg_patch,
@@ -134,6 +142,37 @@ evolution::patches::PatchTable<Dim> patch_table(
       nullptr,
       multi_mesh_dg_patches(),
       patches_per_partition};
+}
+
+std::vector<size_t> block_step_ratios(
+    const std::optional<std::map<std::string, size_t>>& step_ratios,
+    const std::vector<std::string>& block_names,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>&
+        block_groups) {
+  if (not step_ratios.has_value()) {
+    return {};
+  }
+  std::vector<size_t> ratios(block_names.size(), 0);
+  for (const auto& [name, ratio] : *step_ratios) {
+    if (ratio == 0 or (ratio & (ratio - 1)) != 0) {
+      ERROR_NO_TRACE("The step ratio " << ratio << " of " << name
+                                       << " isn't a power of 2.");
+    }
+    for (const size_t block :
+         domain::block_ids_from_names({name}, block_names, block_groups)) {
+      if (ratios[block] != 0) {
+        ERROR_NO_TRACE("The block " << block_names[block]
+                                    << " has more than one step ratio.");
+      }
+      ratios[block] = ratio;
+    }
+  }
+  for (auto& ratio : ratios) {
+    if (ratio == 0) {
+      ratio = 1;
+    }
+  }
+  return ratios;
 }
 
 size_t automatic_patches_per_partition() {
@@ -159,7 +198,8 @@ evolution::patches::PatchTable<Dim> reassign(
   using evolution::patches::Method;
   const auto initial_kind = [&initial_table](const ElementId<Dim>& id) {
     const size_t patch = initial_table.location(id).patch;
-    return Kind{initial_table.method(patch), initial_table.dg_mesh(patch)};
+    return Kind{initial_table.method(patch), initial_table.dg_mesh(patch),
+                initial_table.step_ratio(patch)};
   };
   // The elements held on DG among those that may use subcell (which are FD
   // initially), left FD while some of them aren't supported in DG patches
@@ -246,7 +286,8 @@ evolution::patches::PatchTable<Dim> reassign(
       const std::vector<std::unordered_set<Direction<DIM(data)>>>&       \
           dg_patch_external_boundaries,                                  \
       const std::optional<size_t>& max_elements_per_dg_patch,            \
-      size_t number_of_partitions, size_t patches_per_partition);
+      size_t number_of_partitions, size_t patches_per_partition,         \
+      const std::vector<size_t>& block_step_ratios);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

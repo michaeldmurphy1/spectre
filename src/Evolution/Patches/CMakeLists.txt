@@ -25,6 +25,7 @@ spectre_target_headers(
   GridToInertial.hpp
   HostCopyKokkos.hpp
   InboxTags.hpp
+  LocalTimeStepping.hpp
   PatchElementArray.hpp
   PatchElementsKokkos.hpp
   PatchState.hpp
@@ -48,6 +49,7 @@ spectre_target_sources(
   DeviceOutboxesKokkos.cpp
   ElementsWithPoints.cpp
   GridToInertial.cpp
+  LocalTimeStepping.cpp
   PatchElementsKokkos.cpp
   PatchTable.cpp
   RemoteOutboxesKokkos.cpp

@@ -342,7 +342,7 @@ struct ReceiveTroubledElements {
       return {Parallel::AlgorithmExecution::Continue, std::nullopt};
     }
     // Rebuilt patches would lose the histories of the boundary data of their
-    // faces with neighbors of other step ratios
+    // faces with neighbors of other equal-rate regions
     if constexpr (db::tag_is_retrievable_v<::Tags::LtsMode,
                                            db::DataBox<DbTagsList>>) {
       if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {

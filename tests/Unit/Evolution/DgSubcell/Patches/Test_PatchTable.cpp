@@ -30,12 +30,16 @@
 #include "Domain/Structure/ZCurve.hpp"
 #include "Evolution/DgSubcell/Patches/PatchTable.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/BlockEqualRateRegions.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.tpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Framework/TestHelpers.hpp"
 #include "Helpers/DataStructures/DataBox/TestHelpers.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/Quadrature.hpp"
+#include "Time/LtsMode.hpp"
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/Literals.hpp"
 
@@ -523,7 +527,8 @@ void test_dg_patches() {
   }
 }
 
-template <bool EnabledAtExternalBoundary, bool DgPatches = false>
+template <bool EnabledAtExternalBoundary, bool DgPatches = false,
+          bool BlockRegions = false>
 struct Metavariables {
   struct SubcellOptions {
     static constexpr bool subcell_enabled_at_external_boundary =
@@ -531,20 +536,27 @@ struct Metavariables {
   };
 };
 
-template <bool EnabledAtExternalBoundary>
-struct Metavariables<EnabledAtExternalBoundary, true> {
+template <bool EnabledAtExternalBoundary, bool BlockRegions>
+struct Metavariables<EnabledAtExternalBoundary, true, BlockRegions> {
   struct SubcellOptions {
     static constexpr bool subcell_enabled_at_external_boundary =
         EnabledAtExternalBoundary;
   };
   // DG patches without external boundaries
   using dg_patch_boundary_conditions = tmpl::list<>;
+  using equal_rate_regions =
+      tmpl::conditional_t<BlockRegions,
+                          tmpl::list<evolution::dg::BlockEqualRateRegions<1>>,
+                          tmpl::list<>>;
 };
+
+using RegionsOption = evolution::dg::OptionTags::EqualRateRegions::type;
 
 void test_tag() {
   TestHelpers::db::test_simple_tag<
       evolution::dg::subcell::patches::Tags::PatchTable<1>>("PatchTable");
-  const auto make_interval = [](const bool periodic) {
+  const auto make_interval =
+      [](const bool periodic) -> std::unique_ptr<DomainCreator<1>> {
     return std::make_unique<domain::creators::Interval>(
         std::array{0.0}, std::array{1.0}, std::array{size_t{2}},
         std::array{size_t{5}}, std::array{periodic});
@@ -554,7 +566,7 @@ void test_tag() {
   CHECK(tag::create_from_options<Metavariables<false>>(
             make_interval(true), std::nullopt,
             Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
-            std::nullopt, std::nullopt)
+            std::nullopt, LtsMode::Off)
             .number_of_elements() == 4);
   // The 2 elements at the ends are on the external boundary, so they may
   // switch between DG and FD unless subcell is enabled there.
@@ -562,18 +574,18 @@ void test_tag() {
       tag::create_from_options<Metavariables<false>>(
           make_interval(false), std::nullopt,
           Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
-          std::nullopt, std::nullopt),
+          std::nullopt, LtsMode::Off),
       Catch::Matchers::ContainsSubstring("may switch between DG and FD"));
   const auto all_fd = tag::create_from_options<Metavariables<true>>(
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
-      std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+      std::nullopt, std::nullopt, std::nullopt, LtsMode::Off);
   CHECK(all_fd.number_of_elements() == 4);
   test_serialization(all_fd);
   // Split into patches of at most 3 elements
   CHECK(tag::create_from_options<Metavariables<true>>(
             make_interval(false), std::nullopt,
             Spectral::Quadrature::GaussLobatto, 3, std::nullopt, std::nullopt,
-            std::nullopt)
+            LtsMode::Off)
             .number_of_patches() == 2);
   // DG patches of the DG-only interval without external boundaries, which
   // need an executable with DG patches
@@ -581,13 +593,13 @@ void test_tag() {
       tag::create_from_options<Metavariables<true>>(
           make_interval(true), std::vector<std::string>{"Interval"},
           Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
-          std::nullopt, std::nullopt),
+          std::nullopt, LtsMode::Off),
       Catch::Matchers::ContainsSubstring("has only FD patches"));
   const auto with_dg_patches =
       tag::create_from_options<Metavariables<true, true>>(
           make_interval(true), std::vector<std::string>{"Interval"},
           Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
-          std::nullopt, std::nullopt);
+          std::nullopt, LtsMode::Off);
   // Automatically about four patches per partition, of one element each here
   CHECK(with_dg_patches.patches_per_partition() == 4);
   REQUIRE(with_dg_patches.number_of_patches() == 4);
@@ -599,55 +611,73 @@ void test_tag() {
       tag::create_from_options<Metavariables<true, true>>(
           make_interval(true), std::vector<std::string>{"Interval"},
           Spectral::Quadrature::GaussLobatto, std::nullopt, 2, std::nullopt,
-          std::nullopt);
+          LtsMode::Off);
   CHECK(split_dg_patches.number_of_patches() == 2);
   // Partitions, one per node by default
   CHECK(all_fd.number_of_partitions() == 1);
   const auto partitioned = tag::create_from_options<Metavariables<true>>(
       make_interval(false), std::nullopt, Spectral::Quadrature::GaussLobatto,
-      std::nullopt, std::nullopt, 2, std::nullopt);
+      std::nullopt, std::nullopt, 2, LtsMode::Off);
   CHECK(partitioned.number_of_partitions() == 2);
   // A patch for each of the 2 elements of each partition
   CHECK(partitioned.number_of_patches() == 4);
   CHECK(partitioned != all_fd);
-  // Local time stepping: the elements of the interval step at half the slab
-  const auto lts = tag::create_from_options<Metavariables<true, true>>(
+  // Local time stepping: the patches hold the elements of one equal-rate
+  // region (of the blocks of the input file) each
+  const auto lts = tag::create_from_options<Metavariables<true, true, true>>(
       make_interval(true), std::vector<std::string>{"Interval"},
       Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
-      std::nullopt, std::map<std::string, size_t>{{"Interval", 2}});
+      std::nullopt, LtsMode::Conservative, make_interval(true),
+      RegionsOption{std::map<std::string, std::vector<std::string>>{
+          {"Fine", {"Interval"}}}});
   REQUIRE(lts.number_of_patches() == 4);
-  CHECK(lts.step_ratio(0) == 2);
-  CHECK(with_dg_patches.step_ratio(0) == 1);
+  CHECK(lts.region(0) == 1);
+  CHECK(with_dg_patches.region(0) == 0);
   CHECK(lts != with_dg_patches);
+  // Without local time stepping, the elements are in no region
+  CHECK(tag::create_from_options<Metavariables<true, true, true>>(
+            make_interval(true), std::vector<std::string>{"Interval"},
+            Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
+            std::nullopt, LtsMode::Off, make_interval(true),
+            RegionsOption{std::map<std::string, std::vector<std::string>>{
+                {"Fine", {"Interval"}}}})
+            .region(0) == 0);
   test_serialization(lts);
 }
 
-void test_block_step_ratios() {
-  using evolution::dg::subcell::patches::block_step_ratios;
-  const std::vector<std::string> names{"A", "B", "C"};
-  const std::unordered_map<std::string, std::unordered_set<std::string>> groups{
-      {"BC", {"B", "C"}}};
-  CHECK(block_step_ratios(std::nullopt, names, groups).empty());
-  CHECK(block_step_ratios(std::map<std::string, size_t>{{"BC", 4}}, names,
-                          groups) == std::vector<size_t>{1, 4, 4});
-  CHECK(block_step_ratios(std::map<std::string, size_t>{{"A", 2}, {"C", 1}},
-                          names, groups) == std::vector<size_t>{2, 1, 1});
+void test_region_of_element() {
+  using Regions = evolution::dg::EqualRateRegions<
+      1, tmpl::list<evolution::dg::BlockEqualRateRegions<1>>>;
+  const std::unique_ptr<DomainCreator<1>> interval =
+      std::make_unique<domain::creators::Interval>(
+          std::array{0.0}, std::array{1.0}, std::array{size_t{0}},
+          std::array{size_t{5}}, std::array{false});
+  const ElementId<1> element{0};
+  // The regions are numbered from 1 in the order of their ids (here of their
+  // names)
+  const auto region_of = evolution::dg::subcell::patches::region_of_element<1>(
+      std::make_shared<const Regions>(
+          interval,
+          RegionsOption{std::map<std::string, std::vector<std::string>>{
+              {"B", {"Interval"}}, {"A", {}}}}));
+  CHECK(region_of(element) == 2);
+  CHECK(evolution::dg::subcell::patches::region_of_element<1>(
+            std::make_shared<const Regions>(interval, RegionsOption{}))(
+            element) == 0);
+  // Elements in regions of two generators
+  using TwoGenerators = evolution::dg::EqualRateRegions<
+      1, tmpl::list<evolution::dg::BlockEqualRateRegions<1>,
+                    evolution::dg::BlockEqualRateRegions<1>>>;
   CHECK_THROWS_WITH(
-      block_step_ratios(std::map<std::string, size_t>{{"A", 3}}, names, groups),
-      Catch::Matchers::ContainsSubstring("isn't a power of 2"));
-  CHECK_THROWS_WITH(
-      block_step_ratios(std::map<std::string, size_t>{{"B", 2}, {"BC", 2}},
-                        names, groups),
-      Catch::Matchers::ContainsSubstring("more than one step ratio"));
-  // The cost of a kind is per slab
-  using Kind = evolution::patches::PatchTable<1>::Kind;
-  const Mesh<1> mesh{5, Spectral::Basis::Legendre,
-                     Spectral::Quadrature::GaussLobatto};
-  const Kind kind{evolution::patches::Method::DiscontinuousGalerkin, mesh};
-  const Kind halved_step{evolution::patches::Method::DiscontinuousGalerkin,
-                         mesh, 2};
-  CHECK(evolution::patches::PatchTable<1>::cost(halved_step) ==
-        approx(2.0 * evolution::patches::PatchTable<1>::cost(kind)));
+      evolution::dg::subcell::patches::region_of_element<1>(
+          std::make_shared<const TwoGenerators>(
+              interval,
+              RegionsOption{std::map<std::string, std::vector<std::string>>{
+                  {"A", {"Interval"}}}},
+              interval,
+              RegionsOption{std::map<std::string, std::vector<std::string>>{
+                  {"B", {"Interval"}}}}))(element),
+      Catch::Matchers::ContainsSubstring("in more than one equal-rate"));
 }
 }  // namespace
 
@@ -660,5 +690,5 @@ SPECTRE_TEST_CASE("Unit.Evolution.Subcell.Patches.PatchTable",
   test_different_meshes();
   test_dg_patches();
   test_tag();
-  test_block_step_ratios();
+  test_region_of_element();
 }

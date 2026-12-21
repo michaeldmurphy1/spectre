@@ -6,7 +6,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdlib>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,6 +25,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/Neighbors.hpp"
 #include "Evolution/DgSubcell/StartsOnSubcellGrid.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
@@ -55,11 +58,10 @@ evolution::patches::PatchTable<Dim> patch_table(
         dg_patch_external_boundaries,
     const std::optional<size_t>& max_elements_per_dg_patch,
     const size_t number_of_partitions, const size_t patches_per_partition,
-    const std::vector<size_t>& block_step_ratios) {
+    const std::function<size_t(const ElementId<Dim>&)>& region_of_element) {
   using Kind = typename evolution::patches::PatchTable<Dim>::Kind;
-  const auto step_ratio = [&block_step_ratios](const ElementId<Dim>& id) {
-    return block_step_ratios.empty() ? size_t{1}
-                                     : block_step_ratios.at(id.block_id());
+  const auto region = [&region_of_element](const ElementId<Dim>& id) {
+    return region_of_element ? region_of_element(id) : size_t{0};
   };
   return evolution::patches::PatchTable<Dim>{
       blocks,
@@ -86,7 +88,7 @@ evolution::patches::PatchTable<Dim> patch_table(
         Mesh<Dim> dg_mesh = dg_mesh_of(element);
         if (always_fd(element)) {
           return Kind{evolution::patches::Method::FiniteDifference,
-                      std::move(dg_mesh), step_ratio(element.id())};
+                      std::move(dg_mesh), region(element.id())};
         }
         if (not never_fd(element)) {
           ERROR("The element "
@@ -134,7 +136,7 @@ evolution::patches::PatchTable<Dim> patch_table(
           }
         }
         return Kind{evolution::patches::Method::DiscontinuousGalerkin,
-                    std::move(dg_mesh), step_ratio(element.id())};
+                    std::move(dg_mesh), region(element.id())};
       },
       max_elements_per_patch,
       max_elements_per_dg_patch,
@@ -144,35 +146,28 @@ evolution::patches::PatchTable<Dim> patch_table(
       patches_per_partition};
 }
 
-std::vector<size_t> block_step_ratios(
-    const std::optional<std::map<std::string, size_t>>& step_ratios,
-    const std::vector<std::string>& block_names,
-    const std::unordered_map<std::string, std::unordered_set<std::string>>&
-        block_groups) {
-  if (not step_ratios.has_value()) {
-    return {};
-  }
-  std::vector<size_t> ratios(block_names.size(), 0);
-  for (const auto& [name, ratio] : *step_ratios) {
-    if (ratio == 0 or (ratio & (ratio - 1)) != 0) {
-      ERROR_NO_TRACE("The step ratio " << ratio << " of " << name
-                                       << " isn't a power of 2.");
-    }
-    for (const size_t block :
-         domain::block_ids_from_names({name}, block_names, block_groups)) {
-      if (ratios[block] != 0) {
-        ERROR_NO_TRACE("The block " << block_names[block]
-                                    << " has more than one step ratio.");
+template <size_t Dim>
+std::function<size_t(const ElementId<Dim>&)> region_of_element(
+    std::shared_ptr<const evolution::dg::EqualRateRegionsBase<Dim>>
+        equal_rate_regions) {
+  return [equal_rate_regions =
+              std::move(equal_rate_regions)](const ElementId<Dim>& id) {
+    size_t result = 0;
+    size_t index = 1;
+    for (const auto& [region, name] : equal_rate_regions->region_names()) {
+      if (equal_rate_regions->is_in_region(region, id)) {
+        if (result != 0) {
+          ERROR_NO_TRACE("The element " << id
+                                        << " is in more than one equal-rate "
+                                           "region, e.g. "
+                                        << name << ".");
+        }
+        result = index;
       }
-      ratios[block] = ratio;
+      ++index;
     }
-  }
-  for (auto& ratio : ratios) {
-    if (ratio == 0) {
-      ratio = 1;
-    }
-  }
-  return ratios;
+    return result;
+  };
 }
 
 size_t automatic_patches_per_partition() {
@@ -199,7 +194,7 @@ evolution::patches::PatchTable<Dim> reassign(
   const auto initial_kind = [&initial_table](const ElementId<Dim>& id) {
     const size_t patch = initial_table.location(id).patch;
     return Kind{initial_table.method(patch), initial_table.dg_mesh(patch),
-                initial_table.step_ratio(patch)};
+                initial_table.region(patch)};
   };
   // The elements held on DG among those that may use subcell (which are FD
   // initially), left FD while some of them aren't supported in DG patches
@@ -273,21 +268,26 @@ evolution::patches::PatchTable<Dim> reassign(
 
 #define DIM(data) BOOST_PP_TUPLE_ELEM(0, data)
 
-#define INSTANTIATION(r, data)                                           \
-  template evolution::patches::PatchTable<DIM(data)> patch_table(        \
-      const std::vector<Block<DIM(data)>>& blocks,                       \
-      const std::vector<std::array<size_t, DIM(data)>>&                  \
-          initial_refinement_levels,                                     \
-      const std::vector<std::array<size_t, DIM(data)>>& initial_extents, \
-      Spectral::Quadrature i1_quadrature,                                \
-      const std::vector<size_t>& only_dg_block_ids,                      \
-      bool subcell_enabled_at_external_boundary, bool dg_patches,        \
-      const std::optional<size_t>& max_elements_per_patch,               \
-      const std::vector<std::unordered_set<Direction<DIM(data)>>>&       \
-          dg_patch_external_boundaries,                                  \
-      const std::optional<size_t>& max_elements_per_dg_patch,            \
-      size_t number_of_partitions, size_t patches_per_partition,         \
-      const std::vector<size_t>& block_step_ratios);
+#define INSTANTIATION(r, data)                                              \
+  template evolution::patches::PatchTable<DIM(data)> patch_table(           \
+      const std::vector<Block<DIM(data)>>& blocks,                          \
+      const std::vector<std::array<size_t, DIM(data)>>&                     \
+          initial_refinement_levels,                                        \
+      const std::vector<std::array<size_t, DIM(data)>>& initial_extents,    \
+      Spectral::Quadrature i1_quadrature,                                   \
+      const std::vector<size_t>& only_dg_block_ids,                         \
+      bool subcell_enabled_at_external_boundary, bool dg_patches,           \
+      const std::optional<size_t>& max_elements_per_patch,                  \
+      const std::vector<std::unordered_set<Direction<DIM(data)>>>&          \
+          dg_patch_external_boundaries,                                     \
+      const std::optional<size_t>& max_elements_per_dg_patch,               \
+      size_t number_of_partitions, size_t patches_per_partition,            \
+      const std::function<size_t(const ElementId<DIM(data)>&)>&             \
+          region_of_element);                                               \
+  template std::function<size_t(const ElementId<DIM(data)>&)>               \
+  region_of_element(                                                        \
+      std::shared_ptr<const evolution::dg::EqualRateRegionsBase<DIM(data)>> \
+          equal_rate_regions);
 
 GENERATE_INSTANTIATIONS(INSTANTIATION, (1, 2, 3))
 

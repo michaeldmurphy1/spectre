@@ -3,7 +3,13 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -17,6 +23,11 @@
 #include "Domain/Creators/Tags/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Domain/Structure/ElementId.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/Tags/ChangeFixedLtsRatioTags.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/Tags/EqualRateRegions.hpp"
+#include "Evolution/Patches/ChangeFixedLtsRatio.hpp"
+#include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/DeviceObservationsKokkos.hpp"
 #include "Evolution/Patches/ElementBoxesKokkos.hpp"
 #include "Evolution/Patches/ElementsWithPoints.hpp"
@@ -34,6 +45,7 @@
 #include "Parallel/Invoke.hpp"
 #include "ParallelAlgorithms/Actions/FunctionsOfTimeAreReady.hpp"
 #include "ParallelAlgorithms/Actions/MutateApply.hpp"
+#include "ParallelAlgorithms/Events/ChangeFixedLtsRatio.hpp"
 #include "ParallelAlgorithms/Events/Completion.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/EventsAndDenseTriggers.hpp"
 #include "ParallelAlgorithms/EventsAndDenseTriggers/Tags.hpp"
@@ -43,13 +55,15 @@
 #include "ParallelAlgorithms/Interpolation/PointInfoTag.hpp"
 #include "Time/ChangeSlabSize/Event.hpp"
 #include "Time/EvolutionOrdering.hpp"
+#include "Time/LtsMode.hpp"
+#include "Time/Tags/LtsMode.hpp"
+#include "Time/Tags/StepNumberWithinSlab.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
-#include "Time/TimeStepRequest.hpp"
 #include "Time/TimeStepRequestProcessor.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -58,6 +72,7 @@
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/PrettyType.hpp"
+#include "Utilities/StdHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -340,14 +355,12 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
                       Parallel::GlobalCache<Metavariables>& cache,
                       const int array_index) {
   for (const auto& step_chooser : event.step_choosers()) {
-    // These use the history and the error estimates of the elements, or
-    // local time stepping, which the DataBoxes of the elements don't hold
-    // (see `Patch::make_element_box`)
+    // These use the history and the error estimates of the elements, which
+    // the DataBoxes of the elements don't hold (see `Patch::make_element_box`)
     if (const std::string name =
             pretty_type::get_runtime_type_name(*step_chooser);
         name.find("PreventRapidIncrease") != std::string::npos or
-        name.find("ErrorControl") != std::string::npos or
-        name.find("FixedLtsRatio") != std::string::npos) {
+        name.find("ErrorControl") != std::string::npos) {
       ERROR("Patches don't support the "
             << pretty_type::get_runtime_type_name(*step_chooser)
             << " step chooser in ChangeSlabSize.");
@@ -355,33 +368,92 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
   }
   const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(*box);
   TimeStepRequestProcessor step_requests(time_step_id.time_runs_forward());
-  // The step choosers (e.g. `Cfl`) may use the variables. The elements of the
-  // patch step at the slab size over the step ratio of the patch (1 with
-  // global time stepping), so the slab size they request is that many of the
-  // steps the step choosers request, as the host's
-  // `evolution::dg::StepChoosers::FixedLtsRatio` requests it for elements
-  // with a fixed ratio. The time limits (`end`) stay.
-  const TimeDelta& time_step = db::get<::Tags::TimeStep>(*box);
-  const auto step_ratio =
-      static_cast<double>(abs(time_step).fraction().denominator());
+  // The step choosers (e.g. `Cfl`) may use the variables. With local time
+  // stepping, `evolution::dg::StepChoosers::FixedLtsRatio` requests the slab
+  // size from the step of the patch's equal-rate region, as on the host.
   for_each_element_box<PatchTag>(
       box, cache, ElementVariables::State,
       [&](const auto& /*element_id*/, const auto& element_box) {
-        for (const auto& step_chooser : event.step_choosers()) {
-          TimeStepRequest request =
-              step_chooser->desired_step(time_step.value(), element_box);
-          for (auto* const size :
-               {&request.size_goal, &request.size, &request.size_hard_limit}) {
-            if (size->has_value()) {
-              **size *= step_ratio;
-            }
-          }
-          step_requests.process(request);
-        }
+        event.request_step_sizes(make_not_null(&step_requests), time_step_id,
+                                 db::get<::Tags::LtsMode>(*box), element_box);
       });
   event.template send_requests<ParallelComponent>(
       box, cache, array_index, event.slab_to_change(time_step_id),
       step_requests);
+}
+
+// Requests the step of the equal-rate region of the patch for the step
+// `(slab, step within slab + DelayChange)` as `dg::Events::ChangeFixedLtsRatio`
+// does for each element of the region, with the step choosers on the DataBox
+// of each element, and sends the smallest to the first patch of the region,
+// which reduces them over the region (see
+// `Actions::ReduceFixedLtsRatioStep`)
+template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void change_fixed_lts_ratio(
+    const ::dg::Events::ChangeFixedLtsRatio<Metavariables::volume_dim>& event,
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
+  constexpr size_t dim = Metavariables::volume_dim;
+  const auto& patch_table = db::get<Tags::CurrentPatchTable<dim>>(*box);
+  const size_t region = patch_table.region(static_cast<size_t>(array_index));
+  // As on the host, only the elements of equal-rate regions change their ratio
+  if (db::get<::Tags::LtsMode>(*box) == LtsMode::Off or region == 0) {
+    return;
+  }
+  if (event.regions().has_value()) {
+    const auto& equal_rate_regions =
+        Parallel::get<evolution::dg::Tags::ConcreteEqualRateRegions<
+            dim, typename Metavariables::equal_rate_regions>>(cache);
+    const evolution::dg::EqualRateRegionId region_id =
+        std::next(equal_rate_regions.region_names().begin(),
+                  static_cast<std::ptrdiff_t>(region - 1))
+            ->first;
+    const auto& region_map = equal_rate_regions.regions();
+    bool active = false;
+    for (const auto& region_name : *event.regions()) {
+      const auto region_it = region_map.find(region_name);
+      if (region_it == region_map.end()) {
+        ERROR_NO_TRACE("Unknown region name in ChangeFixedLtsRatio: "
+                       << region_name
+                       << ".  Known regions: " << keys_of(region_map));
+      }
+      active = active or region_it->second == region_id;
+    }
+    if (not active) {
+      return;
+    }
+  }
+  const TimeStepId& time_step_id = db::get<::Tags::TimeStepId>(*box);
+  const double current_step = db::get<::Tags::TimeStep>(*box).value();
+  double step_size = std::numeric_limits<double>::infinity();
+  // The step choosers (e.g. `Cfl`) may use the variables
+  for_each_element_box<PatchTag>(
+      box, cache, ElementVariables::State,
+      [&](const auto& /*element_id*/, const auto& element_box) {
+        TimeStepRequestProcessor step_requests(
+            time_step_id.time_runs_forward());
+        for (const auto& step_chooser : event.step_choosers()) {
+          step_requests.process(
+              step_chooser->desired_step(current_step, element_box));
+        }
+        step_size = std::min(
+            step_size, std::abs(step_requests.step_size(
+                           time_step_id.step_time().value(), current_step)));
+      });
+  const std::pair step_to_change{
+      time_step_id.slab_number(),
+      db::get<::Tags::StepNumberWithinSlab>(*box) + event.delay_change()};
+  size_t event_number = 0;
+  db::mutate<
+      evolution::dg::Tags::ChangeFixedLtsRatio::NumberOfExpectedMessages>(
+      [&](const gsl::not_null<std::map<std::pair<int64_t, uint64_t>, size_t>*>
+              expected) { event_number = (*expected)[step_to_change]++; },
+      box);
+  Parallel::simple_action<Actions::ReduceFixedLtsRatioStep>(
+      Parallel::get_parallel_component<ParallelComponent>(
+          cache)[static_cast<int>(patches_in_region(patch_table, region)[0])],
+      region, step_to_change, event_number, step_size);
 }
 }  // namespace EventActions_detail
 
@@ -499,6 +571,11 @@ struct RegisterWithObservers {
  *   each element, and the patch contributes the requests of its elements to
  *   the reduction over the patches. `::Actions::ChangeSlabSize` changes the
  *   slab size.
+ * - With local time stepping, `dg::Events::ChangeFixedLtsRatio` evaluates its
+ *   step choosers on the DataBox of each element too, and the patches of each
+ *   equal-rate region reduce the steps they request over the region (see
+ *   `ReduceFixedLtsRatioStep`), as the elements of the region do on the
+ *   host. `evolution::dg::Actions::ChangeFixedLtsRatio` changes the ratio.
  *
  * Other events and `Triggers::OnSubsteps` are an error. The observation value
  * is the time.
@@ -534,6 +611,25 @@ struct RunEventsAndTriggers {
     for (const auto* const change_slab_size : events.slab_size_changes) {
       EventActions_detail::change_slab_size<PatchTag, ParallelComponent>(
           *change_slab_size, make_not_null(&box), cache, array_index);
+    }
+    // Patches without the state of local time stepping (e.g. those that don't
+    // support it) don't change the ratio, as elements without local time
+    // stepping don't
+    if constexpr (db::tag_is_retrievable_v<
+                      evolution::dg::Tags::ChangeFixedLtsRatio::
+                          NumberOfExpectedMessages,
+                      db::DataBox<DbTagsList>> and
+                  db::tag_is_retrievable_v<
+                      Tags::CurrentPatchTable<Metavariables::volume_dim>,
+                      db::DataBox<DbTagsList>>) {
+      for (const auto* const change_fixed_lts_ratio :
+           events.fixed_lts_ratio_changes) {
+        EventActions_detail::change_fixed_lts_ratio<PatchTag,
+                                                    ParallelComponent>(
+            dynamic_cast<const ::dg::Events::ChangeFixedLtsRatio<
+                Metavariables::volume_dim>&>(*change_fixed_lts_ratio),
+            make_not_null(&box), cache, array_index);
+      }
     }
     if (events.completed) {
       return {Parallel::AlgorithmExecution::Pause, std::nullopt};

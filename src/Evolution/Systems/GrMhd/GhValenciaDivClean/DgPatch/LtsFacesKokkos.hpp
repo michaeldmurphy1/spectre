@@ -31,13 +31,14 @@ class TimeDelta;
 #ifdef SPECTRE_KOKKOS
 namespace grmhd::GhValenciaDivClean::dg_patch {
 /*!
- * \brief The faces of a DG patch whose neighbors are in patches with other
- * step sizes (local time stepping), and their boundary corrections.
+ * \brief The faces of a DG patch whose neighbors are in patches of other
+ * equal-rate regions (local time stepping), and their boundary corrections.
  *
- * \details With local time stepping, the elements of a patch step at the slab
- * size over the `step_ratio` of the patch (see
- * `evolution::patches::PatchTable`). The faces between patches of different
- * ratios get the conservative boundary corrections of local time stepping, as
+ * \details With local time stepping, the elements of a patch are in one
+ * equal-rate region (see `evolution::patches::PatchTable::region()`), whose
+ * elements step together, at a step that may change at runtime (see
+ * `::Tags::FixedLtsRatio`). The faces between patches of different regions
+ * get the conservative boundary corrections of local time stepping, as
  * the mortars of elements on the host with `LtsMode::Conservative` do: their
  * corrections aren't part of the time derivative, and after each update of
  * the variables (and in dense output) the patch adds
@@ -48,7 +49,7 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  * `LtsTimeStepper::boundary_dense_output`, through
  * `TimeSteppers::BoundarySlotHistory`).
  *
- * For each neighbor patch with another ratio, the patch keeps the history of
+ * For each neighbor patch with another region, the patch keeps the history of
  * the packaged data of the faces with it on both sides (and the magnitudes of
  * the normals of its faces) in device memory, in compact batches of only
  * those faces in each direction. The neighbors exchange the data through a
@@ -65,7 +66,7 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  * the outboxes for local time stepping), which the patch keeps until it reads
  * it.
  *
- * The patch's elements may have neighbors in patches of other ratios only on
+ * The patch's elements may have neighbors in patches of other regions only on
  * faces that are conforming and have the same mesh on both sides (no
  * projection, h refinement, FD or non-conforming neighbors).
  */
@@ -90,8 +91,8 @@ class LtsFaces {
   /// The faces of the `patch` of the `patch_table` among the
   /// `elements.exchanged_faces()` (whose data is in the batches
   /// `exchange_batches`, see `DeviceFaceExchange`) whose neighbors are in
-  /// patches of other step ratios. `face_points` are the points of the faces
-  /// in each direction (padded with several meshes, when
+  /// patches of other equal-rate regions. `face_points` are the points of the
+  /// faces in each direction (padded with several meshes, when
   /// `points_of_faces[face]` are the points of each element's face, else it
   /// is empty). ERRORs for faces that aren't supported (see the class
   /// description).
@@ -103,6 +104,10 @@ class LtsFaces {
            std::vector<Kokkos::View<const size_t*>> points_of_faces,
            size_t number_of_buffers);
 
+  /// The largest factor by which the steps of neighbor patches may differ
+  /// (an ERROR otherwise, see `number_of_buffers()`)
+  static constexpr size_t max_step_quotient = 8;
+
   /// The number of substeps of the outboxes for local time stepping (an
   /// upper bound of how many substeps a patch can write before a neighbor
   /// with another step size reads them), the same for all patches of the
@@ -110,22 +115,22 @@ class LtsFaces {
   static size_t number_of_buffers(
       const evolution::patches::PatchTable<3>& patch_table);
 
-  /// Whether the patch has faces with neighbors of other step ratios
+  /// Whether the patch has faces with neighbors of other equal-rate regions
   bool empty() const { return neighbors_.empty(); }
 
   /// Whether each of the `DgPatchElements::exchanged_faces()` is one of the
-  /// faces with neighbors of other step ratios
+  /// faces with neighbors of other equal-rate regions
   const std::vector<bool>& exchanged() const { return exchanged_; }
 
   /// The slots of the elements whose faces in each direction have neighbors
-  /// of other step ratios
+  /// of other equal-rate regions
   const std::vector<std::vector<size_t>>& slots() const { return slots_; }
 
-  /// The neighbor patches with other step ratios, in increasing order
+  /// The neighbor patches with other equal-rate regions, in increasing order
   std::vector<size_t> neighbor_patches() const;
 
-  /// The groups of the faces with neighbors of other step ratios: for each
-  /// neighbor patch and direction, the direction (index in the face
+  /// The groups of the faces with neighbors of other equal-rate regions: for
+  /// each neighbor patch and direction, the direction (index in the face
   /// directions) and the slots of the elements whose faces in that direction
   /// have neighbors in that patch
   std::vector<std::pair<size_t, std::vector<size_t>>> groups() const;
@@ -145,7 +150,7 @@ class LtsFaces {
     return remote_outboxes_.data();
   }
 
-  /// The neighbors with other step ratios that read the data in device
+  /// The neighbors with other equal-rate regions that read the data in device
   /// memory (those in the process), in increasing order
   std::vector<size_t> device_neighbor_patches() const;
 
@@ -161,7 +166,7 @@ class LtsFaces {
    * `remote_inbox`), which are removed. Returns whether all of it was there.
    *
    * \details A neighbor's data of a substep is valid until its next substep,
-   * whose `TimeStepId` follows from its step ratio. The data is gathered
+   * whose `TimeStepId` comes with the data. The data is gathered
    * from the neighbor's outboxes on `exec`, so the neighbor must not write
    * the substep of its outbox again before the patch's next wait for the
    * device: it can't, since it would need the patch's later data first, as
@@ -210,10 +215,9 @@ class LtsFaces {
   using CouplingStorage = Kokkos::View<double****, Kokkos::LayoutLeft,
                                        Kokkos::DefaultExecutionSpace>;
 
-  // A neighbor patch with another step ratio
+  // A neighbor patch with another equal-rate region
   struct Neighbor {
     size_t patch = 0;
-    size_t step_ratio = 1;
     // The directions (indices of the face directions) with faces with the
     // neighbor, and for each the slots of their elements (the faces of the
     // compact batches) and, with several meshes, their numbers of points
@@ -273,11 +277,13 @@ class LtsFaces {
       gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
           remote_inbox,
       size_t first_batch);
-  // A new remote entry, returning its slot (whose storage it allocates if
+  // A new remote entry of the substep `time_step_id`, whose next substep is
+  // `next_time_step_id`, returning its slot (whose storage it allocates if
   // needed)
   size_t insert_remote(const Kokkos::DefaultExecutionSpace& exec,
                        gsl::not_null<Neighbor*> neighbor,
                        const TimeStepId& time_step_id,
+                       const TimeStepId& next_time_step_id,
                        size_t integration_order);
   // Forget the couplings of the data that a new entry replaces in its slot
   static void forget_couplings(gsl::not_null<Neighbor*> neighbor,
@@ -296,8 +302,10 @@ class LtsFaces {
   evolution::dg::dg_patch::DeviceFaceExchange exchange_{};
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   size_t buffer_ = 0;
+  // The step of the patch at the last `receive()`
+  double step_ = 0.0;
   // Scratch data of the faces in each direction (all elements, zero but for
-  // the faces with neighbors of other ratios): the corrections of a coupling
+  // the faces with neighbors of other regions): the corrections of a coupling
   // for the filters, the sums for the lift, and a magnitude of the normal of
   // one
   std::vector<Corrections> filtered_{};

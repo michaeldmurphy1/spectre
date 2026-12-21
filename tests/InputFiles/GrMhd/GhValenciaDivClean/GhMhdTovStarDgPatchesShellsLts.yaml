@@ -3,10 +3,12 @@
 
 # The core of a TOV star in SphericalShells (SphericalHarmonic) with an excised
 # center and a rotating mesh, evolved in DG patches on the device with local
-# time stepping: the inner two shells step at half the slab size (Patches:
-# StepRatios), the outer two at the slab size. The faces between them get the
-# boundary corrections of local time stepping, as on the host, which steps the
-# same with the ByBlock step chooser.
+# time stepping in two equal-rate regions (Evolution: EqualRateRegions), the
+# inner two shells and the outer two, as on the host. ChangeFixedLtsRatio
+# events choose the steps of the regions: at the first slab the inner shells
+# step at half the slab size and the outer ones at the slab size, and from the
+# second slab on the inner ones at a quarter of it. The faces between the
+# regions get the boundary corrections of local time stepping.
 
 Executable: EvolveGhValenciaDivCleanPatches
 Testing:
@@ -30,9 +32,9 @@ HostComparison:
       Events:
     Evolution:
       LtsStepChoosers:
-        - ByBlock:
-            Sizes: [0.00505, 0.00505, 0.0101, 0.0101]
   Reductions:
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
   - Subfile: Norms.dat
   - Subfile: DenseNorms.dat
   Volume: true
@@ -52,7 +54,9 @@ Evolution:
   InitialSlabSize: *initial_time_step
   MinimumTimeStep: 1e-7
   LocalTimeStepping: Conservative
-  EqualRateRegions: None
+  EqualRateRegions:
+    Inner: [Shell0, Shell1]
+    Outer: [Shell2, Shell3]
   TimeStepper:
     AdamsMoultonPcMonotonic:
       Order: Auto
@@ -223,6 +227,17 @@ SpatialDiscretization:
 EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
+        Specified:
+          Values: [0]
+    Events:
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - ByBlock:
+                Sizes: [0.00505, 0.00505, 0.0101, 0.0101]
+          DelayChange: 0
+          Regions: All
+  - Trigger:
+      Slabs:
         EvenlySpaced:
           Interval: 1
           Offset: 0
@@ -289,7 +304,20 @@ EventsAndTriggersAtSlabs:
           BlocksToObserve: All
       - Completion
 
+# The inner region changes its step at the end of the slab, from its second
+# step on (the outer region has no second step)
 EventsAndTriggersAtSteps:
+  - Trigger:
+      StepsWithinSlab:
+        Specified:
+          Values: [1]
+    Events:
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - ByBlock:
+                Sizes: [0.0025, 0.0025, 0.0101, 0.0101]
+          DelayChange: 1
+          Regions: [Inner]
 
 # Observed by dense output between steps
 EventsAndDenseTriggers:
@@ -315,7 +343,6 @@ Patches:
   MaxElementsPerPatch: Auto
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
-  StepRatios: {Shell0: 2, Shell1: 2, Shell2: 1, Shell3: 1}
   ObserveOnDevice: true
   TreatAllPatchesAsRemote: false
 

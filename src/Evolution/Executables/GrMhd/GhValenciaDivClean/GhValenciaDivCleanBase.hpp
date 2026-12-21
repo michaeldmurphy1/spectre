@@ -257,6 +257,7 @@
 #if defined(SPECTRE_KOKKOS) and defined(USE_PATCHES) and USE_PATCHES
 #include "Evolution/DgSubcell/Patches/PatchTable.hpp"
 #include "Evolution/Patches/ActionsKokkos.hpp"
+#include "Evolution/Patches/ChangeFixedLtsRatio.hpp"
 #include "Evolution/Patches/ElementCacheItems.hpp"
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
@@ -1042,7 +1043,12 @@ struct GhValenciaDivCleanTemplateBase<
   using repatching_policy =
       grmhd::GhValenciaDivClean::patches::Actions::Repatching<
           ordered_list_of_primitive_recovery_schemes>;
+  // With local time stepping, the patches change their step as the elements
+  // do (`ChangeStepSize` in `evolution::dg::Actions::ComputeTimeDerivative`),
+  // to the step of their equal-rate region
   using patch_step_actions = tmpl::list<
+      Actions::MutateApply<ChangeStepSize<
+          tmpl::list<>, evolution::patches::ChangeStepSizeCacheTag>>,
       evolution::patches::Actions::SendBoundaryData<patch_tag>,
       evolution::patches::Actions::ReceiveBoundaryData<patch_tag>,
       evolution::patches::Actions::ComputeTimeDerivative<patch_tag>,
@@ -1147,8 +1153,9 @@ struct GhValenciaDivCleanTemplateBase<
                       Triggers::WhenToCheck::AtSteps, patch_tag>,
                   evolution::patches::Actions::RunEventsAndTriggers<
                       Triggers::WhenToCheck::AtSlabs, patch_tag>,
-                  Actions::ChangeSlabSize, patch_step_actions,
-                  Actions::MutateApply<AdvanceTime<>>,
+                  Actions::ChangeSlabSize,
+                  evolution::dg::Actions::ChangeFixedLtsRatio,
+                  patch_step_actions, Actions::MutateApply<AdvanceTime<>>,
                   evolution::patches::Actions::CheckLastStepAtSlabBoundaries<
                       patch_tag>,
                   // As for the elements of the `dg_element_array_component`,

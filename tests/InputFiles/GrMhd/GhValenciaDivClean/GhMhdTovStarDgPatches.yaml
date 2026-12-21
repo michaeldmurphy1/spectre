@@ -321,7 +321,6 @@ Patches:
   MaxElementsPerPatch: 4
   MaxElementsPerDgPatch: Auto
   Partitions: Auto
-  StepRatios: None
   ObserveOnDevice: true
   TreatAllPatchesAsRemote: true
 

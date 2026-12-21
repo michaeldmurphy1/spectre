@@ -53,6 +53,7 @@
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Initialization/InitialData.hpp"
+#include "Evolution/Patches/ChangeFixedLtsRatio.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
@@ -107,6 +108,7 @@
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
 #include "Time/LtsMode.hpp"
 #include "Time/Tags/DeviceHistoryEvolvedVariablesKokkos.hpp"
+#include "Time/Tags/FixedLtsRatio.hpp"
 #include "Time/Tags/LtsMode.hpp"
 #include "Time/Tags/StepperErrorEstimatesEnabled.hpp"
 #include "Time/Tags/Time.hpp"
@@ -967,7 +969,8 @@ struct InitializePatch {
       evolution::patches::Tags::RepatchTiming,
       evolution::patches::Tags::OwnElementStates<3>,
       evolution::patches::Tags::StatesOnOtherGrid<3>,
-      evolution::patches::Tags::RepatchPending, Tags::FdElementDecisions>;
+      evolution::patches::Tags::RepatchPending, Tags::FdElementDecisions,
+      ::Tags::FixedLtsRatio, evolution::patches::Tags::FixedLtsRatioRequests>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
@@ -1041,15 +1044,16 @@ struct InitializePatch {
     auto new_patch = detail::make_patch<OrderedListOfPrimitiveRecoverySchemes>(
         box, cache, array_index, patch_table);
     if (db::get<::Tags::LtsMode>(box) != LtsMode::Off) {
-      // The elements of the patch step at the slab size over its step ratio
-      const TimeDelta time_step = evolution::patches::patch_time_step(
-          db::get<::Tags::Next<::Tags::TimeStepId>>(box),
-          patch_table.step_ratio(static_cast<size_t>(array_index)));
-      db::mutate<::Tags::TimeStep>(
-          [&time_step](const gsl::not_null<TimeDelta*> patch_time_step) {
-            *patch_time_step = time_step;
+      // The elements of the patch's equal-rate region step together at the
+      // initial step, as `evolution::dg::Initialization::
+      // SetupLocalEqualRateRegion` sets up the elements of a region on the
+      // host
+      db::mutate<::Tags::FixedLtsRatio>(
+          [](const gsl::not_null<std::optional<size_t>*> fixed_lts_ratio,
+             const TimeDelta& time_step) {
+            fixed_lts_ratio->emplace(time_step.fraction().denominator());
           },
-          make_not_null(&box));
+          make_not_null(&box), db::get<::Tags::TimeStep>(box));
     }
     const double time = db::get<::Tags::Time>(box);
     const auto& functions_of_time =

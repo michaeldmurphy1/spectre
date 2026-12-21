@@ -153,8 +153,9 @@ class PatchVariant {
     return visit(
         [](auto& patch) -> decltype(auto) { return patch.remote_data(); });
   }
-  /// With local time stepping, the patches whose step ratios differ from the
-  /// patch's (none for patches without `lts_neighbor_patches()`)
+  /// With local time stepping, the neighbor patches of other equal-rate
+  /// regions than the patch's (none for patches without
+  /// `lts_neighbor_patches()`)
   std::vector<size_t> lts_neighbor_patches() const {
     return visit([](const auto& patch) -> std::vector<size_t> {
       if constexpr (requires { patch.lts_neighbor_patches(); }) {

@@ -100,8 +100,8 @@ struct SendBoundaryData {
             std::pair{patch_index, patch.device_data_buffer()});
       }
     }
-    // With local time stepping, the neighbor patches with other step ratios
-    // in the process, and the remote ones
+    // With local time stepping, the neighbor patches of other equal-rate
+    // regions in the process, and the remote ones
     if constexpr (requires { patch.lts_neighbor_patches(); }) {
       const size_t integration_order =
           db::get<history_tag<DbTagsList>>(box).integration_order();
@@ -176,9 +176,9 @@ struct ReceiveBoundaryData {
     if (not db::get<PatchTag>(box).received_all(notices)) {
       return {Parallel::AlgorithmExecution::Retry, std::nullopt};
     }
-    // With local time stepping, the data of the neighbor patches with other
-    // step ratios that the substep needs, which may have arrived in earlier
-    // substeps
+    // With local time stepping, the data of the neighbor patches of other
+    // equal-rate regions that the substep needs, which may have arrived in
+    // earlier substeps
     if constexpr (requires(typename PatchTag::type& patch) {
                     patch.lts_neighbor_patches();
                   }) {

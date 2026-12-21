@@ -10,6 +10,7 @@
 
 #include "DataStructures/DataBox/DataBox.hpp"
 #include "DataStructures/DataBox/Subitems.hpp"
+#include "ParallelAlgorithms/Events/ChangeFixedLtsRatio.hpp"
 #include "ParallelAlgorithms/Events/Completion.hpp"
 #include "ParallelAlgorithms/Events/ErrorIfDataTooBig.hpp"
 #include "ParallelAlgorithms/Events/ObserveFields.hpp"
@@ -287,9 +288,11 @@ std::string event_names() {
 /// Errors because patches don't run the `event`
 template <typename Metavariables>
 [[noreturn]] void error_about_unsupported_event(const Event& event) {
-  ERROR("Patches only run the events Completion, ChangeSlabSize, "
-        << event_names<events_on_elements<Metavariables>>() << ", but got "
-        << pretty_type::get_runtime_type_name(event));
+  ERROR(
+      "Patches only run the events Completion, ChangeSlabSize, "
+      "ChangeFixedLtsRatio, "
+      << event_names<events_on_elements<Metavariables>>() << ", but got "
+      << pretty_type::get_runtime_type_name(event));
 }
 
 /// Errors because patches don't run the `event` at the times of dense
@@ -320,6 +323,8 @@ struct TriggeredEvents {
   std::vector<const Event*> on_elements{};
   /// The `Events::ChangeSlabSize` events
   std::vector<const ::Events::ChangeSlabSize*> slab_size_changes{};
+  /// The `dg::Events::ChangeFixedLtsRatio` events
+  std::vector<const Event*> fixed_lts_ratio_changes{};
 };
 
 /*!
@@ -328,13 +333,16 @@ struct TriggeredEvents {
  *
  * \details All events and triggers are checked whether or not they fire, so
  * that a run fails early: patches only run `Events::Completion`,
- * `Events::ChangeSlabSize` and the events that run on the elements (see
+ * `Events::ChangeSlabSize`, `dg::Events::ChangeFixedLtsRatio` and the events
+ * that run on the elements (see
  * `RunsOnElements`), and they run the events at the first substep of a step,
  * so `Triggers::OnSubsteps` is an error too.
  */
 template <typename Metavariables, typename DbTagsList>
 TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
                                  const db::DataBox<DbTagsList>& box) {
+  using ChangeFixedLtsRatio =
+      ::dg::Events::ChangeFixedLtsRatio<Metavariables::volume_dim>;
   TriggeredEvents result{};
   events_and_triggers.for_each_trigger_and_events([&](const Trigger& trigger,
                                                       const auto& events) {
@@ -345,6 +353,7 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
       if (dynamic_cast<const ::Events::Completion*>(event.get()) == nullptr and
           dynamic_cast<const ::Events::ChangeSlabSize*>(event.get()) ==
               nullptr and
+          dynamic_cast<const ChangeFixedLtsRatio*>(event.get()) == nullptr and
           not runs_on_elements<Metavariables>(*event)) {
         error_about_unsupported_event<Metavariables>(*event);
       }
@@ -359,6 +368,9 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
                      dynamic_cast<const ::Events::ChangeSlabSize*>(event.get());
                  change_slab_size != nullptr) {
         result.slab_size_changes.push_back(change_slab_size);
+      } else if (dynamic_cast<const ChangeFixedLtsRatio*>(event.get()) !=
+                 nullptr) {
+        result.fixed_lts_ratio_changes.push_back(event.get());
       } else {
         result.on_elements.push_back(event.get());
       }

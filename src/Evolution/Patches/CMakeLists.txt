@@ -10,6 +10,7 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   ActionsKokkos.hpp
+  ChangeFixedLtsRatio.hpp
   CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp

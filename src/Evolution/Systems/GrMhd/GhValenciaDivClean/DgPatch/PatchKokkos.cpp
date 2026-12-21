@@ -773,9 +773,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
       }
     }
   }
-  // With local time stepping, the faces with neighbors of other step ratios,
-  // which are exchanged separately and whose corrections aren't part of the
-  // time derivative
+  // With local time stepping, the faces with neighbors of other equal-rate
+  // regions, which are exchanged separately and whose corrections aren't part
+  // of the time derivative
   {
     std::vector<size_t> face_points{};
     std::vector<Kokkos::View<const size_t*>> points_of_faces{};
@@ -881,7 +881,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   std::ranges::set_union(dg_neighbor_patches, fd_neighbor_patches,
                          std::back_inserter(device_neighbor_patches_));
   // The remote patches among them get the data of the outboxes in messages
-  // (The faces with neighbors of other step ratios have their own, see
+  // (The faces with neighbors of other equal-rate regions have their own, see
   // `LtsFaces`)
   remote_outboxes_ = evolution::patches::RemoteOutboxes{
       exec, patch, patch_elements_.elements(), patch_table,
@@ -1454,7 +1454,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The faces that other patches read in device memory, complete after the
   // wait below, before the notices are sent
   device_data_buffer_ = face_exchange_.write(exec, exchange_batches());
-  // The faces with neighbors of other step ratios, in their own outboxes
+  // The faces with neighbors of other equal-rate regions, in their own outboxes
   lts_faces_.write(exec, exchange_batches());
   // The faces of non-conforming interfaces exchanged in device memory, in the
   // same buffer
@@ -1677,8 +1677,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
     if (not boundary_faces_.empty()) {
       boundary_faces_.zero_corrections(exec, corrections_[face].view(), face);
     }
-    // The faces with neighbors of other step ratios get their corrections
-    // after the update (local time stepping)
+    // The faces with neighbors of other equal-rate regions get their
+    // corrections after the update (local time stepping)
     if (lts_slots_[face].extent(0) > 0) {
       evolution::dg::dg_patch::zero_device_elements(
           exec, corrections_[face].view(), lts_slots_[face]);
@@ -1726,7 +1726,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   }
   TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
   if (not lts_faces_.empty()) {
-    // The data of the faces with neighbors of other step ratios, as an
+    // The data of the faces with neighbors of other equal-rate regions, as an
     // element records its mortar data with `LtsMode::Conservative`
     std::vector<Kokkos::View<const double**, Kokkos::LayoutStride>>
         magnitudes{};

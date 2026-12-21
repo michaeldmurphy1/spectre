@@ -3,6 +3,7 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -15,6 +16,7 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Patches/EventsOnElements.hpp"
 #include "Options/Protocols/FactoryCreation.hpp"
+#include "ParallelAlgorithms/Events/ChangeFixedLtsRatio.hpp"
 #include "ParallelAlgorithms/Events/Completion.hpp"
 #include "ParallelAlgorithms/Events/ObserveNorms.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
@@ -74,6 +76,7 @@ using NormsOfA = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarA>>>;
 using NormsOfB = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarB>>>;
 
 struct Metavariables {
+  static constexpr size_t volume_dim = 3;
   using component_list = tmpl::list<>;
   struct factory_creation
       : tt::ConformsTo<Options::protocols::FactoryCreation> {
@@ -136,7 +139,7 @@ void test_event_types() {
           unsupported),
       Catch::Matchers::ContainsSubstring(
           "Patches only run the events Completion, ChangeSlabSize, "
-          "ObserveNorms, but got") and
+          "ChangeFixedLtsRatio, ObserveNorms, but got") and
           Catch::Matchers::ContainsSubstring("UnsupportedEvent"));
   CHECK_THROWS_WITH(
       evolution::patches::error_about_unsupported_dense_event<Metavariables>(
@@ -164,7 +167,8 @@ void test_triggered_events() {
     EventsAndTriggers::Storage storage{};
     storage.push_back(trigger_and_events(std::make_unique<Triggers::Always>(),
                                          NormsOfA{}, Events::ChangeSlabSize{},
-                                         NormsOfB{}));
+                                         NormsOfB{},
+                                         dg::Events::ChangeFixedLtsRatio<3>{}));
     // Doesn't fire
     storage.push_back(trigger_and_events(
         std::make_unique<Triggers::Not>(std::make_unique<Triggers::Always>()),
@@ -177,6 +181,9 @@ void test_triggered_events() {
     CHECK(dynamic_cast<const NormsOfA*>(events.on_elements[0]) != nullptr);
     CHECK(dynamic_cast<const NormsOfB*>(events.on_elements[1]) != nullptr);
     CHECK(events.slab_size_changes.size() == 1);
+    REQUIRE(events.fixed_lts_ratio_changes.size() == 1);
+    CHECK(dynamic_cast<const dg::Events::ChangeFixedLtsRatio<3>*>(
+              events.fixed_lts_ratio_changes[0]) != nullptr);
   }
   {
     INFO("Completion");
@@ -189,6 +196,7 @@ void test_triggered_events() {
     CHECK(events.completed);
     CHECK(events.on_elements.empty());
     CHECK(events.slab_size_changes.empty());
+    CHECK(events.fixed_lts_ratio_changes.empty());
   }
   {
     INFO("Unsupported events fail even if their trigger doesn't fire");

@@ -14,6 +14,7 @@
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Parallel/GlobalCache.hpp"
+#include "Time/Tags/FixedLtsRatio.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
@@ -83,6 +84,21 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
           box_ptr);
     });
   }
+  // The elements step at the step of the patch (e.g. for
+  // `evolution::dg::StepChoosers::FixedLtsRatio`)
+  const auto set_fixed_lts_ratio = [&box](const auto element_box) {
+    if constexpr (db::tag_is_retrievable_v<::Tags::FixedLtsRatio,
+                                           db::DataBox<DbTagsList>>) {
+      db::mutate<::Tags::FixedLtsRatio>(
+          [](const gsl::not_null<std::optional<size_t>*> element_ratio,
+             const std::optional<size_t>& patch_ratio) {
+            *element_ratio = patch_ratio;
+          },
+          element_box, db::get<::Tags::FixedLtsRatio>(box));
+    } else {
+      (void)box, (void)element_box;
+    }
+  };
   const auto& element_ids = patch.patch_elements().element_ids();
   for (size_t i = 0;
        i < (slots.has_value() ? slots->size() : element_ids.size()); ++i) {
@@ -94,6 +110,7 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
                            db::get<::Tags::TimeStep>(box),
                            std::move(variables[slot]), [&](auto& element_box) {
                              make_box_region.reset();
+                             set_fixed_lts_ratio(make_not_null(&element_box));
                              function(element_ids[slot], element_box);
                            });
   }

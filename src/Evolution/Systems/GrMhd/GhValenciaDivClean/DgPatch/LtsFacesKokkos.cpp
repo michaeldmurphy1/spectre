@@ -5,6 +5,7 @@
 
 #ifdef SPECTRE_KOKKOS
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <iterator>
 #include <map>
@@ -111,6 +112,15 @@ void sum_couplings(
         sum(f, c, j) = result;
       });
 }
+// The step of the substep `time_step_id`, whose next substep is
+// `next_time_step_id`
+double step_of(const TimeStepId& time_step_id,
+               const TimeStepId& next_time_step_id) {
+  return next_time_step_id.substep() != 0
+             ? std::abs(next_time_step_id.step_size().value())
+             : std::abs(next_time_step_id.step_time().value() -
+                        time_step_id.step_time().value());
+}
 }  // namespace
 
 LtsFaces::LtsFaces(
@@ -122,9 +132,9 @@ LtsFaces::LtsFaces(
     std::vector<Kokkos::View<const size_t*>> points_of_faces,
     const size_t number_of_buffers)
     : patch_(patch), face_points_(face_points) {
-  const size_t step_ratio = patch_table.step_ratio(patch);
-  const auto other_ratio = [&](const size_t neighbor_patch) {
-    return patch_table.step_ratio(neighbor_patch) != step_ratio;
+  const size_t region = patch_table.region(patch);
+  const auto other_region = [&](const size_t neighbor_patch) {
+    return patch_table.region(neighbor_patch) != region;
   };
   const auto& face_directions = elements.face_directions();
   const size_t number_of_directions = face_directions.size();
@@ -136,25 +146,25 @@ LtsFaces::LtsFaces(
                                     .neighbors()
                                     .at(face_directions[face])
                                     .ids()) {
-      if (other_ratio(patch_table.location(neighbor).patch)) {
-        ERROR("The element " << elements.elements()[slot].id()
-                             << " has the FD or non-conforming neighbor "
-                             << neighbor
-                             << " in a patch of another step ratio, which "
-                                "local time stepping in patches doesn't "
-                                "support.");
+      if (other_region(patch_table.location(neighbor).patch)) {
+        ERROR("The element "
+              << elements.elements()[slot].id()
+              << " has the FD or non-conforming neighbor " << neighbor
+              << " in a patch of another equal-rate region, which "
+                 "local time stepping in patches doesn't "
+                 "support.");
       }
     }
   }
   const auto& faces = elements.exchanged_faces();
   exchanged_.resize(faces.size(), false);
   slots_.resize(number_of_directions);
-  // For each neighbor patch with another ratio, the slots of the elements
+  // For each neighbor patch with another region, the slots of the elements
   // whose faces in each direction are faces with it
   std::map<size_t, std::vector<std::vector<size_t>>> neighbor_slots{};
   for (size_t k = 0; k < faces.size(); ++k) {
     const auto& face = faces[k];
-    if (face.neighbor_patch == patch or not other_ratio(face.neighbor_patch)) {
+    if (face.neighbor_patch == patch or not other_region(face.neighbor_patch)) {
       continue;
     }
     const auto& element_id = elements.elements()[face.slot].id();
@@ -162,7 +172,8 @@ LtsFaces::LtsFaces(
         face.neighbor_has_mortars) {
       ERROR("The face of the element "
             << element_id << " in the direction " << face_directions[face.face]
-            << " has its neighbor in a patch of another step ratio and isn't "
+            << " has its neighbor in a patch of another equal-rate region and "
+               "isn't "
                "conforming with the same mesh on both sides, which local "
                "time stepping in patches doesn't support.");
     }
@@ -183,7 +194,6 @@ LtsFaces::LtsFaces(
   for (const auto& [neighbor_patch, slots] : neighbor_slots) {
     Neighbor& neighbor = neighbors_.emplace_back();
     neighbor.patch = neighbor_patch;
-    neighbor.step_ratio = patch_table.step_ratio(neighbor_patch);
     neighbor.first_group = batch;
     neighbor.is_remote = evolution::patches::is_remote(patch, neighbor_patch);
     for (size_t face = 0; face < number_of_directions; ++face) {
@@ -260,19 +270,18 @@ LtsFaces::LtsFaces(
 }
 size_t LtsFaces::number_of_buffers(
     const evolution::patches::PatchTable<3>& patch_table) {
-  size_t smallest = 0;
-  size_t largest = 0;
-  for (size_t patch = 0; patch < patch_table.number_of_patches(); ++patch) {
-    const size_t ratio = patch_table.step_ratio(patch);
-    smallest = patch == 0 ? ratio : std::min(smallest, ratio);
-    largest = std::max(largest, ratio);
+  for (size_t patch = 1; patch < patch_table.number_of_patches(); ++patch) {
+    if (patch_table.region(patch) != patch_table.region(0)) {
+      // A patch writes two substeps per step (predictor-corrector steppers),
+      // and a neighbor with steps up to `max_step_quotient` times as large
+      // reads them at the end of its step, so the patch can write the
+      // substeps of one of the neighbor's steps and a few more before the
+      // neighbor reads them. Twice that, so the patch can't overwrite a
+      // substep the neighbor still needs.
+      return 4 * max_step_quotient + 4;
+    }
   }
-  // A patch writes two substeps per step (predictor-corrector steppers), and
-  // a neighbor with steps `largest / smallest` times as large reads them at
-  // the end of its step, so the patch can write the substeps of one of the
-  // neighbor's steps and a few more before the neighbor reads them. Twice
-  // that, so the patch can't overwrite a substep the neighbor still needs.
-  return largest == smallest ? 2 : 4 * (largest / smallest) + 4;
+  return 2;
 }
 
 std::vector<size_t> LtsFaces::neighbor_patches() const {
@@ -326,6 +335,7 @@ bool LtsFaces::receive(
         remote_inbox,
     const LtsTimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id) {
+  step_ = step_of(time_step_id, next_time_step_id);
   bool received_all = true;
   size_t batch = 0;
   for (Neighbor& neighbor : neighbors_) {
@@ -368,7 +378,8 @@ bool LtsFaces::receive_local(
     return false;
   }
   const size_t slot =
-      insert_remote(exec, neighbor, messages->first, notice->integration_order);
+      insert_remote(exec, neighbor, messages->first, notice->next_time_step_id,
+                    notice->integration_order);
   for (size_t i = 0; i < neighbor->faces.size(); ++i) {
     exchange_.gather(exec, neighbor->remote[slot][i].view(), first_batch + i,
                      {}, {{neighbor->patch, notice->buffer}}, true);
@@ -399,8 +410,9 @@ bool LtsFaces::receive_remote(
   if (message == messages->second.end()) {
     return false;
   }
-  const size_t slot = insert_remote(exec, neighbor, messages->first,
-                                    message->integration_order);
+  const size_t slot =
+      insert_remote(exec, neighbor, messages->first, message->next_time_step_id,
+                    message->integration_order);
   // The first message has the layout of the data, from which the patch makes
   // its copy of the neighbor's outboxes, as `receive_remote_data()` does
   auto& remote_data = message->data;
@@ -454,7 +466,21 @@ bool LtsFaces::receive_remote(
 size_t LtsFaces::insert_remote(const Kokkos::DefaultExecutionSpace& exec,
                                const gsl::not_null<Neighbor*> neighbor,
                                const TimeStepId& time_step_id,
+                               const TimeStepId& next_time_step_id,
                                const size_t integration_order) {
+  // The outboxes hold enough substeps only for steps of neighbors up to
+  // `max_step_quotient` times as large (see `number_of_buffers()`)
+  if (const double neighbor_step = step_of(time_step_id, next_time_step_id);
+      std::max(step_, neighbor_step) >
+      1.5 * static_cast<double>(max_step_quotient) *
+          std::min(step_, neighbor_step)) {
+    ERROR("The patch " << patch_ << " steps by " << step_
+                       << " and its neighbor patch " << neighbor->patch
+                       << " by " << neighbor_step
+                       << ", but local time stepping in patches supports "
+                          "steps of neighbors that differ by at most a factor "
+                       << max_step_quotient << ".");
+  }
   const size_t slot =
       neighbor->history.insert_remote(time_step_id, integration_order);
   forget_couplings(neighbor, std::nullopt, slot);

@@ -49,10 +49,11 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * evolve all their elements in patches, and none in a `DgElementArray`. A
  * function (`PatchKind`) gives the `Kind` of each element (and ERRORs for
  * elements that patches can't evolve). All elements of a patch have the same
- * kind, i.e. method, DG mesh and step ratio, so that the patch can evolve them
- * together. The elements of a patch may be in several blocks. With local time
- * stepping, the elements of a patch step together at the slab size over their
- * step ratio, so the patch has one time step.
+ * kind, i.e. method, DG mesh and equal-rate region, so that the patch can
+ * evolve them together. The elements of a patch may be in several blocks.
+ * With local time stepping, the elements of an equal-rate region (see
+ * `evolution::dg::EqualRateRegions`) step together, so a patch has one time
+ * step.
  *
  * First, the elements in patches are divided into `number_of_partitions`
  * spatially compact partitions of about equal cost, one for each node
@@ -80,7 +81,7 @@ std::ostream& operator<<(std::ostream& os, Method method);
  * `ElementId`.
  *
  * With `multi_mesh_dg_patches` (a prototype), the DG kinds whose meshes have
- * the same bases and quadratures (and the same step ratio) form one kind of
+ * the same bases and quadratures (and the same region) form one kind of
  * patch, so a DG patch may hold elements of different meshes (e.g. of p
  * refinement). The slots of such a patch (one with more than one mesh, see
  * `has_several_meshes()`) are sorted by the number of points of their mesh,
@@ -107,11 +108,11 @@ class PatchTable {
   };
 
   /// How the elements of a patch are evolved, their DG mesh and, with local
-  /// time stepping, the ratio of the slab size to their step size
+  /// time stepping, their equal-rate region (see `region()`)
   struct Kind {
     Method method;
     Mesh<Dim> dg_mesh;
-    size_t step_ratio = 1;
+    size_t region = 0;
 
     // NOLINTNEXTLINE(google-runtime-references)
     void pup(PUP::er& p);
@@ -157,15 +158,14 @@ class PatchTable {
   /// subcell grid) or DG grid points
   static size_t number_of_points(const Kind& kind);
 
-  /// The relative cost of an element of the `kind` on the device per slab:
-  /// its number of points (see `number_of_points()`) times the cost of a point
-  /// relative to an FD cell, as measured for the elements of binary neutron
-  /// star domains on a GH200 (each patch's share of the busy GPU per point):
-  /// 2.6 for DG elements with Legendre or Chebyshev bases (7^3 cubes, whose
-  /// face operations cost about as much as their volume), 4.5 for those with
-  /// a spherical harmonic or Fourier basis (spherical shells, hollow
-  /// cylinders), and 9 for those with a Zernike basis (filled cylinders),
-  /// times the steps per slab (the `step_ratio`).
+  /// The relative cost of an element of the `kind` on the device: its number
+  /// of points (see `number_of_points()`) times the cost of a point relative
+  /// to an FD cell, as measured for the elements of binary neutron star
+  /// domains on a GH200 (each patch's share of the busy GPU per point): 2.6
+  /// for DG elements with Legendre or Chebyshev bases (7^3 cubes, whose face
+  /// operations cost about as much as their volume), 4.5 for those with a
+  /// spherical harmonic or Fourier basis (spherical shells, hollow
+  /// cylinders), and 9 for those with a Zernike basis (filled cylinders).
   static double cost(const Kind& kind);
 
   /// The number of patches
@@ -203,9 +203,10 @@ class PatchTable {
   /// How the elements of the `patch` are evolved
   Method method(size_t patch) const;
 
-  /// The ratio of the slab size to the step size of the elements of the
-  /// `patch` (1 without local time stepping)
-  size_t step_ratio(size_t patch) const;
+  /// The equal-rate region of the elements of the `patch` with local time
+  /// stepping: 0 for none, else one more than the index of the region among
+  /// the regions in the order of their `evolution::dg::EqualRateRegionId`s
+  size_t region(size_t patch) const;
 
   /// The patch and slot of the element (an ERROR if it isn't an element of
   /// the table)

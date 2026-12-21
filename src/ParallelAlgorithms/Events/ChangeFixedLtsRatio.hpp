@@ -162,6 +162,19 @@ class ChangeFixedLtsRatio : public Event,
     }
   }
 
+  /// The options, e.g. for executables that apply the event to groups of
+  /// elements
+  /// @{
+  const std::vector<std::unique_ptr<StepChooser<StepChooserUse::LtsStep>>>&
+  step_choosers() const {
+    return step_choosers_;
+  }
+  uint64_t delay_change() const { return delay_change_; }
+  const std::optional<std::vector<std::string>>& regions() const {
+    return regions_;
+  }
+  /// @}
+
   using compute_tags_for_observation_box = tmpl::list<>;
 
   // Need a const version of the full box for the step choosers, but

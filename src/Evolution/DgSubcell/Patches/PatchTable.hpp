@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -20,11 +21,14 @@
 #include "Domain/Domain.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/ElementId.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/OnlyDgBlockIds.hpp"
 #include "Evolution/DiscontinuousGalerkin/OptionTags.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/Tags.hpp"
+#include "Time/LtsMode.hpp"
+#include "Time/OptionTags/LocalTimeStepping.hpp"
 #include "Utilities/System/ParallelInfo.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -66,9 +70,9 @@ namespace evolution::dg::subcell::patches {
  * in a partition form patches of about equal cost, about
  * `patches_per_partition` per partition (see `evolution::patches::PatchTable`).
  *
- * With local time stepping, `block_step_ratios` are the ratios of the slab size
- * to the step size of the elements of each block (the `step_ratio` of their
- * kind); empty for 1 everywhere.
+ * With local time stepping, `region_of_element` gives the equal-rate region of
+ * each element (see `evolution::patches::PatchTable::region()`); without it,
+ * the elements are in none.
  */
 template <size_t Dim>
 evolution::patches::PatchTable<Dim> patch_table(
@@ -83,7 +87,7 @@ evolution::patches::PatchTable<Dim> patch_table(
         dg_patch_external_boundaries = {},
     const std::optional<size_t>& max_elements_per_dg_patch = std::nullopt,
     size_t number_of_partitions = 1, size_t patches_per_partition = 1,
-    const std::vector<size_t>& block_step_ratios = {});
+    const std::function<size_t(const ElementId<Dim>&)>& region_of_element = {});
 
 /// The patches per partition (a GPU) without a maximum number of elements per
 /// patch (see `patch_table()`): 4, with which the work of the patches on the
@@ -92,15 +96,36 @@ evolution::patches::PatchTable<Dim> patch_table(
 /// `SPECTRE_PATCHES_PER_PARTITION` (for experiments)
 size_t automatic_patches_per_partition();
 
-/// The ratio of the slab size to the step size of the elements of each block
-/// from the `evolution::patches::OptionTags::StepRatios` (by block or block
-/// group name; 1 for the blocks not listed), empty without them. ERRORs for
-/// ratios that aren't powers of 2 and for blocks listed more than once.
-std::vector<size_t> block_step_ratios(
-    const std::optional<std::map<std::string, size_t>>& step_ratios,
-    const std::vector<std::string>& block_names,
-    const std::unordered_map<std::string, std::unordered_set<std::string>>&
-        block_groups);
+/// The equal-rate region of each element in the `equal_rate_regions` (see
+/// `evolution::patches::PatchTable::region()`): 0 for none, else one more than
+/// the index of the region in the order of the regions' ids. ERRORs for
+/// elements in several regions, as the elements do on the host.
+template <size_t Dim>
+std::function<size_t(const ElementId<Dim>&)> region_of_element(
+    std::shared_ptr<const evolution::dg::EqualRateRegionsBase<Dim>>
+        equal_rate_regions);
+
+namespace PatchTable_detail {
+// The equal-rate region generators of the executable, if it has them
+template <typename Metavariables>
+struct RegionGenerators {
+  using type = tmpl::list<>;
+};
+template <typename Metavariables>
+  requires requires { typename Metavariables::equal_rate_regions; }
+struct RegionGenerators<Metavariables> {
+  using type = typename Metavariables::equal_rate_regions;
+};
+template <size_t Dim, typename Generators>
+struct RegionCreationTags {
+  using type =
+      typename evolution::dg::EqualRateRegions<Dim, Generators>::creation_tags;
+};
+template <size_t Dim>
+struct RegionCreationTags<Dim, tmpl::list<>> {
+  using type = tmpl::list<>;
+};
+}  // namespace PatchTable_detail
 
 /*!
  * \brief The patch table of `initial_table` (a table of `patch_table()`, with
@@ -140,17 +165,25 @@ template <size_t Dim>
 struct PatchTable : db::SimpleTag {
   using type = evolution::patches::PatchTable<Dim>;
   template <typename Metavariables>
-  using option_tags =
+  using region_generators =
+      typename PatchTable_detail::RegionGenerators<Metavariables>::type;
+  template <typename Metavariables>
+  using option_tags = tmpl::append<
       tmpl::list<::domain::OptionTags::DomainCreator<Dim>,
                  evolution::dg::OptionTags::OnlyDgBlocksAndGroups,
                  evolution::dg::OptionTags::Quadrature,
                  evolution::patches::OptionTags::MaxElementsPerPatch,
                  evolution::patches::OptionTags::MaxElementsPerDgPatch,
                  evolution::patches::OptionTags::Partitions,
-                 evolution::patches::OptionTags::StepRatios>;
+                 ::OptionTags::LocalTimeStepping>,
+      typename PatchTable_detail::RegionCreationTags<
+          Dim, region_generators<Metavariables>>::type>;
 
   static constexpr bool pass_metavariables = true;
-  template <typename Metavariables>
+  /// With local time stepping, the patches hold the elements of one
+  /// equal-rate region (of `Metavariables::equal_rate_regions`, whose options
+  /// are the `region_options`)
+  template <typename Metavariables, typename... RegionOptions>
   static type create_from_options(
       const std::unique_ptr<::DomainCreator<Dim>>& domain_creator,
       const std::optional<std::vector<std::string>>&
@@ -158,8 +191,18 @@ struct PatchTable : db::SimpleTag {
       const Spectral::Quadrature i1_quadrature,
       const std::optional<size_t>& max_elements_per_patch,
       const std::optional<size_t>& max_elements_per_dg_patch,
-      const std::optional<size_t>& number_of_partitions,
-      const std::optional<std::map<std::string, size_t>>& step_ratios) {
+      const std::optional<size_t>& number_of_partitions, const LtsMode lts_mode,
+      const RegionOptions&... region_options) {
+    std::function<size_t(const ElementId<Dim>&)> region_of{};
+    if constexpr (sizeof...(RegionOptions) > 0) {
+      if (lts_mode != LtsMode::Off) {
+        region_of = region_of_element<Dim>(
+            std::make_shared<const evolution::dg::EqualRateRegions<
+                Dim, region_generators<Metavariables>>>(region_options...));
+      }
+    } else {
+      (void)lts_mode;
+    }
     constexpr bool dg_patches =
         requires { typename Metavariables::dg_patch_boundary_conditions; };
     const auto domain = domain_creator->create_domain();
@@ -195,9 +238,7 @@ struct PatchTable : db::SimpleTag {
         max_elements_per_dg_patch,
         number_of_partitions.value_or(
             static_cast<size_t>(sys::number_of_nodes())),
-        automatic_patches_per_partition(),
-        block_step_ratios(step_ratios, domain_creator->block_names(),
-                          domain_creator->block_groups()));
+        automatic_patches_per_partition(), region_of);
   }
 };
 }  // namespace Tags

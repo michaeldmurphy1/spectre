@@ -274,10 +274,10 @@ class Patch {
   /// @}
 
   /// @{
-  /// With local time stepping, the neighbor patches with other step ratios
-  /// in the process (see `LtsFaces`), in increasing order, the substep of the
-  /// outboxes for them that the last `prepare_send()` wrote, and the data of
-  /// that substep for the remote ones
+  /// With local time stepping, the neighbor patches with other equal-rate
+  /// regions in the process (see `LtsFaces`), in increasing order, the substep
+  /// of the outboxes for them that the last `prepare_send()` wrote, and the
+  /// data of that substep for the remote ones
   std::vector<size_t> lts_neighbor_patches() const {
     return lts_faces_.device_neighbor_patches();
   }
@@ -288,9 +288,9 @@ class Patch {
   }
   /// @}
 
-  /// Read the data of the neighbor patches with other step ratios that the
-  /// substep to `next_time_step_id` needs from the notices in the `inbox` and
-  /// the messages of remote patches in the `remote_inbox` (see
+  /// Read the data of the neighbor patches with other equal-rate regions that
+  /// the substep to `next_time_step_id` needs from the notices in the `inbox`
+  /// and the messages of remote patches in the `remote_inbox` (see
   /// `LtsFaces::receive()`). Returns whether all of it was there. Call after
   /// `prepare_send()` and before `update_variables()`.
   bool receive_lts(
@@ -514,8 +514,8 @@ class Patch {
   size_t device_data_buffer_ = 0;
   evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
   std::vector<size_t> device_neighbor_patches_{};
-  // With local time stepping, the faces with neighbors of other step ratios,
-  // and for each face direction the slots of their elements, whose
+  // With local time stepping, the faces with neighbors of other equal-rate
+  // regions, and for each face direction the slots of their elements, whose
   // corrections aren't part of the time derivative
   LtsFaces lts_faces_{};
   std::vector<Kokkos::View<size_t*>> lts_slots_{};

@@ -64,7 +64,7 @@ template <size_t Dim>
 void PatchTable<Dim>::Kind::pup(PUP::er& p) {
   p | method;
   p | dg_mesh;
-  p | step_ratio;
+  p | region;
 }
 
 template <size_t Dim>
@@ -101,8 +101,7 @@ double PatchTable<Dim>::cost(const Kind& kind) {
       }
     }
   }
-  return cost_per_point * static_cast<double>(number_of_points(kind)) *
-         static_cast<double>(kind.step_ratio);
+  return cost_per_point * static_cast<double>(number_of_points(kind));
 }
 
 namespace {
@@ -512,7 +511,7 @@ PatchTable<Dim>::PatchTable(
              other.method == Method::DiscontinuousGalerkin and
              kinds[kind].dg_mesh.basis() == other.dg_mesh.basis() and
              kinds[kind].dg_mesh.quadrature() == other.dg_mesh.quadrature() and
-             kinds[kind].step_ratio == other.step_ratio;
+             kinds[kind].region == other.region;
     };
     const auto group = alg::find_if(patch_kinds, same_family);
     if (group == patch_kinds.end()) {
@@ -610,11 +609,11 @@ Method PatchTable<Dim>::method(const size_t patch) const {
 }
 
 template <size_t Dim>
-size_t PatchTable<Dim>::step_ratio(const size_t patch) const {
+size_t PatchTable<Dim>::region(const size_t patch) const {
   ASSERT(patch < number_of_patches(),
          "Patch " << patch << " is out of range; there are "
                   << number_of_patches() << " patches.");
-  return kinds_[patch].step_ratio;
+  return kinds_[patch].region;
 }
 
 template <size_t Dim>

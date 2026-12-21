@@ -598,17 +598,17 @@ void test_multi_mesh() {
                                         .dg_mesh);
     }
   }
-  // Pieces of several meshes keep the step ratio of their kind
-  const auto halved_step_kind = [&](const Element<2>& element) {
+  // Pieces of several meshes keep the equal-rate region of their kind
+  const auto region_kind = [&](const Element<2>& element) {
     Kind<2> kind = patch_kind(element);
-    kind.step_ratio = 2;
+    kind.region = 2;
     return kind;
   };
-  const evolution::patches::PatchTable<2> halved_steps{
-      domain.blocks(), refinement, halved_step_kind, std::nullopt, 2, 1,
+  const evolution::patches::PatchTable<2> in_region{
+      domain.blocks(), refinement, region_kind, std::nullopt, 2, 1,
       nullptr,         true};
-  for (size_t patch = 0; patch < halved_steps.number_of_patches(); ++patch) {
-    CHECK(halved_steps.step_ratio(patch) == 2);
+  for (size_t patch = 0; patch < in_region.number_of_patches(); ++patch) {
+    CHECK(in_region.region(patch) == 2);
   }
   // A layout isn't supported yet
   CHECK_THROWS_WITH(

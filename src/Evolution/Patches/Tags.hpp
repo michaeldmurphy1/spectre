@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string>
+#include <unordered_set>
 
 #include "DataStructures/DataBox/Tag.hpp"
 #include "Options/Auto.hpp"
@@ -116,5 +117,20 @@ struct TreatAllPatchesAsRemote : db::SimpleTag {
   static bool create_from_options(const bool treat_all_patches_as_remote) {
     return treat_all_patches_as_remote;
   }
+};
+
+/// The processors that the patches avoid (see
+/// `Parallel::ResourceInfo::procs_to_ignore()` and `PatchTable::procs()`), as
+/// the `PatchElementArray` placed them.
+///
+/// \details `PatchElementArray::allocate_array` sets them from the resource
+/// info of `Parallel::Main` (empty from the options), since the copy in the
+/// global cache arrives in a message of its own and may come after the
+/// patches start initializing.
+struct ProcsToIgnore : db::SimpleTag {
+  using type = std::unordered_set<size_t>;
+  using option_tags = tmpl::list<>;
+  static constexpr bool pass_metavariables = false;
+  static type create_from_options() { return {}; }
 };
 }  // namespace evolution::patches::Tags

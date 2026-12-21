@@ -973,11 +973,10 @@ struct InitializePatch {
       ::Tags::FixedLtsRatio, evolution::patches::Tags::FixedLtsRatioRequests>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
-  using simple_tags_from_options =
-      tmpl::list<domain::Tags::InitialRefinementLevels<3>,
-                 domain::Tags::InitialExtents<3>,
-                 evolution::dg::Tags::Quadrature, ::Tags::Time,
-                 ::Tags::EventsAndDenseTriggers>;
+  using simple_tags_from_options = tmpl::list<
+      domain::Tags::InitialRefinementLevels<3>, domain::Tags::InitialExtents<3>,
+      evolution::dg::Tags::Quadrature, ::Tags::Time,
+      ::Tags::EventsAndDenseTriggers, evolution::patches::Tags::ProcsToIgnore>;
   using const_global_cache_tags = tmpl::list<
       domain::Tags::Domain<3>, domain::Tags::ExternalBoundaryConditions<3>,
       fd::Tags::Reconstructor<System>, fd::Tags::FilterOptions,
@@ -1013,7 +1012,8 @@ struct InitializePatch {
     const auto& exec = Parallel::device_execution_space();
     auto procs =
         db::get<evolution::dg::subcell::patches::Tags::PatchTable<3>>(box)
-            .procs(cache, cache.get_resource_info().procs_to_ignore());
+            .procs(cache,
+                   db::get<evolution::patches::Tags::ProcsToIgnore>(box));
     db::mutate<Tags::PatchProcs>(
         [&procs](const gsl::not_null<std::vector<size_t>*> patch_procs) {
           *patch_procs = std::move(procs);

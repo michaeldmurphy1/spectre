@@ -100,7 +100,7 @@ struct PatchElementArray {
 
   static void allocate_array(
       Parallel::CProxy_GlobalCache<Metavariables>& global_cache,
-      const tuples::tagged_tuple_from_typelist<simple_tags_from_options>&
+      tuples::tagged_tuple_from_typelist<simple_tags_from_options>
           initialization_items,
       const tuples::tagged_tuple_from_typelist<array_allocation_tags>&
       /*array_allocation_items*/
@@ -114,6 +114,13 @@ struct PatchElementArray {
     const size_t number_of_patches = patch_table.number_of_patches();
     const auto procs = patch_table.procs(local_cache, procs_to_ignore);
     Parallel::printf("%s\n", partition_summary(patch_table));
+    // The patches read the processors to avoid from their DataBox, since the
+    // resource info of the global cache may not be set yet when they
+    // initialize
+    if constexpr (tmpl::list_contains_v<simple_tags_from_options,
+                                        Tags::ProcsToIgnore>) {
+      get<Tags::ProcsToIgnore>(initialization_items) = procs_to_ignore;
+    }
     for (size_t patch = 0; patch < number_of_patches; ++patch) {
       patch_element_array(static_cast<int>(patch))
           .insert(global_cache, initialization_items, procs[patch]);

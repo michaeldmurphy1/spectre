@@ -29,6 +29,7 @@
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/PrepareExchangeKokkos.hpp"
+#include "Evolution/Patches/Tags.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FdPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FiniteDifference/Tag.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/FixConservatives.hpp"
@@ -95,7 +96,8 @@ fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
   const double time = db::get<::Tags::Time>(box);
   evolution::patches::prepare_exchange(
       patch,
-      patch_table.procs(cache, cache.get_resource_info().procs_to_ignore()),
+      patch_table.procs(cache,
+                        db::get<evolution::patches::Tags::ProcsToIgnore>(box)),
       cache);
 
   const auto& exec = Parallel::device_execution_space();
@@ -143,7 +145,8 @@ struct InitializePatch {
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options =
       tmpl::list<domain::Tags::InitialRefinementLevels<3>, ::Tags::Time,
-                 ::Tags::EventsAndDenseTriggers>;
+                 ::Tags::EventsAndDenseTriggers,
+                 evolution::patches::Tags::ProcsToIgnore>;
   using const_global_cache_tags =
       tmpl::list<domain::Tags::Domain<3>, fd::Tags::Reconstructor,
                  evolution::Tags::BoundaryCorrection,

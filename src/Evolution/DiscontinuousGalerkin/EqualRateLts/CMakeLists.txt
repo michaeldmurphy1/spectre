@@ -5,6 +5,7 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  BlockEqualRateRegions.hpp
   ChangeFixedLtsRatio.hpp
   EqualRateRegionGenerator.hpp
   EqualRateRegions.hpp
@@ -16,6 +17,7 @@ spectre_target_headers(
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  BlockEqualRateRegions.cpp
   ChangeFixedLtsRatio.cpp
   EqualRateRegions.cpp
   FixedLtsRatio.cpp

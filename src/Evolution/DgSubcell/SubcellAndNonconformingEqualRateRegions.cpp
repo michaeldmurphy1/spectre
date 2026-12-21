@@ -18,6 +18,7 @@
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/ElementId.hpp"
 #include "Domain/Structure/Side.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/BlockEqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/EqualRateRegions.tpp"
 #include "Evolution/DiscontinuousGalerkin/OnlyDgBlockIds.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -298,11 +299,16 @@ GENERATE_INSTANTIATIONS(INSTANTIATE, (1, 2, 3))
 
 #define DIM(data) BOOST_PP_TUPLE_ELEM(0, data)
 
-#define INSTANTIATE(_, data)                      \
-  template class evolution::dg::EqualRateRegions< \
-      DIM(data),                                  \
-      tmpl::list<evolution::dg::subcell::         \
-                     SubcellAndNonconformingEqualRateRegions<DIM(data)>>>;
+#define INSTANTIATE(_, data)                                               \
+  template class evolution::dg::EqualRateRegions<                          \
+      DIM(data),                                                           \
+      tmpl::list<evolution::dg::subcell::                                  \
+                     SubcellAndNonconformingEqualRateRegions<DIM(data)>>>; \
+  template class evolution::dg::EqualRateRegions<                          \
+      DIM(data),                                                           \
+      tmpl::list<evolution::dg::subcell::                                  \
+                     SubcellAndNonconformingEqualRateRegions<DIM(data)>,   \
+                 evolution::dg::BlockEqualRateRegions<DIM(data)>>>;
 
 GENERATE_INSTANTIATIONS(INSTANTIATE, (1, 2, 3))
 

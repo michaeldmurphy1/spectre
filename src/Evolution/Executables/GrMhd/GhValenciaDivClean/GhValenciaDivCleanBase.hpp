@@ -59,6 +59,7 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/ComputeTimeDerivative.hpp"
 #include "Evolution/DiscontinuousGalerkin/CleanMortarHistory.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgElementArray.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/BlockEqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/ChangeFixedLtsRatio.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/FixedLtsRatio.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/NonconformingEqualRateRegions.hpp"
@@ -806,11 +807,14 @@ struct GhValenciaDivCleanTemplateBase<
           grmhd::GhValenciaDivClean::subcell::FixConservativesAndComputePrims<
               ordered_list_of_primitive_recovery_schemes, system>>>;
 
+  // The regions that the input file lists are whole blocks
   using equal_rate_regions = tmpl::conditional_t<
       use_dg_subcell,
       tmpl::list<evolution::dg::subcell::
-                     SubcellAndNonconformingEqualRateRegions<volume_dim>>,
-      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>>>;
+                     SubcellAndNonconformingEqualRateRegions<volume_dim>,
+                 evolution::dg::BlockEqualRateRegions<volume_dim>>,
+      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>,
+                 evolution::dg::BlockEqualRateRegions<volume_dim>>>;
 
   using dg_step_actions = tmpl::flatten<tmpl::list<
       evolution::dg::Actions::ComputeTimeDerivative<

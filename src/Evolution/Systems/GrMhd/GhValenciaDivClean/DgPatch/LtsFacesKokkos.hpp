@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
@@ -69,9 +70,19 @@ namespace grmhd::GhValenciaDivClean::dg_patch {
  * the outboxes for local time stepping), which the patch keeps until it reads
  * it.
  *
- * The patch's elements may have neighbors in patches of other regions only on
- * faces that are conforming and have the same mesh on both sides (no
- * projection, h refinement, FD or non-conforming neighbors).
+ * Faces whose neighbor has another mesh or whose face has several neighbors
+ * (h refinement) have their data on mortars: as `ApplyBoundaryCorrections`
+ * does on the host, the patch keeps the data of their substeps on the mortars,
+ * computes the boundary corrections of a pair there and projects them back
+ * onto the face before filtering and lifting them, so that the corrections of
+ * the several mortars of a face add up. The patch projects its data onto these
+ * mortars itself (when it writes the outboxes), and leaves the faces out of
+ * the projections of its other faces.
+ *
+ * The patch's elements may not have FD or non-conforming neighbors in patches
+ * of other regions (an ERROR), which equal-rate regions never do (see
+ * `evolution::dg::subcell::SubcellEqualRateRegion` and
+ * `evolution::dg::NonconformingEqualRateRegions`).
  */
 class LtsFaces {
  public:
@@ -92,17 +103,14 @@ class LtsFaces {
   LtsFaces() = default;
 
   /// The faces of the `patch` of the `patch_table` among the
-  /// `elements.exchanged_faces()` (whose data is in the batches
-  /// `exchange_batches`, see `DeviceFaceExchange`) whose neighbors are in
-  /// patches of other equal-rate regions. `face_points` are the points of the
-  /// faces in each direction (padded with several meshes, when
-  /// `points_of_faces[face]` are the points of each element's face, else it
-  /// is empty). ERRORs for faces that aren't supported (see the class
-  /// description).
+  /// `elements.exchanged_faces()` whose neighbors are in patches of other
+  /// equal-rate regions. `face_points` are the points of the faces in each
+  /// direction (padded with several meshes, when `points_of_faces[face]` are
+  /// the points of each element's face, else it is empty). ERRORs for faces
+  /// that aren't supported (see the class description).
   LtsFaces(const Kokkos::DefaultExecutionSpace& exec, size_t patch,
            const evolution::patches::PatchTable<3>& patch_table,
            const evolution::dg::dg_patch::DgPatchElements& elements,
-           const std::vector<std::pair<size_t, size_t>>& exchange_batches,
            const std::vector<size_t>& face_points,
            std::vector<Kokkos::View<const size_t*>> points_of_faces,
            size_t number_of_buffers);
@@ -125,9 +133,18 @@ class LtsFaces {
   /// faces with neighbors of other equal-rate regions
   const std::vector<bool>& exchanged() const { return exchanged_; }
 
-  /// The slots of the elements whose faces in each direction have neighbors
-  /// of other equal-rate regions
+  /// The slots of the elements whose faces in each direction have one
+  /// neighbor (one mortar), in another equal-rate region: their corrections
+  /// aren't part of the time derivative. (Faces with several mortars may
+  /// have neighbors in the region too.)
   const std::vector<std::vector<size_t>>& slots() const { return slots_; }
+
+  /// The slots of the elements whose faces in each direction have their data
+  /// on their points (not on mortars) and a neighbor in another equal-rate
+  /// region, whose data the patch doesn't gather
+  const std::vector<std::vector<size_t>>& unprojected_slots() const {
+    return unprojected_slots_;
+  }
 
   /// The neighbor patches with other equal-rate regions, in increasing order
   std::vector<size_t> neighbor_patches() const;
@@ -139,8 +156,10 @@ class LtsFaces {
   std::vector<std::pair<size_t, std::vector<size_t>>> groups() const;
 
   /// Write the packaged data of the faces into the next substep of the
-  /// outboxes, from the `batches` of the exchange. The patch notifies the
-  /// neighbors with `buffer()` after waiting for the device.
+  /// outboxes, from the packaged data of the faces in each direction (the
+  /// first `batches`), projected onto the mortars of the faces with mortars.
+  /// The patch notifies the neighbors with `buffer()` after waiting for the
+  /// device.
   void write(const Kokkos::DefaultExecutionSpace& exec,
              const std::vector<ConstView>& batches);
   /// The substep of the outboxes that the last `write()` wrote
@@ -230,15 +249,34 @@ class LtsFaces {
   using CouplingStorage = Kokkos::View<double****, Kokkos::LayoutLeft,
                                        Kokkos::DefaultExecutionSpace>;
 
+  // The projections of the data of a group of faces with mortars (of one
+  // mesh, onto mortars of one mesh and size) onto their mortars and back, and
+  // scratch data: the patch's packaged data on the faces and on the mortars
+  // (written into the outboxes), and the corrections of a coupling on the
+  // faces
+  struct Projection {
+    DeviceMatrixStages to_mortar{};
+    DeviceMatrixStages from_mortar{};
+    PackagedData local_on_faces{};
+    PackagedData local_on_mortars{};
+    Corrections corrections_on_faces{};
+  };
+
   // A neighbor patch with another equal-rate region
   struct Neighbor {
     size_t patch = 0;
-    // The directions (indices of the face directions) with faces with the
-    // neighbor, and for each the slots of their elements (the faces of the
-    // compact batches) and, with several meshes, their numbers of points
+    // The groups of faces with the neighbor: the direction (index of the face
+    // directions) of each, the slots of their elements (the faces of the
+    // compact batches) and, with several meshes, their numbers of points.
+    // The faces of a group have their data either on their points (padded
+    // with several meshes) or on mortars (see `Projection`), with
+    // `data_points` points, and `face_points` points.
     std::vector<size_t> faces{};
     std::vector<std::vector<size_t>> host_slots{};
     std::vector<Kokkos::View<size_t*>> slots{};
+    std::vector<size_t> face_points{};
+    std::vector<size_t> data_points{};
+    std::vector<std::optional<Projection>> projections{};
     // The group (see `groups()`) of the first of the `faces`
     size_t first_group = 0;
     std::vector<Kokkos::View<size_t*>> points{};
@@ -304,7 +342,7 @@ class LtsFaces {
                        gsl::not_null<Neighbor*> neighbor,
                        const TimeStepId& time_step_id,
                        const TimeStepId& next_time_step_id,
-                       size_t integration_order);
+                       size_t integration_order) const;
   // Forget the couplings of the data that a new entry replaces in its slot
   static void forget_couplings(gsl::not_null<Neighbor*> neighbor,
                                std::optional<size_t> local_slot,
@@ -317,6 +355,7 @@ class LtsFaces {
   size_t patch_ = 0;
   std::vector<bool> exchanged_{};
   std::vector<std::vector<size_t>> slots_{};
+  std::vector<std::vector<size_t>> unprojected_slots_{};
   std::vector<size_t> face_points_{};
   std::vector<Neighbor> neighbors_{};
   evolution::dg::dg_patch::DeviceFaceExchange exchange_{};

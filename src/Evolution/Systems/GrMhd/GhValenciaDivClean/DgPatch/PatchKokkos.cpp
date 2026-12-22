@@ -522,9 +522,33 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     }
   }
 
-  // The exchanged faces whose data is projected onto their mortars, whose
-  // corrections the device computes on the mortars, grouped by direction and
-  // mortar
+  // With local time stepping, the faces with neighbors of other equal-rate
+  // regions, which are exchanged separately, whose corrections aren't part of
+  // the time derivative, and which project their data onto their mortars
+  // themselves
+  {
+    std::vector<size_t> face_points{};
+    std::vector<Kokkos::View<const size_t*>> points_of_faces{};
+    for (size_t face = 0; face < face_directions.size(); ++face) {
+      face_points.push_back(packaged_data_[face].number_of_grid_points());
+      points_of_faces.emplace_back(
+          meshes.has_several_meshes()
+              ? Kokkos::View<
+                    const size_t*>{meshes.device_tables().face_points
+                                       [face_directions[face].dimension()]}
+              : Kokkos::View<const size_t*>{});
+    }
+    lts_faces_ = LtsFaces{exec,
+                          patch,
+                          patch_table,
+                          patch_elements_,
+                          face_points,
+                          std::move(points_of_faces),
+                          LtsFaces::number_of_buffers(patch_table)};
+  }
+  // The other exchanged faces whose data is projected onto their mortars,
+  // whose corrections the device computes on the mortars, grouped by
+  // direction and mortar
   const auto add_mortar_face =
       [this](const size_t index, const size_t face, const size_t slot,
              const Mesh<2>& face_mesh, const Mesh<2>& mortar_mesh,
@@ -566,7 +590,9 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   std::map<std::pair<size_t, size_t>, size_t> mortars_of_face{};
   for (size_t k = 0; k < exchanged_faces.size(); ++k) {
     const auto& exchanged = exchanged_faces[k];
-    if (exchanged.projected and patch_elements_.has_several_meshes()) {
+    if (lts_faces_.exchanged()[k]) {
+      // (Its face's other mortars may be exchanged here)
+    } else if (exchanged.projected and patch_elements_.has_several_meshes()) {
       const size_t index =
           mortars_of_face[std::pair{exchanged.slot, exchanged.face}]++;
       auto& groups = projected_faces[exchanged.face];
@@ -778,25 +804,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   // regions, which are exchanged separately and whose corrections aren't part
   // of the time derivative
   {
-    std::vector<size_t> face_points{};
-    std::vector<Kokkos::View<const size_t*>> points_of_faces{};
-    for (size_t face = 0; face < face_directions.size(); ++face) {
-      face_points.push_back(packaged_data_[face].number_of_grid_points());
-      points_of_faces.emplace_back(
-          meshes.has_several_meshes()
-              ? Kokkos::View<
-                    const size_t*>{meshes.device_tables().face_points
-                                       [face_directions[face].dimension()]}
-              : Kokkos::View<const size_t*>{});
-    }
-    lts_faces_ = LtsFaces{exec,
-                          patch,
-                          patch_table,
-                          patch_elements_,
-                          exchange_batches,
-                          face_points,
-                          std::move(points_of_faces),
-                          LtsFaces::number_of_buffers(patch_table)};
     // The elements of each group among those of each shell filter, which
     // filter only those
     for (const auto& [face, group_slots] : lts_faces_.groups()) {
@@ -832,14 +839,17 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         host_slots(k) = slots[k];
       }
       Kokkos::deep_copy(exec, device_slots, host_slots);
-      if (not slots.empty()) {
+      if (const auto& unprojected_slots =
+              lts_faces_.empty() ? std::vector<size_t>{}
+                                 : lts_faces_.unprojected_slots()[face];
+          not unprojected_slots.empty()) {
         // Their exterior data isn't gathered
         const auto host_at_face_points = Kokkos::create_mirror(
             Kokkos::HostSpace{}, boundary_terms_at_face_points_[face]);
         Kokkos::deep_copy(exec, host_at_face_points,
                           boundary_terms_at_face_points_[face]);
         exec.fence("DG patch LTS faces");
-        for (const size_t slot : slots) {
+        for (const size_t slot : unprojected_slots) {
           host_at_face_points(slot) = false;
         }
         Kokkos::deep_copy(exec, boundary_terms_at_face_points_[face],

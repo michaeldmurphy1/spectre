@@ -28,6 +28,8 @@
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
+#include "NumericalAlgorithms/Spectral/Mesh.hpp"
+#include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/BoundarySlotHistory.hpp"
@@ -156,14 +158,13 @@ void pup_view(PUP::er& p, ViewType& view) {
 }
 }  // namespace
 
-LtsFaces::LtsFaces(
-    const Kokkos::DefaultExecutionSpace& exec, const size_t patch,
-    const evolution::patches::PatchTable<3>& patch_table,
-    const evolution::dg::dg_patch::DgPatchElements& elements,
-    const std::vector<std::pair<size_t, size_t>>& exchange_batches,
-    const std::vector<size_t>& face_points,
-    std::vector<Kokkos::View<const size_t*>> points_of_faces,
-    const size_t number_of_buffers)
+LtsFaces::LtsFaces(const Kokkos::DefaultExecutionSpace& exec,
+                   const size_t patch,
+                   const evolution::patches::PatchTable<3>& patch_table,
+                   const evolution::dg::dg_patch::DgPatchElements& elements,
+                   const std::vector<size_t>& face_points,
+                   std::vector<Kokkos::View<const size_t*>> points_of_faces,
+                   const size_t number_of_buffers)
     : patch_(patch), face_points_(face_points) {
   const size_t region = patch_table.region(patch);
   const auto other_region = [&](const size_t neighbor_patch) {
@@ -192,83 +193,130 @@ LtsFaces::LtsFaces(
   const auto& faces = elements.exchanged_faces();
   exchanged_.resize(faces.size(), false);
   slots_.resize(number_of_directions);
-  // For each neighbor patch with another region, the slots of the elements
-  // whose faces in each direction are faces with it
-  std::map<size_t, std::vector<std::vector<size_t>>> neighbor_slots{};
+  unprojected_slots_.resize(number_of_directions);
+  // The groups of the faces of each neighbor patch with another region: the
+  // faces in one direction with their data on their points, or those whose
+  // data is projected onto mortars of one mesh and size from faces of one
+  // mesh (see `Projection`), as their indices among the exchanged faces
+  struct GroupKey {
+    size_t face = 0;
+    bool projected = false;
+    Mesh<2> face_mesh{};
+    Mesh<2> mortar_mesh{};
+    std::array<Spectral::SegmentSize, 2> mortar_size{};
+    bool operator==(const GroupKey& rhs) const = default;
+  };
+  std::map<size_t, std::vector<std::pair<GroupKey, std::vector<size_t>>>>
+      neighbor_groups{};
   for (size_t k = 0; k < faces.size(); ++k) {
     const auto& face = faces[k];
     if (face.neighbor_patch == patch or not other_region(face.neighbor_patch)) {
       continue;
     }
-    const auto& element_id = elements.elements()[face.slot].id();
-    if (face.projected or face.number_of_mortars != 1 or
-        face.neighbor_has_mortars) {
-      ERROR("The face of the element "
-            << element_id << " in the direction " << face_directions[face.face]
-            << " has its neighbor in a patch of another equal-rate region and "
-               "isn't "
-               "conforming with the same mesh on both sides, which local "
-               "time stepping in patches doesn't support.");
-    }
     exchanged_[k] = true;
-    slots_[face.face].push_back(face.slot);
-    auto& slots = neighbor_slots[face.neighbor_patch];
-    slots.resize(number_of_directions);
-    slots[face.face].push_back(face.slot);
+    if (face.number_of_mortars == 1) {
+      slots_[face.face].push_back(face.slot);
+    }
+    GroupKey key{.face = face.face, .projected = face.projected};
+    if (face.projected) {
+      key.face_mesh = elements.slot_meshes()[face.slot].on_interface(
+          face_directions[face.face].dimension());
+      key.mortar_mesh = face.mortar_mesh;
+      key.mortar_size = face.mortar_size;
+    } else {
+      unprojected_slots_[face.face].push_back(face.slot);
+    }
+    auto& groups = neighbor_groups[face.neighbor_patch];
+    auto group = std::ranges::find_if(
+        groups, [&key](const auto& entry) { return entry.first == key; });
+    if (group == groups.end()) {
+      group = groups.insert(groups.end(), {key, {}});
+    }
+    group->second.push_back(k);
   }
-  if (neighbor_slots.empty()) {
+  if (neighbor_groups.empty()) {
     return;
   }
-  // The exchange gathers the neighbors' data into the compact batches of
-  // each neighbor and direction (numbered in that order), at the index of
-  // the face among them
-  std::vector<std::pair<size_t, size_t>> destinations = exchange_batches;
-  size_t batch = 0;
-  for (const auto& [neighbor_patch, slots] : neighbor_slots) {
+  // The exchange writes the data of the faces from the patch's packaged data
+  // of each direction, or for faces with mortars from the data on the mortars
+  // of their group (numbered after the directions, in the order of the
+  // groups), and gathers the neighbors' data into the compact batches of the
+  // groups (numbered in the order of the neighbors and their groups), at the
+  // index of the face in its group
+  std::vector<std::pair<size_t, size_t>> sources(faces.size());
+  std::vector<std::pair<size_t, size_t>> destinations(faces.size());
+  size_t group_index = 0;
+  size_t projected_index = 0;
+  for (const auto& [neighbor_patch, groups] : neighbor_groups) {
     Neighbor& neighbor = neighbors_.emplace_back();
     neighbor.patch = neighbor_patch;
-    neighbor.first_group = batch;
+    neighbor.first_group = group_index;
     neighbor.is_remote = evolution::patches::is_remote(patch, neighbor_patch);
-    for (size_t face = 0; face < number_of_directions; ++face) {
-      if (slots[face].empty()) {
-        continue;
+    for (const auto& [key, group_faces] : groups) {
+      const size_t face = key.face;
+      std::vector<size_t> slots{};
+      for (size_t j = 0; j < group_faces.size(); ++j) {
+        const size_t k = group_faces[j];
+        slots.push_back(faces[k].slot);
+        sources[k] = key.projected
+                         ? std::pair{number_of_directions + projected_index, j}
+                         : std::pair{face, faces[k].slot};
+        destinations[k] = {group_index, j};
       }
-      for (size_t k = 0; k < faces.size(); ++k) {
-        if (exchanged_[k] and faces[k].neighbor_patch == neighbor_patch and
-            faces[k].face == face) {
-          const auto j = static_cast<size_t>(
-              std::distance(slots[face].begin(),
-                            std::ranges::find(slots[face], faces[k].slot)));
-          destinations[k] = {batch, j};
-        }
-      }
-      ++batch;
+      const size_t number_of_faces = slots.size();
       neighbor.faces.push_back(face);
-      neighbor.host_slots.push_back(slots[face]);
-      neighbor.slots.push_back(to_device(exec, slots[face]));
-      if (points_of_faces[face].extent(0) > 0) {
-        const auto host_points = Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace{}, points_of_faces[face]);
-        std::vector<size_t> points{};
-        for (const size_t slot : slots[face]) {
-          points.push_back(host_points(slot));
-        }
-        neighbor.points.push_back(to_device(exec, points));
-      } else {
+      neighbor.host_slots.push_back(slots);
+      neighbor.slots.push_back(to_device(exec, slots));
+      if (key.projected) {
+        // The faces of the group have one mesh, at the first of their (padded)
+        // points
+        const size_t points_of_face = key.face_mesh.number_of_grid_points();
+        const size_t points_of_mortar = key.mortar_mesh.number_of_grid_points();
+        neighbor.face_points.push_back(points_of_face);
+        neighbor.data_points.push_back(points_of_mortar);
         neighbor.points.emplace_back();
+        Projection& projection = neighbor.projections.emplace_back().emplace();
+        std::tie(projection.to_mortar, projection.from_mortar) =
+            evolution::dg::dg_patch::device_mortar_projections(
+                key.face_mesh, key.mortar_mesh, key.mortar_size);
+        projection.local_on_faces =
+            PackagedData{exec, points_of_face, number_of_faces};
+        projection.local_on_mortars =
+            PackagedData{exec, points_of_mortar, number_of_faces};
+        projection.corrections_on_faces =
+            Corrections{exec, points_of_face, number_of_faces};
+        ++projected_index;
+      } else {
+        neighbor.face_points.push_back(face_points_[face]);
+        neighbor.data_points.push_back(face_points_[face]);
+        neighbor.projections.emplace_back();
+        if (points_of_faces[face].extent(0) > 0) {
+          const auto host_points = Kokkos::create_mirror_view_and_copy(
+              Kokkos::HostSpace{}, points_of_faces[face]);
+          std::vector<size_t> points{};
+          points.reserve(slots.size());
+          for (const size_t slot : slots) {
+            points.push_back(host_points(slot));
+          }
+          neighbor.points.push_back(to_device(exec, points));
+        } else {
+          neighbor.points.emplace_back();
+        }
       }
-      neighbor.corrections.emplace_back(exec, face_points_[face],
-                                        slots[face].size());
+      neighbor.corrections.emplace_back(exec, neighbor.data_points.back(),
+                                        number_of_faces);
       // Zero, so that the padding of faces of patches with several meshes is
       // valid for the filters
       Kokkos::deep_copy(exec, neighbor.corrections.back().view(), 0.0);
-      neighbor.sums.emplace_back(exec, face_points_[face], slots[face].size());
+      neighbor.sums.emplace_back(exec, neighbor.face_points.back(),
+                                 number_of_faces);
       neighbor.couplings.emplace_back(
           Kokkos::view_alloc(exec, "DG patch LTS couplings"),
-          face_points_[face],
+          neighbor.face_points.back(),
           Variables<subcell::evolved_tags_on_device>::
               number_of_independent_components,
-          slots[face].size(), 0);
+          number_of_faces, 0);
+      ++group_index;
     }
   }
   exchange_ = evolution::dg::dg_patch::DeviceFaceExchange{
@@ -276,7 +324,7 @@ LtsFaces::LtsFaces(
       patch,
       elements,
       Variables<packaged_data_tags>::number_of_independent_components,
-      exchange_batches,
+      sources,
       destinations,
       exchanged_,
       "dg_lts",
@@ -301,6 +349,7 @@ LtsFaces::LtsFaces(
   }
   exec.fence("DG patch LTS faces");
 }
+
 size_t LtsFaces::number_of_buffers(
     const evolution::patches::PatchTable<3>& patch_table) {
   for (size_t patch = 1; patch < patch_table.number_of_patches(); ++patch) {
@@ -341,7 +390,26 @@ void LtsFaces::write(const Kokkos::DefaultExecutionSpace& exec,
   if (empty()) {
     return;
   }
-  buffer_ = exchange_.write(exec, batches);
+  // The packaged data of each direction, followed by that on the mortars of
+  // the groups with mortars (see the constructor)
+  std::vector<ConstView> sources(
+      batches.begin(),
+      batches.begin() + static_cast<std::ptrdiff_t>(face_points_.size()));
+  for (Neighbor& neighbor : neighbors_) {
+    for (size_t i = 0; i < neighbor.faces.size(); ++i) {
+      if (not neighbor.projections[i].has_value()) {
+        continue;
+      }
+      Projection& projection = *neighbor.projections[i];
+      evolution::dg::dg_patch::gather_device_elements(
+          exec, projection.local_on_faces.view(), batches[neighbor.faces[i]],
+          neighbor.slots[i]);
+      projection.to_mortar.apply(exec, projection.local_on_mortars.view(),
+                                 projection.local_on_faces.view());
+      sources.emplace_back(projection.local_on_mortars.view());
+    }
+  }
+  buffer_ = exchange_.write(exec, sources);
   remote_outboxes_.enqueue(exec, buffer_);
 }
 
@@ -500,7 +568,7 @@ size_t LtsFaces::insert_remote(const Kokkos::DefaultExecutionSpace& exec,
                                const gsl::not_null<Neighbor*> neighbor,
                                const TimeStepId& time_step_id,
                                const TimeStepId& next_time_step_id,
-                               const size_t integration_order) {
+                               const size_t integration_order) const {
   // The outboxes hold enough substeps only for steps of neighbors up to
   // `max_step_quotient` times as large (see `number_of_buffers()`)
   if (const double neighbor_step = step_of(time_step_id, next_time_step_id);
@@ -520,7 +588,7 @@ size_t LtsFaces::insert_remote(const Kokkos::DefaultExecutionSpace& exec,
   if (slot >= neighbor->remote.size()) {
     auto& batches = neighbor->remote.emplace_back();
     for (size_t i = 0; i < neighbor->faces.size(); ++i) {
-      batches.emplace_back(exec, face_points_[neighbor->faces[i]],
+      batches.emplace_back(exec, neighbor->data_points[i],
                            neighbor->slots[i].extent(0));
     }
   }
@@ -540,18 +608,28 @@ void LtsFaces::record(const Kokkos::DefaultExecutionSpace& exec,
       auto& batches = neighbor.local.emplace_back();
       auto& magnitudes = neighbor.local_magnitudes.emplace_back();
       for (size_t i = 0; i < neighbor.faces.size(); ++i) {
-        batches.emplace_back(exec, face_points_[neighbor.faces[i]],
+        batches.emplace_back(exec, neighbor.data_points[i],
                              neighbor.slots[i].extent(0));
         magnitudes.emplace_back(Kokkos::view_alloc(exec, "DG patch LTS faces"),
-                                face_points_[neighbor.faces[i]],
+                                neighbor.face_points[i],
                                 neighbor.slots[i].extent(0));
       }
     }
     for (size_t i = 0; i < neighbor.faces.size(); ++i) {
       const size_t face = neighbor.faces[i];
-      evolution::dg::dg_patch::gather_device_elements(
-          exec, neighbor.local[slot][i].view(), packaged_data[face].view(),
-          neighbor.slots[i]);
+      if (neighbor.projections[i].has_value()) {
+        // On the mortars, as `write()` projected it
+        Projection& projection = *neighbor.projections[i];
+        evolution::dg::dg_patch::gather_device_elements(
+            exec, projection.local_on_faces.view(), packaged_data[face].view(),
+            neighbor.slots[i]);
+        projection.to_mortar.apply(exec, neighbor.local[slot][i].view(),
+                                   projection.local_on_faces.view());
+      } else {
+        evolution::dg::dg_patch::gather_device_elements(
+            exec, neighbor.local[slot][i].view(), packaged_data[face].view(),
+            neighbor.slots[i]);
+      }
       gather_magnitudes(exec, neighbor.local_magnitudes[slot][i],
                         magnitudes_of_normals[face], neighbor.slots[i]);
     }
@@ -597,25 +675,32 @@ size_t LtsFaces::coupling(const Kokkos::DefaultExecutionSpace& exec,
                      storage.extent(1), storage.extent(2),
                      std::max(size_t{8}, 2 * storage.extent(3)));
     }
-    // The boundary corrections of the pair's faces, filtered as
-    // `compute_correction_coupling` does on the host (on all faces of the
-    // direction, which the filters act on)
+    // The boundary corrections of the pair's faces (on their mortars, then
+    // projected onto the faces), filtered as `compute_correction_coupling`
+    // does on the host (on all faces of the direction, which the filters act
+    // on)
     boundary_terms_on_device(exec, make_not_null(&neighbor->corrections[i]),
                              neighbor->local[local_slot][i],
                              neighbor->remote[remote_slot][i], {},
                              neighbor->points[i]);
+    const Corrections& corrections =
+        neighbor->projections[i].has_value()
+            ? neighbor->projections[i]->corrections_on_faces
+            : neighbor->corrections[i];
+    if (neighbor->projections[i].has_value()) {
+      neighbor->projections[i]->from_mortar.apply(
+          exec, corrections.view(), neighbor->corrections[i].view());
+    }
     if (filter != nullptr) {
       evolution::dg::dg_patch::scatter_device_elements(
-          exec, filtered_[face].view(), neighbor->corrections[i].view(),
-          neighbor->slots[i]);
+          exec, filtered_[face].view(), corrections.view(), neighbor->slots[i]);
       (*filter)(face, filtered_[face].view(), neighbor->first_group + i);
       evolution::dg::dg_patch::gather_device_elements(
-          exec, neighbor->corrections[i].view(), filtered_[face].view(),
-          neighbor->slots[i]);
+          exec, corrections.view(), filtered_[face].view(), neighbor->slots[i]);
     }
     // Times the magnitude of the normal of the local data, which the lift
     // would multiply by
-    store_coupling(exec, storage, entry, neighbor->corrections[i].view(),
+    store_coupling(exec, storage, entry, corrections.view(),
                    neighbor->local_magnitudes[local_slot][i],
                    neighbor->points[i]);
   }

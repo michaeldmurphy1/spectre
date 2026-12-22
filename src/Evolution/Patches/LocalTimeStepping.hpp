@@ -21,9 +21,8 @@ namespace evolution::patches {
  * `evolution::dg::EqualRateRegions`), which step together at the slab size
  * over the `::Tags::FixedLtsRatio` of the patch, as the elements of the region
  * do on the host, and the faces between patches of different regions get the
- * boundary corrections of local time stepping. This needs a variable-order
- * time stepper, which starts at its lowest order instead of with a self
- * start: the self start would step all elements alike.
+ * boundary corrections of local time stepping. As on the host, this needs a
+ * time stepper that supports local time stepping (an `LtsTimeStepper`).
  */
 template <size_t Dim>
 void check_local_time_stepping(LtsMode lts_mode,

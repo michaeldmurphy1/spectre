@@ -30,6 +30,7 @@
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryTermsKokkos.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "NumericalAlgorithms/Spectral/SegmentSize.hpp"
+#include "Time/SelfStart.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/BoundarySlotHistory.hpp"
@@ -436,6 +437,10 @@ bool LtsFaces::receive(
         remote_inbox,
     const LtsTimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id) {
+  // The steps of the self start (which goes back to its start) aren't the
+  // steps of the evolution
+  self_starting_ = ::SelfStart::is_self_starting(time_step_id) or
+                   ::SelfStart::is_self_starting(next_time_step_id);
   step_ = step_of(time_step_id, next_time_step_id);
   bool received_all = true;
   size_t batch = 0;
@@ -572,9 +577,11 @@ size_t LtsFaces::insert_remote(const Kokkos::DefaultExecutionSpace& exec,
   // The outboxes hold enough substeps only for steps of neighbors up to
   // `max_step_quotient` times as large (see `number_of_buffers()`)
   if (const double neighbor_step = step_of(time_step_id, next_time_step_id);
+      not self_starting_ and not ::SelfStart::is_self_starting(time_step_id) and
+      not ::SelfStart::is_self_starting(next_time_step_id) and
       std::max(step_, neighbor_step) >
-      1.5 * static_cast<double>(max_step_quotient) *
-          std::min(step_, neighbor_step)) {
+          1.5 * static_cast<double>(max_step_quotient) *
+              std::min(step_, neighbor_step)) {
     ERROR("The patch " << patch_ << " steps by " << step_
                        << " and its neighbor patch " << neighbor->patch
                        << " by " << neighbor_step

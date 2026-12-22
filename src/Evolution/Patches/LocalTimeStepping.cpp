@@ -5,9 +5,9 @@
 
 #include <cstddef>
 
-#include "DataStructures/TaggedVariant.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Time/LtsMode.hpp"
+#include "Time/TimeSteppers/LtsTimeStepper.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/GenerateInstantiations.hpp"
@@ -21,12 +21,10 @@ void check_local_time_stepping(const LtsMode lts_mode,
   if (lts_mode == LtsMode::Off) {
     return;
   }
-  if (not variants::holds_alternative<TimeSteppers::Tags::VariableOrder>(
-          time_stepper.order())) {
+  if (dynamic_cast<const LtsTimeStepper*>(&time_stepper) == nullptr) {
     ERROR_NO_TRACE(
-        "Patches support local time stepping only with a variable-order time "
-        "stepper (e.g. Order: Auto), since the self start of a fixed-order "
-        "one would step all elements alike, but got "
+        "Local time stepping needs a time stepper that supports it (e.g. "
+        "AdamsBashforth or AdamsMoultonPc), but got "
         << pretty_type::get_runtime_type_name(time_stepper));
   }
   for (size_t patch = 0; patch < patch_table.number_of_patches(); ++patch) {

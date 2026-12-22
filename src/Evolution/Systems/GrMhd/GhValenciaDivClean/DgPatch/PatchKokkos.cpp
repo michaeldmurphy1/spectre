@@ -47,6 +47,7 @@
 #include "NumericalAlgorithms/LinearOperators/Filters/SphericalShell.hpp"
 #include "Parallel/NodeLoopKokkos.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
+#include "Time/SelfStart.hpp"
 #include "Time/StepperErrorTolerances.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeStepperOnDeviceKokkos.hpp"
@@ -1858,27 +1859,30 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
       StepperErrorTolerances{});
   if (not lts_faces_.empty()) {
     // As `evolution::dg::Actions::ApplyLtsBoundaryCorrections` after the
-    // update, and `CleanMortarHistory`
+    // update (not on steps that the self start discards), and
+    // `CleanMortarHistory`
     region.emplace("GhValenciaDivClean::dg_patch::Patch::lts_corrections");
     const LtsTimeStepper& lts_stepper = lts_time_stepper(time_stepper);
     const auto variables = evolved_variables->view();
-    lts_faces_.add_boundary_delta(
-        exec, lts_stepper, time_step,
-        [this, &exec](
-            const size_t face,
-            const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
-            const size_t group) {
-          filter_corrections(exec, face, corrections, group);
-        },
-        [this, &exec, &variables](
-            const size_t face,
-            const Kokkos::View<const double***, Kokkos::LayoutStride>&
-                corrections,
-            const Kokkos::View<const double**, Kokkos::LayoutStride>&
-                magnitude_of_normal) {
-          lift_corrections(exec, face, variables, corrections,
-                           magnitude_of_normal);
-        });
+    if (not ::SelfStart::step_unused(time_step_id, next_time_step_id)) {
+      lts_faces_.add_boundary_delta(
+          exec, lts_stepper, time_step,
+          [this, &exec](
+              const size_t face,
+              const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
+              const size_t group) {
+            filter_corrections(exec, face, corrections, group);
+          },
+          [this, &exec, &variables](
+              const size_t face,
+              const Kokkos::View<const double***, Kokkos::LayoutStride>&
+                  corrections,
+              const Kokkos::View<const double**, Kokkos::LayoutStride>&
+                  magnitude_of_normal) {
+            lift_corrections(exec, face, variables, corrections,
+                             magnitude_of_normal);
+          });
+    }
     lts_faces_.clean(lts_stepper);
   }
   // As `dg::Actions::SpectralFilter` after the update

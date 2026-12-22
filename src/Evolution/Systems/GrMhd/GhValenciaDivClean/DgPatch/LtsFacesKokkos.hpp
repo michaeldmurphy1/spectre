@@ -361,8 +361,10 @@ class LtsFaces {
   evolution::dg::dg_patch::DeviceFaceExchange exchange_{};
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   size_t buffer_ = 0;
-  // The step of the patch at the last `receive()`
+  // The step of the patch at the last `receive()`, and whether it was in the
+  // self start
   double step_ = 0.0;
+  bool self_starting_ = false;
   // Scratch data of the faces in each direction (all elements, zero but for
   // the faces with neighbors of other regions): the corrections of a coupling
   // for the filters, the sums for the lift, and a magnitude of the normal of

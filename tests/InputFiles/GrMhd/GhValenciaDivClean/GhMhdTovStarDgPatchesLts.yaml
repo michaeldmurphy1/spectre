@@ -2,10 +2,11 @@
 # See LICENSE.txt for details.
 
 # GhMhdTovStarDgPatches.yaml with local time stepping in three equal-rate
-# regions (Evolution: EqualRateRegions): the central block, refined once more
-# in x and y and z, steps at a quarter of the slab size, the next block in x,
-# which has more grid points, at half of it, and the other blocks at the slab
-# size. So the faces between regions have h-refined mortars (between the
+# regions (Evolution: EqualRateRegions) and a fixed-order time stepper (with
+# a self start): in the first slab the central block, refined once more in x
+# and y and z, steps at a quarter of the slab size, the next block in x, which
+# has more grid points, at half of it, and the other blocks at the slab size;
+# then the regions step as the CFL condition of their elements requires. So the faces between regions have h-refined mortars (between the
 # central block and its neighbors) and projected mortars (between the next
 # block and its neighbors), whose boundary corrections of local time stepping
 # the patches compute on the mortars, as the host does. The patches exchange
@@ -61,8 +62,8 @@ Evolution:
     Next: ["Block(3,0,0)"]
     Outer: ["Block(0,0,0)", "Block(1,0,0)", "Block(4,0,0)"]
   TimeStepper:
-    AdamsMoultonPcMonotonic:
-      Order: Auto
+    AdamsBashforth:
+      Order: 3
   VariableOrderAlgorithm:
     GoalOrder: 3
 
@@ -235,6 +236,19 @@ EventsAndTriggersAtSlabs:
                 Sizes: [0.0101, 0.0101, 0.00253, 0.00505, 0.0101]
           DelayChange: 0
           Regions: All
+  # From the fourth slab on, the steps of the regions follow the CFL
+  # condition of their elements
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [3]
+    Events:
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.1
+          DelayChange: 0
+          Regions: All
   - Trigger:
       Slabs:
         EvenlySpaced:
@@ -278,7 +292,7 @@ EventsAndTriggersAtSlabs:
   - Trigger:
       Slabs:
         Specified:
-          Values: [2]
+          Values: [6]
     Events:
       - ObserveFields:
           SubfileName: VolumeData
@@ -310,7 +324,7 @@ EventsAndDenseTriggers:
   - Trigger:
       Times:
         Specified:
-          Values: [0.015]
+          Values: [0.055]
     Events:
       - ObserveNorms:
           SubfileName: DenseNorms

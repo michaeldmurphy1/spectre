@@ -26,6 +26,9 @@
 /// \cond
 class LtsTimeStepper;
 class TimeDelta;
+namespace PUP {
+class er;
+}  // namespace PUP
 /// \endcond
 
 #ifdef SPECTRE_KOKKOS
@@ -207,6 +210,18 @@ class LtsFaces {
   /// needs, after the update and dense output of a substep
   void clean(const LtsTimeStepper& time_stepper);
 
+  /// Serializes the histories of the faces (their bookkeeping, the data of
+  /// their entries, the couplings computed so far and the neighbors' next
+  /// substeps), which a patch rebuilt after a restart takes over with
+  /// `restore()`. The exchange and the scratch data are rebuilt instead.
+  // NOLINTNEXTLINE(google-runtime-references)
+  void pup(PUP::er& p);
+
+  /// Take over the histories of the faces of the deserialized `checkpointed`
+  /// faces of the same patch (see `pup()`). ERRORs if they aren't those of
+  /// the same faces.
+  void restore(LtsFaces checkpointed);
+
  private:
   // The couplings of the pairs of data of a neighbor in one direction, each
   // the boundary corrections of the pair's faces, filtered or not (see
@@ -253,6 +268,11 @@ class LtsFaces {
     bool is_remote = false;
     Kokkos::View<double*> remote_copy{};
     std::vector<std::vector<double>> host_data_in_flight{};
+
+    // Serializes the neighbor and the histories of its faces (see
+    // `LtsFaces::pup()`)
+    // NOLINTNEXTLINE(google-runtime-references)
+    void pup(PUP::er& p);
   };
 
   // The entry of the coupling of the local data in `local_slot` with the

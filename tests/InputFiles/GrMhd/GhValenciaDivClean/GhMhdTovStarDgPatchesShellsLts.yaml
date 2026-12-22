@@ -8,7 +8,8 @@
 # events choose the steps of the regions: at the first slab the inner shells
 # step at half the slab size and the outer ones at the slab size, and from the
 # second slab on the inner ones at a quarter of it. The faces between the
-# regions get the boundary corrections of local time stepping.
+# regions get the boundary corrections of local time stepping. The patches
+# restart from a checkpoint after the first slab.
 
 Executable: EvolveGhValenciaDivCleanPatches
 Testing:
@@ -32,6 +33,9 @@ HostComparison:
       Events:
     Evolution:
       LtsStepChoosers:
+    # The host doesn't restart: the reductions over the sections of its
+    # equal-rate regions fail after a restart (in CkMulticastMgr::recvRedMsg)
+    PhaseChangeAndTriggers: []
   Reductions:
   - Subfile: TimeSteps.dat
     SkipColumns: [6, 7]
@@ -63,7 +67,17 @@ Evolution:
   VariableOrderAlgorithm:
     GoalOrder: 3
 
+# The patches checkpoint after the first slab and restart from the checkpoint
+# (see tools/CompareWithHost.py), so they serialize the histories of local time
+# stepping
 PhaseChangeAndTriggers:
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [1]
+    PhaseChanges:
+      - CheckpointAndExitAfterWallclock:
+          WallclockHours: 0.0
 
 InitialData: &InitialData
   GeneralizedHarmonic(TovStar):

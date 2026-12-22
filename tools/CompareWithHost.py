@@ -120,11 +120,28 @@ def host_input_file(text):
 
 
 def run(command, run_directory):
+    """Runs the `command` (with `--input-file`) in the `run_directory`, and
+    after each checkpoint and exit (exit code 2, e.g.
+    `CheckpointAndExitAfterWallclock`) restarts from the checkpoint, as the
+    input file tests do"""
     os.makedirs(run_directory, exist_ok=True)
-    logging.info("Running %s in %s", " ".join(command), run_directory)
-    result = subprocess.run(command, cwd=run_directory)
+    index = command.index("--input-file")
+    checkpoint = 0
+    current = command
+    while True:
+        logging.info("Running %s in %s", " ".join(current), run_directory)
+        result = subprocess.run(current, cwd=run_directory)
+        if result.returncode != 2:
+            break
+        current = [
+            *command[:index],
+            "+restart",
+            os.path.join("Checkpoints", f"Checkpoint_{checkpoint:04d}"),
+            *command[index + 2 :],
+        ]
+        checkpoint += 1
     if result.returncode != 0:
-        sys.exit(f"{' '.join(command)} exited with {result.returncode}")
+        sys.exit(f"{' '.join(current)} exited with {result.returncode}")
 
 
 class Comparison:

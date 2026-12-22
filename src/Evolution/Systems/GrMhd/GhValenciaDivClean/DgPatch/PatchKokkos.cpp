@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <pup.h>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -2016,7 +2017,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::discard_initial_values() {
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& /*p*/) {}
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& p) {
+  p | lts_faces_;
+}
 
 template class Patch<
     tmpl::list<ValenciaDivClean::PrimitiveRecoverySchemes::KastaunEtAl,

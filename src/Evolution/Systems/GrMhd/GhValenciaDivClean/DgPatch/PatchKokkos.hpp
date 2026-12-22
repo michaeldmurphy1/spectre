@@ -438,10 +438,19 @@ class Patch {
   void discard_initial_values();
   /// @}
 
-  /// Serializes nothing: the patch only holds operations and scratch data,
-  /// which are rebuilt after a restart, as for FD patches
+  /// Serializes only the histories of the faces with neighbors of other
+  /// equal-rate regions (see `LtsFaces::pup()`): the patch otherwise holds
+  /// operations and scratch data, which are rebuilt after a restart, as for FD
+  /// patches. The patch rebuilt after a restart takes the histories over with
+  /// `restore()`.
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);
+
+  /// Take over the state that the deserialized `checkpointed` patch (of the
+  /// same elements) kept (see `pup()`), after a restart
+  void restore(Patch checkpointed) {
+    lts_faces_.restore(std::move(checkpointed.lts_faces_));
+  }
 
  private:
   void fix_primitives_and_update_conservatives(

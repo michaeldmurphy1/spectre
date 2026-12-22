@@ -57,6 +57,7 @@
 #include "Evolution/Patches/CurrentPatchTable.hpp"
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
+#include "Evolution/Patches/InboxTags.hpp"
 #include "Evolution/Patches/LocalTimeStepping.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -1172,7 +1173,11 @@ struct InitializePatch {
  * \details Checkpoints hold the state of the elements of the patch, which is
  * in the DataBox (see `fd_patch::Patch`), but not the patch itself, which only
  * holds operations and scratch data. This builds the patch again from the
- * options, as `InitializePatch` does, with the geometry at `::Tags::Time`.
+ * options, as `InitializePatch` does, with the geometry at `::Tags::Time`, and
+ * gives it the state that the checkpointed patch kept (see
+ * `evolution::patches::PatchVariant::restore()`), e.g. the histories of the
+ * faces of DG patches with neighbors of other equal-rate regions (local time
+ * stepping).
  */
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 struct RebuildPatch {
@@ -1182,9 +1187,26 @@ struct RebuildPatch {
             typename ActionList, typename ParallelComponent>
   static Parallel::iterable_action_return_t apply(
       db::DataBox<DbTagsList>& box,
-      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
+      const tuples::TaggedTuple<InboxTags...>& inboxes,
       const Parallel::GlobalCache<Metavariables>& cache, const int array_index,
       ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    // The data of neighbors of other equal-rate regions that a patch hasn't
+    // read refers to their outboxes in device memory, which a restart doesn't
+    // keep. Patches checkpoint at slab boundaries, where they have read all of
+    // it.
+    tmpl::for_each<tmpl::list<evolution::patches::Tags::LtsDataInbox,
+                              evolution::patches::Tags::LtsRemoteDataInbox>>(
+        [&]<typename Inbox>(tmpl::type_<Inbox> /*meta*/) {
+          if constexpr (tmpl::list_contains_v<tmpl::list<InboxTags...>,
+                                              Inbox>) {
+            if (not tuples::get<Inbox>(inboxes).empty()) {
+              ERROR("Patch " << array_index
+                             << " restarts from a checkpoint with data of "
+                                "neighbors of other equal-rate regions that it "
+                                "hasn't read, which isn't supported.");
+            }
+          }
+        });
     if (db::get<evolution::patches::Tags::RepatchPending>(box)) {
       ERROR("Patch " << array_index
                      << " restarts from a checkpoint written between "
@@ -1196,6 +1218,9 @@ struct RebuildPatch {
         db::get<evolution::patches::Tags::CurrentPatchTable<3>>(box));
     db::mutate<patch_tag>(
         [&new_patch](const auto patch_ptr) {
+          // The state that the checkpointed patch kept, e.g. the histories of
+          // local time stepping
+          new_patch.restore(std::move(*patch_ptr));
           *patch_ptr = std::move(new_patch);
         },
         make_not_null(&box));

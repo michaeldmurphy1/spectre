@@ -5,12 +5,16 @@
 
 #ifdef SPECTRE_KOKKOS
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <iterator>
 #include <map>
 #include <optional>
+#include <pup.h>
+#include <pup_stl.h>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,7 @@
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
+#include "Utilities/Serialization/PupStlCpp17.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
 namespace {
@@ -120,6 +125,34 @@ double step_of(const TimeStepId& time_step_id,
              ? std::abs(next_time_step_id.step_size().value())
              : std::abs(next_time_step_id.step_time().value() -
                         time_step_id.step_time().value());
+}
+
+// Serializes a view with contiguous data in device memory through the host:
+// its extents, then its values
+template <typename ViewType>
+void pup_view(PUP::er& p, ViewType& view) {
+  constexpr size_t rank = ViewType::rank();
+  std::array<size_t, rank> extents{};
+  for (size_t d = 0; d < rank; ++d) {
+    gsl::at(extents, d) = view.extent(d);
+  }
+  p | extents;
+  if (p.isUnpacking()) {
+    view = std::apply(
+        [](const auto... extent) {
+          return ViewType{Kokkos::view_alloc("DG patch LTS faces"), extent...};
+        },
+        extents);
+  }
+  ASSERT(view.span_is_contiguous(), "Only contiguous views are serialized");
+  const auto host = Kokkos::create_mirror_view(view);
+  if (not p.isUnpacking()) {
+    Kokkos::deep_copy(host, view);
+  }
+  PUParray(p, host.data(), host.span());
+  if (p.isUnpacking()) {
+    Kokkos::deep_copy(view, host);
+  }
 }
 }  // namespace
 
@@ -612,6 +645,76 @@ void LtsFaces::add_dense_output(const Kokkos::DefaultExecutionSpace& exec,
 void LtsFaces::clean(const LtsTimeStepper& time_stepper) {
   for (Neighbor& neighbor : neighbors_) {
     neighbor.history.clean(time_stepper);
+  }
+}
+
+void LtsFaces::Neighbor::pup(PUP::er& p) {
+  p | patch;
+  p | faces;
+  p | host_slots;
+  p | history;
+  p | local;
+  size_t number_of_slots = local_magnitudes.size();
+  p | number_of_slots;
+  if (p.isUnpacking()) {
+    local_magnitudes.resize(number_of_slots);
+  }
+  for (auto& magnitudes : local_magnitudes) {
+    size_t number_of_faces = magnitudes.size();
+    p | number_of_faces;
+    if (p.isUnpacking()) {
+      magnitudes.resize(number_of_faces);
+    }
+    for (auto& magnitude : magnitudes) {
+      pup_view(p, magnitude);
+    }
+  }
+  p | remote;
+  size_t number_of_couplings = couplings.size();
+  p | number_of_couplings;
+  if (p.isUnpacking()) {
+    couplings.resize(number_of_couplings);
+  }
+  for (auto& storage : couplings) {
+    pup_view(p, storage);
+  }
+  p | coupling_entries;
+  p | free_entries;
+  p | number_of_entries;
+  p | next_remote_id;
+}
+
+void LtsFaces::pup(PUP::er& p) {
+  // Only the histories (see `restore()`)
+  p | neighbors_;
+}
+
+void LtsFaces::restore(LtsFaces checkpointed) {
+  if (checkpointed.neighbors_.size() != neighbors_.size()) {
+    ERROR("The patch " << patch_ << " has faces with " << neighbors_.size()
+                       << " neighbor patches of other equal-rate regions, but "
+                          "the checkpoint has "
+                       << checkpointed.neighbors_.size());
+  }
+  for (size_t n = 0; n < neighbors_.size(); ++n) {
+    Neighbor& neighbor = neighbors_[n];
+    Neighbor& saved = checkpointed.neighbors_[n];
+    if (saved.patch != neighbor.patch or saved.faces != neighbor.faces or
+        saved.host_slots != neighbor.host_slots) {
+      ERROR("The faces of the patch "
+            << patch_ << " with the neighbor patch " << neighbor.patch
+            << " aren't those of the checkpoint (neighbor patch " << saved.patch
+            << ")");
+    }
+    neighbor.history = std::move(saved.history);
+    neighbor.local = std::move(saved.local);
+    neighbor.local_magnitudes = std::move(saved.local_magnitudes);
+    neighbor.remote = std::move(saved.remote);
+    neighbor.couplings = std::move(saved.couplings);
+    neighbor.coupling_entries = std::move(saved.coupling_entries);
+    neighbor.free_entries = std::move(saved.free_entries);
+    neighbor.number_of_entries = saved.number_of_entries;
+    neighbor.next_remote_id = std::move(saved.next_remote_id);
   }
 }
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <pup.h>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -14,12 +15,6 @@
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
-/// \cond
-namespace PUP {
-class er;
-}  // namespace PUP
-/// \endcond
-
 namespace evolution::patches {
 /*!
  * \brief A patch of any of the `Patches` (e.g. an FD patch or a DG patch of a
@@ -40,8 +35,8 @@ namespace evolution::patches {
  * element, whose type depends on the patch it holds, so the function must be
  * callable with the DataBoxes of all `Patches`.
  *
- * Like the patches, this serializes nothing: the patches are rebuilt after a
- * restart from a checkpoint.
+ * The patches are rebuilt after a restart from a checkpoint, and take over
+ * the state that the serialized patches kept (see `restore()`).
  */
 template <typename... Patches>
 class PatchVariant {
@@ -260,8 +255,35 @@ class PatchVariant {
   }
   /// @}
 
+  /// Serializes which patch it holds and that patch, whose state after a
+  /// restart the rebuilt patch takes over with `restore()`
   // NOLINTNEXTLINE(google-runtime-references)
-  void pup(PUP::er& /*p*/) {}
+  void pup(PUP::er& p) {
+    size_t index = patch_.index();
+    p | index;
+    if (p.isUnpacking()) {
+      [this, index]<size_t... Is>(std::index_sequence<Is...> /*meta*/) {
+        ((Is == index ? (patch_.template emplace<Is>(), true) : false) or ...);
+      }(std::index_sequence_for<Patches...>{});
+    }
+    visit([&p](auto& patch) { patch.pup(p); });
+  }
+
+  /// Take over the state of the deserialized `checkpointed` patch (see
+  /// `pup()`) if it is of the same method and keeps any (`restore()` of the
+  /// patch), after a restart
+  void restore(PatchVariant checkpointed) {
+    visit([&checkpointed]<typename Patch>(Patch& patch) {
+      if constexpr (requires(Patch other) {
+                      patch.restore(std::move(other));
+                    }) {
+        if (auto* const old = std::get_if<Patch>(&checkpointed.patch_);
+            old != nullptr) {
+          patch.restore(std::move(*old));
+        }
+      }
+    });
+  }
 
  private:
   template <typename Function>

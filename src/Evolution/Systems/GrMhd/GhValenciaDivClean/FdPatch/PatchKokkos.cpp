@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <optional>
 #include <pup.h>
+#include <pup_stl.h>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -46,6 +47,7 @@
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/MakeString.hpp"
 #include "Utilities/PrettyType.hpp"
+#include "Utilities/Serialization/PupStlCpp17.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace grmhd::GhValenciaDivClean::fd_patch {
@@ -505,8 +507,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
   region.emplace("GhValenciaDivClean::fd_patch::Patch::update_u");
   TimeSteppers::update_u_on_device(
       exec, evolved_variables, make_not_null(&stepper_errors_), history,
-      time_stepper, time_step_id, next_time_step_id, time_step, false,
-      StepperErrorTolerances{});
+      time_stepper, time_step_id, next_time_step_id, time_step,
+      stepper_tolerances_.estimates != StepperErrorTolerances::Estimates::None,
+      stepper_tolerances_);
   region.reset();
 
   // With the metric of the updated spacetime, as
@@ -597,7 +600,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::discard_initial_values() {
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& /*p*/) {}
+void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& p) {
+  p | stepper_errors_;
+}
 
 template class Patch<
     tmpl::list<ValenciaDivClean::PrimitiveRecoverySchemes::KastaunEtAl,

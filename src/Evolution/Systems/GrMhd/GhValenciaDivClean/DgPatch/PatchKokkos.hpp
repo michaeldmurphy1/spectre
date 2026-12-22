@@ -51,6 +51,7 @@
 #include "PointwiseFunctions/ConstraintDamping/GaussianSum.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorEstimate.hpp"
+#include "Time/StepperErrorTolerances.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/DeviceParametersKokkos.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
@@ -438,11 +439,27 @@ class Patch {
   void discard_initial_values();
   /// @}
 
+  /// The tolerances of the error estimates of the time stepper that the step
+  /// choosers need (see `::Tags::StepperErrorTolerances`): with estimates,
+  /// `update_variables()` estimates the error of each step, as `UpdateU` does
+  /// for an element, and `stepper_errors()` are the estimates
+  void set_stepper_error_tolerances(const StepperErrorTolerances& tolerances) {
+    stepper_tolerances_ = tolerances;
+  }
+  /// The error estimates of the time stepper of the last two steps with
+  /// estimates (see `::Tags::StepperErrors`), the largest of the elements of
+  /// the patch, which step together
+  const std::array<std::optional<StepperErrorEstimate>, 2>& stepper_errors()
+      const {
+    static const std::array<std::optional<StepperErrorEstimate>, 2> none{};
+    return stepper_errors_.empty() ? none : stepper_errors_.front();
+  }
+
   /// Serializes only the histories of the faces with neighbors of other
-  /// equal-rate regions (see `LtsFaces::pup()`): the patch otherwise holds
-  /// operations and scratch data, which are rebuilt after a restart, as for FD
-  /// patches. The patch rebuilt after a restart takes the histories over with
-  /// `restore()`.
+  /// equal-rate regions (see `LtsFaces::pup()`) and the `stepper_errors()`:
+  /// the patch otherwise holds operations and scratch data, which are rebuilt
+  /// after a restart, as for FD patches. The patch rebuilt after a restart
+  /// takes them over with `restore()`.
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);
 
@@ -450,6 +467,7 @@ class Patch {
   /// same elements) kept (see `pup()`), after a restart
   void restore(Patch checkpointed) {
     lts_faces_.restore(std::move(checkpointed.lts_faces_));
+    stepper_errors_ = std::move(checkpointed.stepper_errors_);
   }
 
  private:
@@ -697,6 +715,7 @@ class Patch {
   evolution::patches::HostCopy<subcell::dt_tags_on_device> host_dt_variables_{};
   evolution::patches::SavedBatches<EvolvedVariables, PrimitiveVariables>
       initial_values_{};
+  StepperErrorTolerances stepper_tolerances_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
 };

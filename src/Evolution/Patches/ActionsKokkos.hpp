@@ -288,7 +288,9 @@ struct UpdateVariables {
  * for an element, after `UpdateVariables` and before `CleanHistory`.
  *
  * \details Only the `VariableOrderAlgorithm`s that don't need error estimates
- * (`GoalOrder`) are supported, since the patches don't estimate errors.
+ * (`GoalOrder`) are supported: the others choose the order of each element
+ * from its estimates, but the elements of a patch share one history (and its
+ * order) and one estimate.
  */
 template <typename PatchTag>
 struct ChangeTimeStepperOrder {

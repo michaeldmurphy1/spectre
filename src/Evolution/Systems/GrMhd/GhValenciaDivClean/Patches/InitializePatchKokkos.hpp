@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <typeinfo>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -108,14 +109,17 @@
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
 #include "Time/LtsMode.hpp"
+#include "Time/StepperErrorTolerances.hpp"
 #include "Time/Tags/DeviceHistoryEvolvedVariablesKokkos.hpp"
 #include "Time/Tags/FixedLtsRatio.hpp"
 #include "Time/Tags/LtsMode.hpp"
 #include "Time/Tags/StepperErrorEstimatesEnabled.hpp"
+#include "Time/Tags/StepperErrorTolerancesCompute.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
 #include "Time/Tags/TimeStepper.hpp"
+#include "Time/Tags/VariableOrderAlgorithm.hpp"
 #include "Time/Time.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/Algorithm.hpp"
@@ -231,9 +235,31 @@ element_filters(const db::DataBox<DbTagsList>& box,
   return result;
 }
 
+// The tolerances of the error estimates of the time stepper that the step
+// choosers of the events at slabs need, as
+// `::Tags::StepperErrorTolerancesCompute` gives them to an element (patches
+// have no `::Tags::LtsStepChoosers`, see
+// `evolution::patches::ChangeStepSizeCacheTag`)
+// (The variables tag is a template parameter: nvcc's front end garbles
+// `typeid` of the non-dependent tag in the template.)
+template <typename DbTagsList,
+          typename VariablesTag = typename System::variables_tag>
+StepperErrorTolerances stepper_error_tolerances(
+    const db::DataBox<DbTagsList>& box) {
+  using events_tag =
+      ::Tags::EventsAndTriggers<::Triggers::WhenToCheck::AtSlabs>;
+  StepperErrorTolerances result{};
+  ::Tags::StepperErrorTolerancesCompute_detail::function(
+      make_not_null(&result), db::get<events_tag>(box), {},
+      db::get<::Tags::TimeStepper<TimeStepper>>(box),
+      db::get<::Tags::VariableOrderAlgorithm>(box), typeid(VariablesTag));
+  return result;
+}
+
 // The patch of the `evolution::patches::PatchElementArray` member `array_index`
 // in the `patch_table`, of the method of the patch there, with the geometry at
-// `::Tags::Time`
+// `::Tags::Time`, which estimates the errors of the time stepper that the step
+// choosers need (see `stepper_error_tolerances()`)
 template <typename OrderedListOfPrimitiveRecoverySchemes, typename DbTagsList,
           typename Metavariables>
 Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
@@ -266,52 +292,66 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
           &db::get<gh::Tags::DampingFunctionGamma2<3, Frame::Grid>>(box)};
   const auto gauge = gh::gauges::gauge_on_device(
       db::get<gh::gauges::Tags::GaugeCondition>(box));
+  const auto with_tolerances =
+      [&box](Patch<OrderedListOfPrimitiveRecoverySchemes> result) {
+        result.set_stepper_error_tolerances(stepper_error_tolerances(box));
+        return result;
+      };
   if (patch_table.method(patch) ==
       evolution::patches::Method::DiscontinuousGalerkin) {
     check_dg_options(box);
-    return Patch<OrderedListOfPrimitiveRecoverySchemes>{dg_patch::Patch<
-        OrderedListOfPrimitiveRecoverySchemes>{
-        Parallel::device_execution_space(),
-        db::get<domain::Tags::Domain<3>>(box),
-        patch_table,
-        patch,
-        db::get<domain::Tags::InitialRefinementLevels<3>>(box),
-        db::get<domain::Tags::InitialExtents<3>>(box),
-        db::get<evolution::dg::Tags::Quadrature>(box),
-        db::get<::Tags::Time>(box),
-        Parallel::get<domain::Tags::FunctionsOfTime>(cache),
-        db::get<fd::Tags::Reconstructor<System>>(box),
-        db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box)
-            .reconstruction_method(),
-        db::get<evolution::Tags::BoundaryCorrection>(box),
-        db::get<hydro::Tags::GrmhdEquationOfState>(box),
-        db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(box),
-        db::get<::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>>(box),
-        db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
-        db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
-        db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-        damping_functions,
-        gauge,
-        element_filters(box, patch_table, patch),
-        Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(cache)}};
+    return with_tolerances(Patch<OrderedListOfPrimitiveRecoverySchemes>{
+        dg_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>{
+            Parallel::device_execution_space(),
+            db::get<domain::Tags::Domain<3>>(box),
+            patch_table,
+            patch,
+            db::get<domain::Tags::InitialRefinementLevels<3>>(box),
+            db::get<domain::Tags::InitialExtents<3>>(box),
+            db::get<evolution::dg::Tags::Quadrature>(box),
+            db::get<::Tags::Time>(box),
+            Parallel::get<domain::Tags::FunctionsOfTime>(cache),
+            db::get<fd::Tags::Reconstructor<System>>(box),
+            db::get<evolution::dg::subcell::Tags::SubcellOptions<3>>(box)
+                .reconstruction_method(),
+            db::get<evolution::Tags::BoundaryCorrection>(box),
+            db::get<hydro::Tags::GrmhdEquationOfState>(box),
+            db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(
+                box),
+            db::get<::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>>(
+                box),
+            db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(
+                box),
+            db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(
+                box),
+            db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
+            damping_functions,
+            gauge,
+            element_filters(box, patch_table, patch),
+            Parallel::get<domain::Tags::ExternalBoundaryConditions<3>>(
+                cache)}});
   }
-  return Patch<OrderedListOfPrimitiveRecoverySchemes>{fd_patch::Patch<
-      OrderedListOfPrimitiveRecoverySchemes>{
-      Parallel::device_execution_space(), db::get<domain::Tags::Domain<3>>(box),
-      patch_table, patch,
-      db::get<domain::Tags::InitialRefinementLevels<3>>(box),
-      db::get<::Tags::Time>(box),
-      Parallel::get<domain::Tags::FunctionsOfTime>(cache),
-      db::get<fd::Tags::Reconstructor<System>>(box),
-      db::get<evolution::Tags::BoundaryCorrection>(box),
-      db::get<hydro::Tags::GrmhdEquationOfState>(box),
-      db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(box),
-      db::get<::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>>(box),
-      db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(box),
-      db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(box),
-      db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
-      damping_functions, gauge,
-      db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation}};
+  return with_tolerances(Patch<OrderedListOfPrimitiveRecoverySchemes>{
+      fd_patch::Patch<OrderedListOfPrimitiveRecoverySchemes>{
+          Parallel::device_execution_space(),
+          db::get<domain::Tags::Domain<3>>(box), patch_table, patch,
+          db::get<domain::Tags::InitialRefinementLevels<3>>(box),
+          db::get<::Tags::Time>(box),
+          Parallel::get<domain::Tags::FunctionsOfTime>(cache),
+          db::get<fd::Tags::Reconstructor<System>>(box),
+          db::get<evolution::Tags::BoundaryCorrection>(box),
+          db::get<hydro::Tags::GrmhdEquationOfState>(box),
+          db::get<::Tags::VariableFixer<VariableFixing::FixToAtmosphere<3>>>(
+              box),
+          db::get<::Tags::VariableFixer<VariableFixing::LimitLorentzFactor>>(
+              box),
+          db::get<::Tags::VariableFixer<ValenciaDivClean::FixConservatives>>(
+              box),
+          db::get<ValenciaDivClean::Tags::PrimitiveFromConservativeOptions>(
+              box),
+          db::get<ValenciaDivClean::Tags::ConstraintDampingParameter>(box),
+          damping_functions, gauge,
+          db::get<fd::Tags::FilterOptions>(box).spacetime_dissipation}});
 }
 
 // Recovers the primitive variables of an element that changed between DG and
@@ -945,9 +985,11 @@ namespace Actions {
  * the place (see `detail::values_of_cells_at_dg_points`). The time stepper
  * history of the elements is
  * `::Tags::DeviceHistoryEvolvedVariables`. The time stepping tags must be
- * initialized before, e.g. by `Initialization::TimeStepping`. The step size
- * isn't controlled by error estimates, so
- * `::Tags::StepperErrorEstimatesEnabled` is `false`.
+ * initialized before, e.g. by `Initialization::TimeStepping`. The patch
+ * estimates the errors of the time stepper if the step choosers of the events
+ * at slabs need them (e.g. `StepChoosers::ErrorControl` in
+ * `dg::Events::ChangeFixedLtsRatio`), as `::Tags::StepperErrorEstimatesEnabled`
+ * says.
  *
  * \note The geometry at the points of FD patches is evaluated on the device
  * if the mesh moves (see `FdPatchElements::host_inertial_cell_geometry`), and
@@ -1161,6 +1203,14 @@ struct InitializePatch {
     evolution::patches::store_initial_patch<patch_tag, history_tag>(
         make_not_null(&box), std::move(new_patch), std::move(state),
         std::move(history));
+    // As `::Tags::StepperErrorEstimatesEnabledCompute` for an element
+    db::mutate<::Tags::StepperErrorEstimatesEnabled>(
+        [](const gsl::not_null<bool*> enabled, const bool estimates) {
+          *enabled = estimates;
+        },
+        make_not_null(&box),
+        detail::stepper_error_tolerances(box).estimates !=
+            StepperErrorTolerances::Estimates::None);
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <optional>
 #include <pup.h>
 #include <type_traits>
 #include <utility>
@@ -12,6 +14,8 @@
 
 #include "Evolution/Patches/PatchElementsKokkos.hpp"
 #include "Evolution/Patches/RemoteOutboxesKokkos.hpp"
+#include "Time/StepperErrorEstimate.hpp"
+#include "Time/StepperErrorTolerances.hpp"
 #include "Utilities/TMPL.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -254,6 +258,24 @@ class PatchVariant {
     });
   }
   /// @}
+
+  /// The tolerances of the error estimates of the time stepper (see
+  /// `set_stepper_error_tolerances()` of the patches)
+  void set_stepper_error_tolerances(const StepperErrorTolerances& tolerances) {
+    visit([&tolerances](auto& patch) {
+      patch.set_stepper_error_tolerances(tolerances);
+    });
+  }
+  /// The error estimates of the time stepper of the last two steps (see
+  /// `stepper_errors()` of the patches)
+  const std::array<std::optional<StepperErrorEstimate>, 2>& stepper_errors()
+      const {
+    return visit(
+        [](const auto& patch)
+            -> const std::array<std::optional<StepperErrorEstimate>, 2>& {
+          return patch.stepper_errors();
+        });
+  }
 
   /// Serializes which patch it holds and that patch, whose state after a
   /// restart the rebuilt patch takes over with `restore()`

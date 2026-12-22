@@ -355,12 +355,16 @@ void change_slab_size(const ::Events::ChangeSlabSize& event,
                       Parallel::GlobalCache<Metavariables>& cache,
                       const int array_index) {
   for (const auto& step_chooser : event.step_choosers()) {
-    // These use the history and the error estimates of the elements, which
-    // the DataBoxes of the elements don't hold (see `Patch::make_element_box`)
+    // PreventRapidIncrease uses the history of the elements, which the
+    // DataBoxes of the elements don't hold (see `Patch::make_element_box`).
+    // ErrorControl of the slab size uses the previous error estimate of each
+    // element, but the patches have the largest of their elements (it may
+    // choose the step of local time stepping, which uses only the latest
+    // estimate, e.g. in `evolution::dg::StepChoosers::FixedLtsRatio`).
     if (const std::string name =
             pretty_type::get_runtime_type_name(*step_chooser);
         name.find("PreventRapidIncrease") != std::string::npos or
-        name.find("ErrorControl") != std::string::npos) {
+        name.starts_with("ErrorControl")) {
       ERROR("Patches don't support the "
             << pretty_type::get_runtime_type_name(*step_chooser)
             << " step chooser in ChangeSlabSize.");

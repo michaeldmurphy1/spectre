@@ -60,8 +60,8 @@ using initial_patch_tags =
  * their time stepper `history` in the DataBox of the patch, as the actions
  * that initialize the patches of the systems do.
  *
- * \details The step size of patches isn't controlled by error estimates, so
- * `::Tags::StepperErrorEstimatesEnabled` is `false`.
+ * \details `::Tags::StepperErrorEstimatesEnabled` is `false`: the actions of
+ * patches that estimate the errors of the time stepper set it.
  */
 template <typename PatchTag, typename HistoryTag, typename DbTagsList>
 void store_initial_patch(

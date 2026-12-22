@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <pup.h>
+#include <pup_stl.h>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -59,6 +60,7 @@
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/MakeString.hpp"
 #include "Utilities/PrettyType.hpp"
+#include "Utilities/Serialization/PupStlCpp17.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace grmhd::GhValenciaDivClean::dg_patch {
@@ -1855,8 +1857,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
   region.emplace("GhValenciaDivClean::dg_patch::Patch::update_u");
   TimeSteppers::update_u_on_device(
       exec, evolved_variables, make_not_null(&stepper_errors_), history,
-      time_stepper, time_step_id, next_time_step_id, time_step, false,
-      StepperErrorTolerances{});
+      time_stepper, time_step_id, next_time_step_id, time_step,
+      stepper_tolerances_.estimates != StepperErrorTolerances::Estimates::None,
+      stepper_tolerances_);
   if (not lts_faces_.empty()) {
     // As `evolution::dg::Actions::ApplyLtsBoundaryCorrections` after the
     // update (not on steps that the self start discards), and
@@ -2033,6 +2036,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::discard_initial_values() {
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& p) {
   p | lts_faces_;
+  p | stepper_errors_;
 }
 
 template class Patch<

@@ -1,0 +1,372 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# GhMhdTovStarDgPatchesLts.yaml with the steps of its three equal-rate regions
+# chosen by the error estimates of the time stepper (ErrorControl in
+# ChangeFixedLtsRatio) from the third slab on. The patches estimate the errors
+# of their elements, and restart from a checkpoint after the fourth slab, so
+# they serialize the last estimates. (The host doesn't restart: the reductions
+# over the sections of its equal-rate regions fail after a restart.)
+
+Executable: EvolveGhValenciaDivCleanPatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 360
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhValenciaDivClean
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+      UseSubcellGridPointsForDistribution: false
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    Evolution:
+      LtsStepChoosers:
+    PhaseChangeAndTriggers: []
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  H5Files: [BondiSachsCceR*.h5]
+  # The couplings of local time stepping are summed in another order
+  AbsoluteTolerance: 1e-13
+  RelativeTolerance: 1e-10
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+  Singletons: Auto
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Conservative
+  EqualRateRegions:
+    Center: ["Block(2,0,0)"]
+    Next: ["Block(3,0,0)"]
+    Outer: ["Block(0,0,0)", "Block(1,0,0)", "Block(4,0,0)"]
+  TimeStepper:
+    AdamsBashforth:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [4]
+    PhaseChanges:
+      - CheckpointAndExitAfterWallclock:
+          WallclockHours: 0.0
+
+InitialData: &InitialData
+  GeneralizedHarmonic(TovStar):
+    CentralDensity: 1.28e-3
+    EquationOfState:
+        PolytropicFluid:
+            PolytropicConstant: 100.0
+            PolytropicExponent: 2.0
+    Coordinates: Isotropic
+
+EquationOfState:
+  FromInitialData
+
+# The TOV star is centered in a periodic domain, so the variables are
+# continuous across the periodic faces (with kinks in their derivatives)
+DomainCreator:
+  AlignedLattice:
+    BlockBounds:
+      [[-25.0, -15.0, -5.0, 5.0, 15.0, 25.0], [-12.0, 12.0], [-12.0, 12.0]]
+    Distributions: [[], [], []]
+    SingularityPositions: [[], [], []]
+    InitialLevels: [1, 0, 0]
+    InitialGridPoints: [5, 5, 5]
+    RefinedLevels:
+      - LowerCornerIndex: [2, 0, 0]
+        UpperCornerIndex: [3, 1, 1]
+        Refinement: [2, 1, 1]
+    RefinedGridPoints:
+      - LowerCornerIndex: [3, 0, 0]
+        UpperCornerIndex: [4, 1, 1]
+        Refinement: [6, 6, 6]
+    BlocksToExclude:
+    BoundaryConditions: [Periodic, Periodic, Periodic]
+
+VariableFixing:
+  FixConservatives:
+    Enable: false # Only needed when not using Kastaun for recovery
+    CutoffD: &CutoffD 1.1e-15
+    MinimumValueOfD: &MinimumD 1.0e-15
+    CutoffYe: 0.0
+    MinimumValueOfYe: 0.0
+    SafetyFactorForB: &BSafetyFactor 1.0e-12
+    SafetyFactorForS: 1.0e-12
+    SafetyFactorForSCutoffD: 1.0e-8
+    SafetyFactorForSSlope: 0.0001
+    MagneticField: AssumeZero
+  FixToAtmosphere:
+    DensityOfAtmosphere: 1.0e-15
+    DensityCutoff: &AtmosphereDensityCutoff 1.1e-15
+    VelocityLimiting:
+      AtmosphereMaxVelocity: 0
+      NearAtmosphereMaxVelocity: 1.0e-4
+      AtmosphereDensityCutoff: 3.0e-15
+      TransitionDensityBound: 3.0e-14
+    KappaLimiting:
+      DensityLowerBound: 2.0e-14
+      EplisonKappaMinus: 1.0e-3
+      DensityUpperBound: 2.0e-13
+      EpsilonKappaMax: 0.01
+      LimitAboveDensityUpperBound: False
+      MinTemperature: FromEos
+  LimitLorentzFactor:
+    Enable: true
+    MaxDensityCutoff: 1.0e-12
+    LorentzFactorCap: 10.0
+
+PrimitiveFromConservative:
+  CutoffDForInversion: *CutoffD
+  DensityWhenSkippingInversion: *MinimumD
+  KastaunMaxLorentzFactor: 10.0
+
+EvolutionSystem:
+  ValenciaDivClean:
+    DampingParameter: 0.0
+  GeneralizedHarmonic:
+    GaugeCondition:
+      Harmonic:
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 0.01
+        Amplitude: 0.12
+        Width: 7.884855
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -0.999
+        Amplitude: 0.999
+        Width: 30.0
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 0.01
+        Amplitude: 1.2
+        Width: 7.884855
+        Center: [0.0, 0.0, 0.0]
+
+SpatialDiscretization:
+  BoundaryCorrection:
+    ProductUpwindPenaltyAndHll:
+      UpwindPenalty:
+      Hll:
+        MagneticFieldMagnitudeForHydro: 1.0e-30
+        LightSpeedDensityCutoff: 1.0e-8
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - Hypercube:
+          HalfPower: 8
+          Enable: true
+          BlocksToFilter: ["Block(0,0,0)", "Block(2,0,0)", "Block(4,0,0)"]
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: true
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+      - None:
+          BlocksToFilter: ["Block(1,0,0)", "Block(3,0,0)"]
+    OnlyDgBlocksAndGroups:
+      ["Block(0,0,0)", "Block(1,0,0)", "Block(2,0,0)", "Block(3,0,0)",
+       "Block(4,0,0)"]
+    NumberOfSubcellPoints: Auto
+    Subcell:
+      TroubledCellIndicator:
+        PerssonTci:
+          Exponent: 4.0
+          NumHighestModes: 1
+        RdmpTci:
+          Delta0: 1.0e-7
+          Epsilon: 1.0e-3
+        FdToDgTci:
+          NumberOfStepsBetweenTciCalls: 1
+          MinTciCallsAfterRollback: 1
+          MinimumClearTcis: 1
+        AlwaysUseSubcells: true
+        EnableExtensionDirections: false
+        UseHalo: false
+      SubcellToDgReconstructionMethod: DimByDim
+      FiniteDifferenceDerivativeOrder: 2
+      FdInterpolationOrder: 1
+    TciOptions:
+      MinimumValueOfD: 1.0e-20
+      MinimumValueOfYe: 1.0e-20
+      MinimumValueOfTildeTau: 1.0e-50
+      AtmosphereDensity: *AtmosphereDensityCutoff
+      SafetyFactorForB: *BSafetyFactor
+      MagneticFieldCutoff: DoNotCheckMagneticField
+  SubcellSolver:
+    Reconstructor:
+      MonotonisedCentralPrim:
+        AtmosphereTreatment: Never
+        ReconstructRhoTimesTemperature: true
+    FilterOptions:
+      SpacetimeDissipation: 0.1
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [0]
+    Events:
+      # The steps of the regions: ByBlock goals slightly above the slab size
+      # over 4, 2 and 1
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - ByBlock:
+                Sizes: [0.0101, 0.0101, 0.00253, 0.00505, 0.0101]
+          DelayChange: 0
+          Regions: All
+  # From the fourth slab on, the steps of the regions follow the CFL
+  # condition of their elements
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 2
+    Events:
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - ErrorControl:
+                AbsoluteTolerance: 1.0e-8
+                RelativeTolerance: 1.0e-6
+                MaxFactor: 2.0
+                MinFactor: 0.5
+                SafetyFactor: 0.9
+          DelayChange: 0
+          Regions: All
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - BondiSachsInterpolation
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeD
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeTau
+              NormType: L2Norm
+              Components: Individual
+            - Name: TildeS
+              NormType: L2Norm
+              Components: Individual
+            - Name: RestMassDensity
+              NormType: Max
+              Components: Individual
+            - Name: Pressure
+              NormType: L2Norm
+              Components: Individual
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [6]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+            - TildeD
+            - TildeYe
+            - TildeTau
+            - TildeS
+            - TildeB
+            - TildePhi
+            - RestMassDensity
+            - Pressure
+            - SpatialVelocity
+            - LorentzFactor
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.055]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: RestMassDensity
+              NormType: Max
+              Components: Individual
+
+Patches:
+  MaxElementsPerPatch: 4
+  MaxElementsPerDgPatch: Auto
+  Partitions: Auto
+  ObserveOnDevice: true
+  TreatAllPatchesAsRemote: true
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 8
+    Radius: [6.5]
+    Center: [0.013, 0.021, 0.017]
+    AngularOrdering: Cce
+
+Cce:
+  BondiSachsOutputFilePrefix: BondiSachs
+
+Interpolator:
+  Verbosity: Silent
+
+Observers:
+  VolumeFileName: "GhMhdTovStarDgPatchesVolume"
+  ReductionFileName: "GhMhdTovStarDgPatchesReductions"

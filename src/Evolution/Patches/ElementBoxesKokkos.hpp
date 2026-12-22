@@ -15,6 +15,7 @@
 #include "Evolution/Patches/PatchState.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Time/Tags/FixedLtsRatio.hpp"
+#include "Time/Tags/StepperErrors.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
 #include "Time/Tags/TimeStepId.hpp"
@@ -25,6 +26,28 @@
 #include <Kokkos_Profiling_ScopedRegion.hpp>
 
 namespace evolution::patches {
+namespace ElementBoxes_detail {
+template <typename Patch>
+concept HasStepperErrors =
+    requires(const Patch& patch) { patch.stepper_errors(); };
+
+// Sets the `ErrorsTag` of the element `box` to the error estimates of the
+// time stepper of the `patch`, if it has both
+template <typename ErrorsTag, typename Patch, typename BoxType>
+void set_stepper_errors(const Patch& patch, const gsl::not_null<BoxType*> box) {
+  if constexpr (HasStepperErrors<Patch> and
+                db::tag_is_retrievable_v<ErrorsTag, BoxType>) {
+    db::mutate<ErrorsTag>(
+        [&patch](const auto element_errors) {
+          *element_errors = patch.stepper_errors();
+        },
+        box);
+  } else {
+    (void)patch, (void)box;
+  }
+}
+}  // namespace ElementBoxes_detail
+
 /// Where `for_each_element_box` gets the variables of the elements from
 enum class ElementVariables {
   /// The right size but no meaningful values
@@ -85,8 +108,10 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
     });
   }
   // The elements step at the step of the patch (e.g. for
-  // `evolution::dg::StepChoosers::FixedLtsRatio`)
-  const auto set_fixed_lts_ratio = [&box](const auto element_box) {
+  // `evolution::dg::StepChoosers::FixedLtsRatio`), and have the error
+  // estimates of the time stepper of the patch, the largest of its elements
+  // (e.g. for `StepChoosers::ErrorControl`)
+  const auto set_time_stepping = [&box, &patch](const auto element_box) {
     if constexpr (db::tag_is_retrievable_v<::Tags::FixedLtsRatio,
                                            db::DataBox<DbTagsList>>) {
       db::mutate<::Tags::FixedLtsRatio>(
@@ -96,8 +121,11 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
           },
           element_box, db::get<::Tags::FixedLtsRatio>(box));
     } else {
-      (void)box, (void)element_box;
+      (void)box;
     }
+    ElementBoxes_detail::set_stepper_errors<
+        ::Tags::StepperErrors<typename Metavariables::system::variables_tag>>(
+        patch, element_box);
   };
   const auto& element_ids = patch.patch_elements().element_ids();
   for (size_t i = 0;
@@ -110,7 +138,7 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
                            db::get<::Tags::TimeStep>(box),
                            std::move(variables[slot]), [&](auto& element_box) {
                              make_box_region.reset();
-                             set_fixed_lts_ratio(make_not_null(&element_box));
+                             set_time_stepping(make_not_null(&element_box));
                              function(element_ids[slot], element_box);
                            });
   }

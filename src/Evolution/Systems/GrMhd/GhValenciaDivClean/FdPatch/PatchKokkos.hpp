@@ -47,6 +47,7 @@
 #include "PointwiseFunctions/Hydro/Tags.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorEstimate.hpp"
+#include "Time/StepperErrorTolerances.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/DeviceParametersKokkos.hpp"
@@ -298,11 +299,34 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
   void discard_initial_values();
   /// @}
 
-  /// Serializes nothing: the state of the elements is in the DataBox, and the
-  /// patch only holds operations and scratch data, which are rebuilt after a
-  /// restart from a checkpoint (see `Actions::RebuildPatch`).
+  /// The tolerances of the error estimates of the time stepper that the step
+  /// choosers need (see `::Tags::StepperErrorTolerances`): with estimates,
+  /// `update_variables()` estimates the error of each step, as `UpdateU` does
+  /// for an element, and `stepper_errors()` are the estimates
+  void set_stepper_error_tolerances(const StepperErrorTolerances& tolerances) {
+    stepper_tolerances_ = tolerances;
+  }
+  /// The error estimates of the time stepper of the last two steps with
+  /// estimates (see `::Tags::StepperErrors`), the largest of the elements of
+  /// the patch, which step together
+  const std::array<std::optional<StepperErrorEstimate>, 2>& stepper_errors()
+      const {
+    static const std::array<std::optional<StepperErrorEstimate>, 2> none{};
+    return stepper_errors_.empty() ? none : stepper_errors_.front();
+  }
+
+  /// Serializes only the `stepper_errors()`: the state of the elements is in
+  /// the DataBox, and the patch otherwise only holds operations and scratch
+  /// data, which are rebuilt after a restart from a checkpoint (see
+  /// `Actions::RebuildPatch`), which takes them over with `restore()`.
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);
+
+  /// Take over the state that the deserialized `checkpointed` patch (of the
+  /// same elements) kept (see `pup()`), after a restart
+  void restore(Patch checkpointed) {
+    stepper_errors_ = std::move(checkpointed.stepper_errors_);
+  }
 
   /// @{
   /// Take the substep `time_step_id` (see the class documentation) in two
@@ -412,6 +436,7 @@ class Patch : public evolution::dg::subcell::fd_patch::PatchBase<
   // The values saved during the self start
   evolution::patches::SavedBatches<EvolvedVariables, PrimitiveVariables>
       initial_values_{};
+  StepperErrorTolerances stepper_tolerances_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
   // The observables computed on the device and their buffers, kept so they

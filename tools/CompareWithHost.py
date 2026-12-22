@@ -393,8 +393,15 @@ def compare_with_host(
     ):
         for check in host_comparison.get("Reductions", []):
             subfile = check["Subfile"]
+            # In the order of the observation values: observers write the
+            # rows in the order their reductions complete, which may differ
+            # (e.g. during the self start)
             host_data = host_h5[subfile][()]
+            host_data = host_data[np.argsort(host_data[:, 0], kind="stable")]
             patch_data = patch_h5[subfile][()]
+            patch_data = patch_data[
+                np.argsort(patch_data[:, 0], kind="stable")
+            ]
             skip_columns = [
                 int(column) for column in check.get("SkipColumns", [])
             ]

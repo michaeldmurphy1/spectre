@@ -3,6 +3,7 @@
 
 #include "Domain/CoordinateMaps/TimeDependent/Shape.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -439,6 +440,107 @@ tnsr::Ij<T, 3, Frame::NoFrame> Shape::inv_jacobian(
   return determinant_and_inverse(
              jacobian(source_coords, time, functions_of_time))
       .second;
+}
+
+std::optional<DeviceShape> Shape::device_map(
+    const double time, const FunctionsOfTimeMap& functions_of_time,
+    const gsl::not_null<DeviceMapData*> data) const {
+  std::optional<ShapeMapTransitionFunctions::DeviceTransition> transition =
+      transition_func_->device_transition();
+  if (not transition.has_value()) {
+    return std::nullopt;
+  }
+  const auto [coefs, coef_derivs, coef_dderivs] =
+      functions_of_time.at(shape_f_of_t_name_)->func_and_2_derivs(time);
+  const size_t full_l_max = lmax_from_coefs(coefs);
+  SpherepackIterator iterator{full_l_max, full_l_max};
+  // As `coords_frame_velocity_jacobian`, which uses one more l than the
+  // truncation (to compute the gradient without aliasing)
+  const size_t l_max = std::min(
+      find_truncated_l_max(coefs, coef_derivs, coef_dderivs, iterator) + 1,
+      full_l_max);
+
+  // As `check_size`
+  double a_00 = coefs[0];
+  double a_00_derivative = coef_derivs[0];
+  if (size_f_of_t_name_.has_value()) {
+    ASSERT(coefs[0] == 0.0 and coef_derivs[0] == 0.0,
+           "When using a size function of time, the l=0 component and "
+           "derivative of the shape function of time must be zero. Currently "
+           "they are "
+               << coefs[0] << " and " << coef_derivs[0]);
+    const auto& size_function_of_time =
+        *functions_of_time.at(size_f_of_t_name_.value());
+    a_00 = M_SQRT1_2 * M_2_SQRTPI * size_function_of_time.func(time)[0][0];
+    a_00_derivative = M_SQRT1_2 * M_2_SQRTPI *
+                      size_function_of_time.func_and_deriv(time)[1][0];
+  }
+
+  DeviceShape result{};
+  result.center = center_;
+  result.l_max = l_max;
+  result.transition = transition.value();
+  // Allocate for the full expansion, so the size of the data doesn't change
+  // with the truncation
+  const auto [all_values, device_values] =
+      data->allocate(DeviceShape::number_of_values(full_l_max));
+  const gsl::span<double> values =
+      all_values.subspan(0, DeviceShape::number_of_values(l_max));
+  result.coefficients = device_values;
+  // Q_m^m = Pbar_m^m / sin^m(theta) as `Spherepack`
+  double q_mm = M_SQRT1_2;
+  size_t index = 0;
+  for (size_t m = 0; m <= l_max; ++m) {
+    if (m > 0) {
+      q_mm *= sqrt((2.0 * static_cast<double>(m) + 1.0) /
+                   (2.0 * static_cast<double>(m)));
+    }
+    for (size_t l = m; l <= l_max; ++l) {
+      const auto l_double = static_cast<double>(l);
+      const auto m_double = static_cast<double>(m);
+      double a = 0.0;
+      double a_derivative = 0.0;
+      double b = 0.0;
+      double b_derivative = 0.0;
+      if (l == 0) {
+        a = a_00;
+        a_derivative = a_00_derivative;
+      } else {
+        iterator.set(l, m, SpherepackIterator::CoefficientArray::a);
+        a = coefs[iterator()];
+        a_derivative = coef_derivs[iterator()];
+      }
+      if (m == 0) {
+        // The factor 1/2 of the m = 0 terms of the expansion
+        a *= 0.5;
+        a_derivative *= 0.5;
+      } else {
+        iterator.set(l, m, SpherepackIterator::CoefficientArray::b);
+        b = coefs[iterator()];
+        b_derivative = coef_derivs[iterator()];
+      }
+      double alpha = q_mm;
+      double beta = 0.0;
+      if (l > m) {
+        alpha = sqrt((2.0 * l_double + 1.0) * (2.0 * l_double - 1.0) /
+                     ((l_double - m_double) * (l_double + m_double)));
+        if (l > m + 1) {
+          beta = -sqrt((2.0 * l_double + 1.0) * (l_double - 1.0 - m_double) *
+                       (l_double - 1.0 + m_double) /
+                       ((l_double - m_double) * (l_double + m_double) *
+                        (2.0 * l_double - 3.0)));
+        }
+      }
+      for (const double value :
+           {a, b, a_derivative, b_derivative, alpha, beta}) {
+        values[index] = value;
+        ++index;
+      }
+    }
+  }
+  ASSERT(index == values.size(), "Filled " << index << " of " << values.size()
+                                           << " values of the shape map");
+  return result;
 }
 
 size_t Shape::find_truncated_l_max(const DataVector& coefs,

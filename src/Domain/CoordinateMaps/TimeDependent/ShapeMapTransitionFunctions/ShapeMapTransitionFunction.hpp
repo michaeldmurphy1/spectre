@@ -8,6 +8,7 @@
 #include <pup.h>
 
 #include "DataStructures/DataVector.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/ShapeMapTransitionFunctions/DeviceTransition.hpp"
 #include "Utilities/Serialization/CharmPupable.hpp"
 
 namespace domain::CoordinateMaps::ShapeMapTransitionFunctions {
@@ -123,6 +124,12 @@ class ShapeMapTransitionFunction : public PUP::able {
   virtual std::array<DataVector, 3> gradient(
       const std::array<DataVector, 3>& source_coords) const = 0;
   /// @}
+
+  /// The transition function in a form that device kernels can evaluate, or
+  /// `std::nullopt` if it has no device version
+  virtual std::optional<DeviceTransition> device_transition() const {
+    return std::nullopt;
+  }
 
   virtual std::unique_ptr<ShapeMapTransitionFunction> get_clone() const = 0;
 

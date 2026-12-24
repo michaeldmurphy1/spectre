@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "DataStructures/Tensor/TypeAliases.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/DeviceSkew.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 
 /// \cond
@@ -200,6 +201,10 @@ class Skew {
   tnsr::Ij<T, 3, Frame::NoFrame> inv_jacobian(
       const std::array<T, 3>& source_coords, double time,
       const domain::FunctionsOfTimeMap& functions_of_time) const;
+
+  /// The map at `time` in a form that device kernels can evaluate
+  DeviceSkew device_map(
+      double time, const domain::FunctionsOfTimeMap& functions_of_time) const;
 
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);

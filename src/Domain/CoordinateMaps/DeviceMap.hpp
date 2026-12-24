@@ -8,6 +8,8 @@
 
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/CoordinateMaps/TimeDependent/DeviceRotScaleTrans.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/DeviceShape.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/DeviceSkew.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosMacros.hpp"
@@ -48,14 +50,17 @@ struct DeviceAffineMap {
 };
 
 /// The kinds of maps a `DeviceMap` can hold
-enum class DeviceMapKind { RotScaleTrans, Affine };
+enum class DeviceMapKind { RotScaleTrans, Affine, Shape, Skew };
 
-/// One map of a `DeviceMap`: its kind and its data
+/// One map of a `DeviceMap`: its kind and its data. The `shape` and `skew`
+/// maps exist only in 3D.
 template <size_t Dim>
 struct DeviceMapStage {
   DeviceMapKind kind = DeviceMapKind::RotScaleTrans;
   TimeDependent::DeviceRotScaleTrans<Dim> rot_scale_trans{};
   DeviceAffineMap<Dim> affine{};
+  TimeDependent::DeviceShape shape{};
+  TimeDependent::DeviceSkew skew{};
 };
 
 /// The mapped point, the inverse Jacobian, the Jacobian and the frame velocity
@@ -76,7 +81,9 @@ struct DeviceMappedPoint {
  * \details The host gets this from `CoordinateMapBase::device_map` at a time.
  * It holds the maps that aren't the identity, in the order they are applied,
  * each with its data at that time, so it can be copied to the device as plain
- * data. Since every map is held by value with a tag of its kind (rather than
+ * data. Data that doesn't fit into a map (e.g. the coefficients of a shape map)
+ * is in a `DeviceMapData`, which kernels read through the addresses the maps
+ * hold. Since every map is held by value with a tag of its kind (rather than
  * by its type), the maps of the elements of different blocks can be evaluated
  * in one kernel.
  *
@@ -102,6 +109,20 @@ struct DeviceMap {
     stage.kind = DeviceMapKind::Affine;
     stage.affine = map;
   }
+  void push_back(const TimeDependent::DeviceShape& map)
+    requires(Dim == 3)
+  {
+    DeviceMapStage<Dim>& stage = next_stage();
+    stage.kind = DeviceMapKind::Shape;
+    stage.shape = map;
+  }
+  void push_back(const TimeDependent::DeviceSkew& map)
+    requires(Dim == 3)
+  {
+    DeviceMapStage<Dim>& stage = next_stage();
+    stage.kind = DeviceMapKind::Skew;
+    stage.skew = map;
+  }
 
   /// Whether the map is the identity, i.e. holds no maps
   bool is_identity() const { return number_of_stages == 0; }
@@ -118,6 +139,9 @@ struct DeviceMap {
           break;
         case DeviceMapKind::Affine:
           break;
+        case DeviceMapKind::Shape:
+        case DeviceMapKind::Skew:
+          return false;
         default:
           ERROR("Unknown kind of map " << static_cast<int>(stage.kind));
       }
@@ -211,6 +235,20 @@ KOKKOS_FUNCTION DeviceMappedPoint<Dim> DeviceMap<Dim>::operator()(
         stage.affine.apply(make_not_null(&point),
                            make_not_null(&stage_jacobian),
                            make_not_null(&stage_frame_velocity));
+        break;
+      case DeviceMapKind::Shape:
+        if constexpr (Dim == 3) {
+          stage.shape.apply(make_not_null(&point),
+                            make_not_null(&stage_jacobian),
+                            make_not_null(&stage_frame_velocity));
+        }
+        break;
+      case DeviceMapKind::Skew:
+        if constexpr (Dim == 3) {
+          stage.skew.apply(make_not_null(&point),
+                           make_not_null(&stage_jacobian),
+                           make_not_null(&stage_frame_velocity));
+        }
         break;
       default:
         // Unreachable, since `push_back` sets the kind

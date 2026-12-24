@@ -8,6 +8,7 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/CoordinateMaps/DeviceMap.hpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 
 /// \cond
@@ -61,7 +62,8 @@ AffineGridToInertial affine_grid_to_inertial(
 /*!
  * \brief The `grid_to_inertial` map at `time` for device kernels.
  *
- * \details This is the map's `CoordinateMapBase::device_map`. Maps without a
+ * \details This is the map's `CoordinateMapBase::device_map`, whose data that
+ * doesn't fit into the `DeviceMap` is allocated in `data`. Maps without a
  * device version must be affine at the `sample_points` (see
  * `affine_grid_to_inertial`), and are sampled into a
  * `domain::CoordinateMaps::DeviceAffineMap`.
@@ -70,5 +72,6 @@ AffineGridToInertial affine_grid_to_inertial(
     const ::domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>&
         grid_to_inertial,
     double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
-    const tnsr::I<DataVector, 3, Frame::Grid>& sample_points);
+    const tnsr::I<DataVector, 3, Frame::Grid>& sample_points,
+    gsl::not_null<::domain::CoordinateMaps::DeviceMapData*> data);
 }  // namespace evolution::patches

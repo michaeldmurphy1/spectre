@@ -22,6 +22,7 @@
 
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/CoordinateMaps/DeviceMap.hpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Utilities/Autodiff/Autodiff.hpp"
 #include "Utilities/PrettyType.hpp"
@@ -282,10 +283,11 @@ class CoordinateMapBase : public PUP::able {
 
   /// The map at `time` in a form that device kernels can evaluate (see
   /// `domain::CoordinateMaps::DeviceMap`), or `std::nullopt` if one of its
-  /// maps can't be evaluated on the device.
+  /// maps can't be evaluated on the device. Data of the maps that doesn't fit
+  /// into the `DeviceMap` is allocated in `data`.
   virtual std::optional<CoordinateMaps::DeviceMap<Dim>> device_map(
-      const double /*time*/,
-      const FunctionsOfTimeMap& /*functions_of_time*/) const {
+      const double /*time*/, const FunctionsOfTimeMap& /*functions_of_time*/,
+      const gsl::not_null<CoordinateMaps::DeviceMapData*> /*data*/) const {
     return std::nullopt;
   }
 
@@ -591,7 +593,8 @@ class CoordinateMap
   /// The maps at `time` in a form that device kernels can evaluate, if all
   /// maps that aren't the identity have a `device_map` member function
   std::optional<CoordinateMaps::DeviceMap<dim>> device_map(
-      double time, const FunctionsOfTimeMap& functions_of_time) const override;
+      double time, const FunctionsOfTimeMap& functions_of_time,
+      gsl::not_null<CoordinateMaps::DeviceMapData*> data) const override;
 
   WRAPPED_PUPable_decl_base_template(  // NOLINT
       SINGLE_ARG(CoordinateMapBase<SourceFrame, TargetFrame, dim>),

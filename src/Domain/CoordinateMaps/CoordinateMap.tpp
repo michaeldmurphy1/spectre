@@ -606,12 +606,13 @@ auto CoordinateMap<SourceFrame, TargetFrame, Maps...>::
 
 template <typename SourceFrame, typename TargetFrame, typename... Maps>
 auto CoordinateMap<SourceFrame, TargetFrame, Maps...>::device_map(
-    const double time, const FunctionsOfTimeMap& functions_of_time) const
+    const double time, const FunctionsOfTimeMap& functions_of_time,
+    const gsl::not_null<CoordinateMaps::DeviceMapData*> data) const
     -> std::optional<CoordinateMaps::DeviceMap<dim>> {
   CoordinateMaps::DeviceMap<dim> result{};
   bool supported = true;
-  tuple_fold(maps_, [&result, &supported, time,
-                     &functions_of_time](const auto& tuple_map) {
+  tuple_fold(maps_, [&result, &supported, time, &functions_of_time,
+                     &data](const auto& tuple_map) {
     using TupleMap = std::decay_t<decltype(tuple_map)>;
     const auto& map = [&tuple_map]() -> const auto& {
       if constexpr (tt::is_a_v<std::unique_ptr, TupleMap>) {
@@ -620,7 +621,17 @@ auto CoordinateMap<SourceFrame, TargetFrame, Maps...>::device_map(
         return tuple_map;
       }
     }();
-    if constexpr (requires { map.device_map(time, functions_of_time); }) {
+    if constexpr (requires { map.device_map(time, functions_of_time, data); }) {
+      // Maps whose device version needs more data return an optional
+      auto device_map = map.device_map(time, functions_of_time, data);
+      if (device_map.has_value()) {
+        result.push_back(*device_map);
+      } else {
+        supported = false;
+      }
+    } else if constexpr (requires {
+                           map.device_map(time, functions_of_time);
+                         }) {
       result.push_back(map.device_map(time, functions_of_time));
     } else if (not map.is_identity()) {
       supported = false;

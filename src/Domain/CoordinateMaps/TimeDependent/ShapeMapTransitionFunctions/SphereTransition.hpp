@@ -74,6 +74,8 @@ class SphereTransition final : public ShapeMapTransitionFunction {
   std::array<DataVector, 3> gradient(
       const std::array<DataVector, 3>& source_coords) const override;
 
+  std::optional<DeviceTransition> device_transition() const override;
+
   WRAPPED_PUPable_decl_template(SphereTransition);
   explicit SphereTransition(CkMigrateMessage* msg);
   void pup(PUP::er& p) override;

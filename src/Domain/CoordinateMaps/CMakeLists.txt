@@ -18,6 +18,7 @@ spectre_target_sources(
   CylindricalFlatSide.cpp
   CylindricalSide.cpp
   CylindricalSphericalShell.cpp
+  DeviceMapData.cpp
   DiscreteRotation.cpp
   Distribution.cpp
   EquatorialCompression.cpp
@@ -63,6 +64,7 @@ spectre_target_headers(
   CylindricalSide.hpp
   CylindricalSphericalShell.hpp
   DeviceMap.hpp
+  DeviceMapData.hpp
   DiscreteRotation.hpp
   Distribution.hpp
   EquatorialCompression.hpp

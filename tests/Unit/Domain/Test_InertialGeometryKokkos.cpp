@@ -20,6 +20,7 @@
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.tpp"
 #include "Domain/CoordinateMaps/DeviceMap.hpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
 #include "Domain/CoordinateMaps/Equiangular.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.tpp"
@@ -122,8 +123,13 @@ void test_inertial_geometry() {
   deep_copy(exec, make_not_null(&input), host_input);
 
   const Kokkos::View<domain::CoordinateMaps::DeviceMap<3>*> maps{"maps", 2};
+  // The maps have no data outside of the `DeviceMap`
+  domain::CoordinateMaps::DeviceMapData map_data{};
   const auto host_maps = Kokkos::create_mirror_view(maps);
-  host_maps(0) = grid_to_inertial.device_map(time, functions_of_time).value();
+  host_maps(0) =
+      grid_to_inertial
+          .device_map(time, functions_of_time, make_not_null(&map_data))
+          .value();
   host_maps(1) = domain::CoordinateMaps::DeviceMap<3>{};
   Kokkos::deep_copy(exec, maps, host_maps);
 
@@ -237,9 +243,13 @@ void test_inertial_geometry_of_all_points() {
           RotScaleTrans::BlockRegion::Transition}};
   const auto functions_of_time = make_functions_of_time();
   const double time = 1.3;
-  // Both elements move, with the same map
+  // Both elements move, with the same map, which has no data outside of the
+  // `DeviceMap`
+  domain::CoordinateMaps::DeviceMapData map_data{};
   const auto device_map =
-      grid_to_inertial.device_map(time, functions_of_time).value();
+      grid_to_inertial
+          .device_map(time, functions_of_time, make_not_null(&map_data))
+          .value();
 
   using InputTags = domain::logical_to_grid_geometry_tags<3>;
   using ResultTags = domain::inertial_geometry_tags<3, WithMeshVelocity>;

@@ -20,6 +20,8 @@ spectre_target_headers(
   HEADERS
   CubicScale.hpp
   DeviceRotScaleTrans.hpp
+  DeviceShape.hpp
+  DeviceSkew.hpp
   ProductMaps.hpp
   ProductMaps.tpp
   Rotation.hpp

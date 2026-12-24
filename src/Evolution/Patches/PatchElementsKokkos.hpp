@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "Domain/Structure/ElementId.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Time/DeviceHistoryKokkos.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 
 #ifdef SPECTRE_KOKKOS
@@ -125,6 +127,11 @@ class PatchElements {
    * don't change between substeps. Since the copy is only enqueued, the
    * previous call's copy must be done before the next call, e.g. because the
    * patch waited for the device in between (which it does once per substep).
+   *
+   * The data of the maps that doesn't fit into a `DeviceMap` (see
+   * `domain::CoordinateMaps::DeviceMapData`) is copied the same way. Its
+   * buffers grow here if the maps need more, so this must be called before
+   * `device_maps_at()`.
    */
   bool update_device_maps(
       const Kokkos::DefaultExecutionSpace& exec, double time,
@@ -184,11 +191,17 @@ class PatchElements {
                  Kokkos::SharedHostPinnedSpace>
         host_table{};
     Kokkos::View<::domain::CoordinateMaps::DeviceMap<3>*> of_elements{};
+    // The `domain::CoordinateMaps::DeviceMapData` of the maps
+    Kokkos::View<double*> data{};
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> host_data{};
   };
   // Evaluate the maps at `time` into `device_maps` (whose views can be written
   // through const handles, so it can be called on const members), and return
-  // whether all of them are affine
-  bool fill_device_maps(
+  // whether all of them are affine. If the data of the maps doesn't fit into
+  // the data buffers, returns `std::nullopt` without copying anything and sets
+  // `data_size` to the size they need.
+  std::optional<bool> fill_device_maps(
+      gsl::not_null<size_t*> data_size,
       const Kokkos::DefaultExecutionSpace& exec, const DeviceMaps& device_maps,
       double time, const ::domain::FunctionsOfTimeMap& functions_of_time) const;
 

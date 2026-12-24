@@ -620,6 +620,25 @@ std::array<DataVector, 3> Wedge::gradient(
   return gradient_impl<DataVector>(source_coords);
 }
 
+std::optional<DeviceTransition> Wedge::device_transition() const {
+  DeviceTransition result{};
+  result.kind = DeviceTransitionKind::Wedge;
+  DeviceWedgeTransition& wedge = result.wedge;
+  wedge.inner_radius = inner_surface_.radius;
+  wedge.inner_sphericity = inner_surface_.sphericity;
+  wedge.outer_radius = outer_surface_.radius;
+  wedge.outer_sphericity = outer_surface_.sphericity;
+  wedge.outer_half_cube_length = outer_surface_.half_cube_length;
+  wedge.projection_center = projection_center_;
+  wedge.interior = axis_ == Axis::Interior;
+  if (not wedge.interior) {
+    wedge.axis_index = axis_index(axis_);
+    wedge.axis_sign = axis_sgn(axis_);
+  }
+  wedge.reverse = reverse_;
+  return result;
+}
+
 template <typename T>
 std::array<T, 3> Wedge::gradient_impl(
     const std::array<T, 3>& source_coords) const {

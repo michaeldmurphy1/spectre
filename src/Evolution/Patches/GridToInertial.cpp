@@ -153,8 +153,10 @@ AffineGridToInertial affine_grid_to_inertial(
     const ::domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>&
         grid_to_inertial,
     const double time, const ::domain::FunctionsOfTimeMap& functions_of_time,
-    const tnsr::I<DataVector, 3, Frame::Grid>& sample_points) {
-  if (auto device_map = grid_to_inertial.device_map(time, functions_of_time);
+    const tnsr::I<DataVector, 3, Frame::Grid>& sample_points,
+    const gsl::not_null<::domain::CoordinateMaps::DeviceMapData*> data) {
+  if (auto device_map =
+          grid_to_inertial.device_map(time, functions_of_time, data);
       device_map.has_value()) {
     return *device_map;
   }

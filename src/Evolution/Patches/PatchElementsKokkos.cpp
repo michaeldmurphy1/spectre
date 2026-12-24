@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -18,6 +19,7 @@
 #include "Domain/Block.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.tpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
 #include "Domain/CoordinateMaps/Identity.hpp"
 #include "Domain/CreateInitialElement.hpp"
 #include "Domain/Domain.hpp"
@@ -27,6 +29,7 @@
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace evolution::patches {
@@ -179,18 +182,32 @@ PatchElements::DeviceMaps::DeviceMaps(const Kokkos::DefaultExecutionSpace& exec,
                                      "Patch device maps of the elements"),
                   number_of_elements) {}
 
-bool PatchElements::fill_device_maps(
+std::optional<bool> PatchElements::fill_device_maps(
+    const gsl::not_null<size_t*> data_size,
     const Kokkos::DefaultExecutionSpace& exec, const DeviceMaps& device_maps,
     const double time,
     const ::domain::FunctionsOfTimeMap& functions_of_time) const {
+  ::domain::CoordinateMaps::DeviceMapData data{
+      gsl::span<double>{device_maps.host_data.data(),
+                        device_maps.host_data.size()},
+      device_maps.data.data()};
   bool all_affine = true;
   for (size_t map = 0; map < grid_to_inertial_maps_.size(); ++map) {
-    device_maps.host_table(map) =
-        device_grid_to_inertial(*grid_to_inertial_maps_[map], time,
-                                functions_of_time, map_corners_[map]);
+    device_maps.host_table(map) = device_grid_to_inertial(
+        *grid_to_inertial_maps_[map], time, functions_of_time,
+        map_corners_[map], make_not_null(&data));
     all_affine = all_affine and device_maps.host_table(map).is_affine();
   }
+  *data_size = data.size();
+  if (not data.fits()) {
+    return std::nullopt;
+  }
   Kokkos::deep_copy(exec, device_maps.table, device_maps.host_table);
+  if (data.size() > 0) {
+    const std::pair<size_t, size_t> range{0, data.size()};
+    Kokkos::deep_copy(exec, Kokkos::subview(device_maps.data, range),
+                      Kokkos::subview(device_maps.host_data, range));
+  }
   gather_maps(exec, device_maps.of_elements, device_maps.table,
               device_map_of_slot_);
   return all_affine;
@@ -199,7 +216,31 @@ bool PatchElements::fill_device_maps(
 bool PatchElements::update_device_maps(
     const Kokkos::DefaultExecutionSpace& exec, const double time,
     const ::domain::FunctionsOfTimeMap& functions_of_time) {
-  return fill_device_maps(exec, device_maps_, time, functions_of_time);
+  size_t data_size = 0;
+  std::optional<bool> all_affine = fill_device_maps(
+      make_not_null(&data_size), exec, device_maps_, time, functions_of_time);
+  if (not all_affine.has_value()) {
+    // Grow the data buffers, also those for observations so they fit the same
+    // maps, and evaluate the maps again
+    for (DeviceMaps* device_maps : {&device_maps_, &observation_device_maps_}) {
+      device_maps->data = Kokkos::View<double*>(
+          Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                             "Patch device map data"),
+          data_size);
+      device_maps->host_data =
+          Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>(
+              Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
+                                 "Patch device map data on the host"),
+              data_size);
+    }
+    all_affine = fill_device_maps(make_not_null(&data_size), exec, device_maps_,
+                                  time, functions_of_time);
+    ASSERT(all_affine.has_value(),
+           "The data of the device maps doesn't fit after growing its buffers "
+           "to "
+               << data_size << " values");
+  }
+  return all_affine.value();
 }
 
 Kokkos::View<const ::domain::CoordinateMaps::DeviceMap<3>*>
@@ -209,7 +250,15 @@ PatchElements::device_maps_at(
   ASSERT(mesh_is_moving_, "The maps of patch "
                               << patch_
                               << " don't depend on time, so use device_maps()");
-  fill_device_maps(exec, observation_device_maps_, time, functions_of_time);
+  size_t data_size = 0;
+  if (not fill_device_maps(make_not_null(&data_size), exec,
+                           observation_device_maps_, time, functions_of_time)
+              .has_value()) {
+    ERROR("The data of the device maps of patch "
+          << patch_ << " at time " << time << " needs " << data_size
+          << " values, more than at the last update_device_maps() ("
+          << observation_device_maps_.host_data.size() << ").");
+  }
   return observation_device_maps_.of_elements;
 }
 

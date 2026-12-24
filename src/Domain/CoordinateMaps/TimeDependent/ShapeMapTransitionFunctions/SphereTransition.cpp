@@ -167,6 +167,16 @@ std::array<DataVector, 3> SphereTransition::gradient(
   return gradient_impl<DataVector>(source_coords);
 }
 
+std::optional<DeviceTransition> SphereTransition::device_transition() const {
+  DeviceTransition result{};
+  result.kind = DeviceTransitionKind::Sphere;
+  result.sphere.a = a_;
+  result.sphere.b = b_;
+  result.sphere.inverse_cube_r_min = inverse_cube_r_min_;
+  result.sphere.interior = interior_;
+  return result;
+}
+
 template <typename T>
 T SphereTransition::call_impl(
     const std::array<T, 3>& source_coords,

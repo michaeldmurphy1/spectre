@@ -298,6 +298,26 @@ std::array<T, 3> Skew::map_and_velocity_helper(
   return result;
 }
 
+DeviceSkew Skew::device_map(
+    const double time,
+    const domain::FunctionsOfTimeMap& functions_of_time) const {
+  const auto func_and_deriv =
+      functions_of_time.at(f_of_t_name_)->func_and_deriv(time);
+  ASSERT(func_and_deriv[0].size() == 2,
+         "Expected a function of time with size 2, not "
+             << func_and_deriv[0].size() << " in the Skew map.");
+  DeviceSkew result{};
+  result.center = center_;
+  result.one_over_outer_radius_squared = one_over_outer_radius_squared_;
+  for (size_t i = 0; i < 2; ++i) {
+    const double tan_angle = tan(func_and_deriv[0][i]);
+    gsl::at(result.tan_angles, i) = tan_angle;
+    gsl::at(result.tan_angle_derivatives, i) =
+        func_and_deriv[1][i] * (1.0 + square(tan_angle));
+  }
+  return result;
+}
+
 void Skew::pup(PUP::er& p) {
   size_t version = 0;
   p | version;

@@ -12,6 +12,8 @@
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/DeviceShape.hpp"
 #include "Domain/CoordinateMaps/TimeDependent/ShapeMapTransitionFunctions/ShapeMapTransitionFunction.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/Spherepack.hpp"
 #include "NumericalAlgorithms/SphericalHarmonics/SpherepackIterator.hpp"
@@ -274,6 +276,20 @@ class Shape {
       gsl::not_null<std::array<DataVector, 3>*> frame_vel,
       gsl::not_null<tnsr::Ij<DataVector, 3, Frame::NoFrame>*> jac, double time,
       const FunctionsOfTimeMap& functions_of_time) const;
+
+  /*!
+   * \brief The map at `time` in a form that device kernels can evaluate, or
+   * `std::nullopt` if the transition function has no device version.
+   *
+   * \details The coefficients of the expansion are allocated in `data`, with
+   * a size that depends only on the size of the functions of time. As
+   * `coords_frame_velocity_jacobian`, the expansion includes one \f$l\f$
+   * more than the truncated \f$l_{\max}\f$ (see `CoefficientTruncationLimit`
+   * of the shape map options), if the functions of time have it.
+   */
+  std::optional<DeviceShape> device_map(
+      double time, const FunctionsOfTimeMap& functions_of_time,
+      gsl::not_null<DeviceMapData*> data) const;
 
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);

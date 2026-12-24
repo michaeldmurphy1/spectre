@@ -24,6 +24,7 @@
 #include "Domain/CoordinateMaps/CoordinateMap.hpp"
 #include "Domain/CoordinateMaps/CoordinateMap.tpp"
 #include "Domain/CoordinateMaps/DeviceMap.hpp"
+#include "Domain/CoordinateMaps/DeviceMapData.hpp"
 #include "Domain/CoordinateMaps/Identity.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.tpp"
@@ -414,8 +415,11 @@ void check_time_dependent_geometry(
   const size_t number_of_elements = element_maps.size();
   const auto logical_to_grid =
       fd_patch::logical_to_grid(exec, element_maps, dg_mesh);
+  // The maps have no data outside of the `DeviceMap`
+  domain::CoordinateMaps::DeviceMapData map_data{};
   const auto device_map = evolution::patches::device_grid_to_inertial(
-      grid_to_inertial, time, functions_of_time, logical_to_grid.corners);
+      grid_to_inertial, time, functions_of_time, logical_to_grid.corners,
+      make_not_null(&map_data));
   const Kokkos::View<domain::CoordinateMaps::DeviceMap<3>*> maps{
       "maps", number_of_elements};
   Kokkos::deep_copy(exec, maps, device_map);
@@ -590,12 +594,14 @@ void test_geometry() {
     check_time_dependent_geometry(element_maps, dg_mesh,
                                   *make_rot_scale_trans_transition(), time,
                                   make_rot_scale_trans_functions_of_time(time));
+    domain::CoordinateMaps::DeviceMapData map_data{};
     CHECK_FALSE(evolution::patches::device_grid_to_inertial(
                     *make_rot_scale_trans_transition(), time,
                     make_rot_scale_trans_functions_of_time(time),
                     fd_patch::logical_to_grid(Kokkos::DefaultExecutionSpace{},
                                               element_maps, dg_mesh)
-                        .corners)
+                        .corners,
+                    make_not_null(&map_data))
                     .is_affine());
   }
 }

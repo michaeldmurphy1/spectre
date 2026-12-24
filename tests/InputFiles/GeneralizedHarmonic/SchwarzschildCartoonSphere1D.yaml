@@ -25,6 +25,7 @@ Evolution:
   InitialSlabSize: *initial_time_step
   MinimumTimeStep: 1e-7
   LocalTimeStepping: Off
+  EqualRateRegions: None
   TimeStepper:
     DormandPrince5:
   LtsStepChoosers:

@@ -1,0 +1,209 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# A gauge wave in a periodic cube in the harmonic gauge (in which it isn't a
+# solution, so the constraints grow and are damped), evolved in DG patches on
+# the device
+
+Executable: EvolveGhNoBlackHolePatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 60
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhNoBlackHole3D
+  RemoveOptions: [Patches]
+  AddOptions:
+    ResourceInfo:
+      Singletons: Auto
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.002
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  EqualRateRegions: None
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(GaugeWave):
+    Amplitude: 0.1
+    Wavelength: 1.0
+
+DomainCreator:
+  Brick:
+    LowerBound: [0.0, 0.0, 0.0]
+    UpperBound: [1.0, 1.0, 1.0]
+    Distribution: [Linear, Linear, Linear]
+    InitialRefinement: [1, 1, 1]
+    InitialGridPoints: [6, 6, 6]
+    TimeDependence: None
+    BoundaryConditions: [Periodic, Periodic, Periodic]
+
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      Harmonic:
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 1.0
+        Amplitude: 0.5
+        Width: 0.3
+        Center: [0.5, 0.5, 0.5]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -1.0
+        Amplitude: 0.0
+        Width: 1.0
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 1.0
+        Amplitude: 0.5
+        Width: 0.3
+        Center: [0.5, 0.5, 0.5]
+
+SpatialDiscretization:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - Hypercube:
+          HalfPower: 8
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: false
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+  BoundaryCorrection:
+    UpwindPenalty:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: GaugeConstraint
+              NormType: L2Norm
+              Components: Individual
+            - Name: ThreeIndexConstraint
+              NormType: L2Norm
+              Components: Sum
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [10]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+            - PointwiseL2Norm(GaugeConstraint)
+            - PointwiseL2Norm(ThreeIndexConstraint)
+            # Not the four-index constraint, the curl of Phi: it is small
+            # (~1e-5) from the cancellation of terms of order one, so it
+            # amplifies the roundoff of the device kernels beyond the relative
+            # tolerance
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.005]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+
+Patches:
+  MaxElementsPerDgPatch: 4
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+Observers:
+  VolumeFileName: "GhGaugeWave3DDgPatchesVolume"
+  ReductionFileName: "GhGaugeWave3DDgPatchesReductions"

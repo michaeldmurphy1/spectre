@@ -1,0 +1,249 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# GaugeWave3DDgPatches.yaml in the damped harmonic gauge with local time
+# stepping: the second block in x is refined once in y and z and the third
+# block has more grid points, so the faces between them and their neighbors have
+# h-refined and projected mortars. In the first slab the elements step at the
+# slab size over 4, 2 and 1 (ByBlock), then as the CFL condition requires.
+
+Executable: EvolveGhNoBlackHolePatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 180
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhNoBlackHole3D
+  RemoveOptions: [Patches]
+  AddOptions:
+    ResourceInfo:
+      Singletons: Auto
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  # The couplings of local time stepping are summed in another order
+  AbsoluteTolerance: 1e-13
+  RelativeTolerance: 1e-10
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.002
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Conservative
+  # Patches hold the elements of one equal-rate region each
+  EqualRateRegions:
+    Lower: ["Block(0,0,0)"]
+    Refined: ["Block(1,0,0)"]
+    Finer: ["Block(2,0,0)"]
+    Upper: ["Block(3,0,0)"]
+  TimeStepper:
+    AdamsBashforth:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(GaugeWave):
+    Amplitude: 0.1
+    Wavelength: 1.0
+
+DomainCreator:
+  AlignedLattice:
+    BlockBounds:
+      [[0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 1.0], [0.0, 1.0]]
+    Distributions: [[], [], []]
+    SingularityPositions: [[], [], []]
+    InitialLevels: [0, 0, 0]
+    InitialGridPoints: [5, 5, 5]
+    RefinedLevels:
+      - LowerCornerIndex: [1, 0, 0]
+        UpperCornerIndex: [2, 1, 1]
+        Refinement: [0, 1, 1]
+    RefinedGridPoints:
+      - LowerCornerIndex: [2, 0, 0]
+        UpperCornerIndex: [3, 1, 1]
+        Refinement: [7, 7, 7]
+    BlocksToExclude:
+    BoundaryConditions: [Periodic, Periodic, Periodic]
+
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      DampedHarmonic:
+        SpatialDecayWidth: 0.5
+        Amplitudes: [0.5, 0.2, 0.3]
+        Exponents: [2, 2, 2]
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 1.0
+        Amplitude: 0.5
+        Width: 0.3
+        Center: [0.5, 0.5, 0.5]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -1.0
+        Amplitude: 0.0
+        Width: 1.0
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 1.0
+        Amplitude: 0.5
+        Width: 0.3
+        Center: [0.5, 0.5, 0.5]
+
+SpatialDiscretization:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - Hypercube:
+          HalfPower: 8
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: false
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+  BoundaryCorrection:
+    UpwindPenalty:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [0]
+    Events:
+      # Goals slightly above the slab size over 1, 4 and 2
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - ByBlock:
+                Sizes: [0.00201, 0.000503, 0.00101, 0.00201]
+          DelayChange: 0
+          Regions: All
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [3]
+    Events:
+      - ChangeFixedLtsRatio:
+          StepChoosers:
+            - Cfl:
+                SafetyFactor: 0.2
+          DelayChange: 0
+          Regions: All
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: GaugeConstraint
+              NormType: L2Norm
+              Components: Individual
+            - Name: ThreeIndexConstraint
+              NormType: L2Norm
+              Components: Sum
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [6]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+            # Not the pointwise constraints: their derivatives on the refined
+            # elements amplify the roundoff of the variables beyond the
+            # relative tolerance (their norms are observed above)
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.005]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+
+Patches:
+  MaxElementsPerDgPatch: 4
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+Observers:
+  VolumeFileName: "GhGaugeWave3DDgPatchesLtsVolume"
+  ReductionFileName: "GhGaugeWave3DDgPatchesLtsReductions"

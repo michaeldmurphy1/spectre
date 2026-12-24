@@ -76,20 +76,20 @@ struct ObserverInverseJacobianCompute
   using return_type = typename base::type;
   using argument_tags =
       tmpl::list<::Events::Tags::ObserverCoordinates<Dim, SourceFrame>,
-                 ::Tags::Time, domain::Tags::FunctionsOfTime,
-                 domain::Tags::ElementMap<Dim, Frame::Grid>,
-                 domain::CoordinateMaps::Tags::CoordinateMap<Dim, Frame::Grid,
-                                                             Frame::Inertial>>;
+                 ::Tags::Time, ::domain::Tags::FunctionsOfTime,
+                 ::domain::Tags::ElementMap<Dim, Frame::Grid>,
+                 ::domain::CoordinateMaps::Tags::CoordinateMap<
+                     Dim, Frame::Grid, Frame::Inertial>>;
   static void function(
       const gsl::not_null<return_type*> observer_inverse_jacobian,
       const tnsr::I<DataVector, Dim, SourceFrame>& source_coords,
       [[maybe_unused]] const double time,
       const std::unordered_map<
           std::string,
-          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+          std::unique_ptr<::domain::FunctionsOfTime::FunctionOfTime>>&
           functions_of_time,
       const ElementMap<Dim, Frame::Grid>& logical_to_grid_map,
-      const domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, Dim>&
+      const ::domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, Dim>&
           grid_to_inertial_map) {
     static_assert(std::is_same_v<SourceFrame, Frame::ElementLogical> or
                   std::is_same_v<SourceFrame, Frame::Grid>);

@@ -22,6 +22,7 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/ComputeTimeDerivative.hpp"
 #include "Evolution/DiscontinuousGalerkin/CleanMortarHistory.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgElementArray.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/BlockEqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/FixedLtsRatio.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/NonconformingEqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/Mortars.hpp"
@@ -375,8 +376,10 @@ struct GeneralizedHarmonicTemplateBase {
   using dg_registration_list =
       tmpl::list<observers::Actions::RegisterEventsWithObservers>;
 
+  // The regions that the input file lists are whole blocks
   using equal_rate_regions =
-      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>>;
+      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>,
+                 evolution::dg::BlockEqualRateRegions<volume_dim>>;
 
   // Register needs to be before InitializeTimeStepperHistory so that CCE is
   // properly registered when the self-start happens

@@ -34,6 +34,7 @@ Evolution:
   # like more frequent output, consider using dense output.
   InitialSlabSize: 0.001
   LocalTimeStepping: Conservative
+  EqualRateRegions: None
   VariableOrderAlgorithm:
     GoalOrder: 4
   LtsStepChoosers:

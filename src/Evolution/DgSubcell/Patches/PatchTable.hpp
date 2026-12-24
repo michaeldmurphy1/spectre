@@ -241,5 +241,83 @@ struct PatchTable : db::SimpleTag {
         automatic_patches_per_partition(), region_of);
   }
 };
+
+/*!
+ * \brief Which DG elements belong to which patch, for systems without subcell:
+ * all elements are in DG patches (see `patch_table()` with all blocks DG-only).
+ *
+ * \details As `PatchTable`, without the options of subcell: the number of
+ * partitions is one per node unless the `Partitions` option gives it, and
+ * executables set `Metavariables::dg_patch_boundary_conditions` to the list of
+ * the types of boundary conditions that DG patches support (possibly empty).
+ */
+template <size_t Dim>
+struct DgOnlyPatchTable : db::SimpleTag {
+  using type = evolution::patches::PatchTable<Dim>;
+  template <typename Metavariables>
+  using region_generators =
+      typename PatchTable_detail::RegionGenerators<Metavariables>::type;
+  template <typename Metavariables>
+  using option_tags = tmpl::append<
+      tmpl::list<::domain::OptionTags::DomainCreator<Dim>,
+                 evolution::dg::OptionTags::Quadrature,
+                 evolution::patches::OptionTags::MaxElementsPerDgPatch,
+                 evolution::patches::OptionTags::Partitions,
+                 ::OptionTags::LocalTimeStepping>,
+      typename PatchTable_detail::RegionCreationTags<
+          Dim, region_generators<Metavariables>>::type>;
+
+  static constexpr bool pass_metavariables = true;
+  template <typename Metavariables, typename... RegionOptions>
+  static type create_from_options(
+      const std::unique_ptr<::DomainCreator<Dim>>& domain_creator,
+      const Spectral::Quadrature i1_quadrature,
+      const std::optional<size_t>& max_elements_per_dg_patch,
+      const std::optional<size_t>& number_of_partitions, const LtsMode lts_mode,
+      const RegionOptions&... region_options) {
+    std::function<size_t(const ElementId<Dim>&)> region_of{};
+    if constexpr (sizeof...(RegionOptions) > 0) {
+      if (lts_mode != LtsMode::Off) {
+        region_of = region_of_element<Dim>(
+            std::make_shared<const evolution::dg::EqualRateRegions<
+                Dim, region_generators<Metavariables>>>(region_options...));
+      }
+    } else {
+      (void)lts_mode;
+    }
+    const auto domain = domain_creator->create_domain();
+    // The external boundaries with boundary conditions that DG patches support
+    std::vector<std::unordered_set<Direction<Dim>>>
+        dg_patch_external_boundaries(domain.blocks().size());
+    const auto boundary_conditions =
+        domain_creator->external_boundary_conditions();
+    for (size_t block = 0; block < boundary_conditions.size(); ++block) {
+      for (const auto& [direction, condition] : boundary_conditions[block]) {
+        bool supported = false;
+        tmpl::for_each<typename Metavariables::dg_patch_boundary_conditions>(
+            [&supported,
+             &condition]<typename Condition>(tmpl::type_<Condition> /*meta*/) {
+              supported = supported or dynamic_cast<const Condition*>(
+                                           condition.get()) != nullptr;
+            });
+        if (supported) {
+          dg_patch_external_boundaries[block].insert(direction);
+        }
+      }
+    }
+    std::vector<size_t> all_blocks(domain.blocks().size());
+    for (size_t block = 0; block < all_blocks.size(); ++block) {
+      all_blocks[block] = block;
+    }
+    return patch_table(domain.blocks(),
+                       domain_creator->initial_refinement_levels(),
+                       domain_creator->initial_extents(), i1_quadrature,
+                       all_blocks, false, true, std::nullopt,
+                       dg_patch_external_boundaries, max_elements_per_dg_patch,
+                       number_of_partitions.value_or(
+                           static_cast<size_t>(sys::number_of_nodes())),
+                       automatic_patches_per_partition(), region_of);
+  }
+};
 }  // namespace Tags
 }  // namespace evolution::dg::subcell::patches

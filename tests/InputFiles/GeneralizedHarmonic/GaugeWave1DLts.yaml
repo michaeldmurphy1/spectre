@@ -24,6 +24,7 @@ Evolution:
   InitialSlabSize: 0.1
   MinimumTimeStep: 1e-7
   LocalTimeStepping: Conservative
+  EqualRateRegions: None
   TimeStepper:
     AdamsBashforth:
       Order: 3

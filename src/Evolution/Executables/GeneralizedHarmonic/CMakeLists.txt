@@ -94,3 +94,22 @@ if (TARGET SpEC::Exporter)
   target_compile_definitions(
     ${BBH_EXECUTABLE} PRIVATE HAS_SPEC_EXPORTER)
 endif()
+
+# GH without horizons in 3D, with all elements on the device in DG patches
+if (SPECTRE_KOKKOS)
+  set(PATCHES_EXECUTABLE EvolveGhNoBlackHolePatches)
+  add_spectre_executable(
+    ${PATCHES_EXECUTABLE}
+    EXCLUDE_FROM_ALL
+    DeviceObservablesKokkos.cpp
+    EvolveGhNoBlackHolePatches.cpp
+    )
+  target_link_libraries(
+    ${PATCHES_EXECUTABLE}
+    PRIVATE
+    ${LIBS_TO_LINK}
+    DgPatch
+    Patches
+    SubcellPatches
+    )
+endif()

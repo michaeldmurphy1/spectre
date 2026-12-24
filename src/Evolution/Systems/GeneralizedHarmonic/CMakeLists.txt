@@ -9,6 +9,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   ApplyTensorYlmFilter.cpp
+  BoundaryTermsKokkos.cpp
   Characteristics.cpp
   ConstraintGammasKokkos.cpp
   Constraints.cpp
@@ -19,6 +20,7 @@ spectre_target_sources(
   TensorYlmTransforms.cpp
   TimeDerivative.cpp
   TimeDerivativeKokkos.cpp
+  VolumeTermsKokkos.cpp
   )
 
 spectre_target_headers(
@@ -26,6 +28,7 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   ApplyTensorYlmFilter.hpp
+  BoundaryTermsKokkos.hpp
   Characteristics.hpp
   ConstraintGammasKokkos.hpp
   Constraints.hpp
@@ -44,6 +47,7 @@ spectre_target_headers(
   TimeDerivativeKernels.hpp
   TimeDerivativeKokkos.hpp
   TimeDerivative.tpp
+  VolumeTermsKokkos.hpp
   )
 
 target_link_libraries(
@@ -52,6 +56,7 @@ target_link_libraries(
   CoordinateMaps
   ConstraintDamping
   DataStructures
+  DgPatch
   Domain
   DomainBoundaryConditions
   ErrorHandling
@@ -84,6 +89,7 @@ add_subdirectory(AmrCriteria)
 add_subdirectory(Bbh)
 add_subdirectory(BoundaryConditions)
 add_subdirectory(BoundaryCorrections)
+add_subdirectory(DgPatch)
 add_subdirectory(GaugeSourceFunctions)
 add_subdirectory(Instantiations)
 add_subdirectory(Python)

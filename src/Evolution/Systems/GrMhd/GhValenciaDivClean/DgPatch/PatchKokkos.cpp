@@ -541,13 +541,22 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
                                        [face_directions[face].dimension()]}
               : Kokkos::View<const size_t*>{});
     }
-    lts_faces_ = LtsFaces{exec,
-                          patch,
-                          patch_table,
-                          patch_elements_,
-                          face_points,
-                          std::move(points_of_faces),
-                          LtsFaces::number_of_buffers(patch_table)};
+    lts_faces_ =
+        LtsFaces{exec,
+                 patch,
+                 patch_table,
+                 patch_elements_,
+                 face_points,
+                 std::move(points_of_faces),
+                 LtsFaces::number_of_buffers(patch_table),
+                 [](const Kokkos::DefaultExecutionSpace& local_exec,
+                    const gsl::not_null<LtsFaces::Corrections*> corrections,
+                    const LtsFaces::PackagedData& interior,
+                    const LtsFaces::PackagedData& exterior,
+                    const Kokkos::View<const size_t*>& points) {
+                   boundary_terms_on_device(local_exec, corrections, interior,
+                                            exterior, {}, points);
+                 }};
   }
   // The other exchanged faces whose data is projected onto their mortars,
   // whose corrections the device computes on the mortars, grouped by

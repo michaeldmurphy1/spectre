@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <ostream>
 #include <pup.h>
+#include <type_traits>
+#include <utility>
 
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/TaggedTuple.hpp"
@@ -611,6 +613,28 @@ void copy_tensors(const ExecSpace& exec,
       }
     }
   });
+}
+
+/*!
+ * \brief A patch of the first tags of `patch`, the `LeadingTags`, which refers
+ * to the data of `patch` (e.g. the variables of one system of several coupled
+ * systems that come first in the evolved variables).
+ */
+template <typename LeadingTags, typename... Tags, typename Space>
+PatchVariables<LeadingTags, Space> leading_tags(
+    const PatchVariables<tmpl::list<Tags...>, Space>& patch) {
+  static_assert(
+      tmpl::size<LeadingTags>::value <= sizeof...(Tags) and
+          std::is_same_v<LeadingTags,
+                         tmpl::front<tmpl::split_at<tmpl::list<Tags...>,
+                                                    tmpl::size<LeadingTags>>>>,
+      "The leading tags must be the first tags of the patch, in order.");
+  return PatchVariables<LeadingTags, Space>{Kokkos::subview(
+      patch.view(), Kokkos::ALL,
+      std::pair<size_t, size_t>{
+          0,
+          PatchVariables<LeadingTags, Space>::number_of_independent_components},
+      Kokkos::ALL)};
 }
 
 /*!

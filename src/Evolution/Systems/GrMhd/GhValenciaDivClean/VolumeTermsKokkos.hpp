@@ -17,6 +17,7 @@
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/VolumeTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/System.hpp"
@@ -61,10 +62,10 @@ double atmosphere_density_of_time_derivative(
  * the host, with the harmonic gauge.
  *
  * \details The time derivatives are computed as on the host:
- * 1. the partial derivatives of the GH variables (`DevicePartialDerivatives`);
- * 2. the constraint damping parameters from the damping functions;
- * 3. the GH time derivatives (`gh::TimeDerivativeOnDevice`, which also adds
- *    the mesh velocity times the derivatives if the mesh moves);
+ * 1. the partial derivatives of the GH variables, 2. the constraint damping
+ *    parameters from the damping functions and 3. the GH time derivatives
+ *    (`gh::VolumeTermsOnDevice`, which also adds the mesh velocity times the
+ *    derivatives if the mesh moves);
  * 4. the spacetime variables that the GRMHD fluxes and sources need
  *    (`subcell::grmhd_spacetime_on_device`, which is pointwise and so works
  *    on the DG grid as well);
@@ -94,12 +95,9 @@ class VolumeTermsOnDevice {
   using Batch = typename ::Tags::PatchView<Tag>::type;
 
   /// The derivatives of the GH variables
-  using deriv_tags = db::wrap_tags_in<::Tags::deriv, subcell::gh_tags_on_device,
-                                      tmpl::size_t<dim>, Frame::Inertial>;
+  using deriv_tags = gh::VolumeTermsOnDevice::deriv_tags;
   /// The constraint damping parameters
-  using gamma_tags =
-      tmpl::list<gh::Tags::ConstraintGamma0, gh::Tags::ConstraintGamma1,
-                 gh::Tags::ConstraintGamma2>;
+  using gamma_tags = gh::VolumeTermsOnDevice::gamma_tags;
   /// The inverse Jacobian from the element logical to the inertial frame
   using inverse_jacobian_tags =
       tmpl::list<domain::Tags::InverseJacobian<dim, Frame::ElementLogical,
@@ -207,23 +205,31 @@ class VolumeTermsOnDevice {
   const PatchVariables<flux_tags_on_device>& fluxes() const { return fluxes_; }
   const PatchVariables<gh::TimeDerivativeOnDevice::cache_tags>& gh_cache()
       const {
-    return gh_.cache();
+    return gh_terms_.gh_cache();
   }
   const PatchVariables<gh::TimeDerivativeOnDevice::gauge_cache_tags>&
   gh_gauge_cache() const {
-    return gh_.gauge_cache();
+    return gh_terms_.gh_gauge_cache();
   }
   const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge() const {
-    return gauge_;
+    return gh_terms_.gauge();
   }
-  const PatchVariables<gamma_tags>& gammas() const { return gammas_; }
-  const PatchVariables<deriv_tags>& derivatives() const { return derivatives_; }
+  const PatchVariables<gamma_tags>& gammas() const {
+    return gh_terms_.gammas();
+  }
+  const PatchVariables<deriv_tags>& derivatives() const {
+    return gh_terms_.derivatives();
+  }
   const PatchVariables<subcell::computed_cell_spacetime_tags>& spacetime()
       const {
     return computed_spacetime_;
   }
   Kokkos::View<const bool*> in_atmosphere() const { return in_atmosphere_; }
   /// @}
+
+  /// The GH volume terms, which hold the results of the last `apply()` of the
+  /// GH variables
+  const gh::VolumeTermsOnDevice& gh_terms() const { return gh_terms_; }
 
   /// The meshes of the elements (with several meshes, see the constructor)
   const evolution::dg::dg_patch::PatchMeshes& meshes() const { return meshes_; }
@@ -237,18 +243,15 @@ class VolumeTermsOnDevice {
 
   size_t number_of_elements_ = 0;
   Mesh<dim> mesh_{};
-  // With several meshes: the meshes, and their derivatives and divergence
+  // With several meshes: the meshes, and the divergence on them
   evolution::dg::dg_patch::PatchMeshes meshes_{};
-  DeviceDerivativesOfSeveralMeshes several_meshes_derivatives_{};
-  std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
-  DevicePartialDerivatives partial_derivatives_{};
+  DeviceDerivativesOfSeveralMeshes several_meshes_divergence_{};
+  // The GH time derivatives
+  gh::VolumeTermsOnDevice gh_terms_{};
   DeviceDivergence divergence_{};
   // For each component of the fluxes: the component of the evolved variables
   // and the index of the flux, for the mesh velocity term
   Kokkos::View<size_t**> flux_components_{};
-  gh::TimeDerivativeOnDevice gh_{};
-  PatchVariables<deriv_tags> derivatives_{};
-  PatchVariables<gamma_tags> gammas_{};
   PatchVariables<subcell::computed_cell_spacetime_tags> computed_spacetime_{};
   PatchVariables<flux_tags_on_device> fluxes_{};
   PatchVariables<db::wrap_tags_in<::Tags::div, flux_tags_on_device>>

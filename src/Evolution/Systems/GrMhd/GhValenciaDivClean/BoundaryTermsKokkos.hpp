@@ -8,6 +8,7 @@
 #include "DataStructures/PatchVariablesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/NormalVectorTags.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryCorrections/UpwindPenalty.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/BoundaryCorrections/ProductOfCorrections.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/VolumeTermsKokkos.hpp"
@@ -42,8 +43,7 @@ using packaged_data_tags =
 
 /// The magnitude of the normal and the unit normal covector on the faces, as
 /// `evolution::dg::Tags::NormalCovectorAndMagnitude` holds them on the host
-using face_normal_tags = tmpl::list<evolution::dg::Tags::MagnitudeOfNormal,
-                                    evolution::dg::Tags::NormalCovector<3>>;
+using face_normal_tags = gh::face_normal_tags;
 
 /*!
  * \brief Compute the packaged data of `BoundaryCorrectionOnDevice` on the
@@ -60,6 +60,7 @@ using face_normal_tags = tmpl::list<evolution::dg::Tags::MagnitudeOfNormal,
  * - the normal vector is the covector raised with the inverse spatial metric;
  * - with a moving mesh, the normal dot the mesh velocity is passed to the
  *   corrections;
+ * - the GH packaged data is that of `gh::package_data_on_faces_on_device`;
  * - `Hll` decides for each face whether to use the hydro characteristic
  *   speeds (`Hll::use_hydro_speeds`) from the density and \f$\tilde{B}^i\f$
  *   on the face.

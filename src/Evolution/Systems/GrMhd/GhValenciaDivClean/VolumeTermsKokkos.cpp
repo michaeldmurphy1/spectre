@@ -18,7 +18,6 @@
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Domain/Tags.hpp"
-#include "Evolution/Systems/GeneralizedHarmonic/ConstraintGammasKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/TimeDerivativeKokkos.hpp"
 #include "Evolution/Systems/GrMhd/GhValenciaDivClean/Subcell/CouplingKokkos.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/Fluxes.hpp"
@@ -117,9 +116,7 @@ VolumeTermsOnDevice::VolumeTermsOnDevice(
     const std::optional<gh::gauges::DampedHarmonicOnDevice>& gauge)
     : number_of_elements_(number_of_elements),
       mesh_(mesh),
-      gauge_(gauge),
-      partial_derivatives_(
-          mesh, partial_derivative_components<subcell::gh_tags_on_device>()),
+      gh_terms_(exec, number_of_elements, mesh, gauge),
       divergence_(mesh, divergence_components<flux_tags_on_device>()) {
   allocate(exec, mesh.number_of_grid_points(), number_of_elements,
            number_of_elements);
@@ -137,17 +134,15 @@ VolumeTermsOnDevice::VolumeTermsOnDevice(
   number_of_elements_ = 1;
   // For the `Mesh` argument of the fluxes, which only the host checks
   mesh_ = meshes.mesh(0);
-  gauge_ = gauge;
   meshes_ = meshes;
+  gh_terms_ = gh::VolumeTermsOnDevice{exec, meshes, gauge};
   std::vector<Mesh<dim>> slot_meshes{};
   slot_meshes.reserve(meshes.number_of_elements());
   for (size_t slot = 0; slot < meshes.number_of_elements(); ++slot) {
     slot_meshes.push_back(meshes.slot_mesh(slot));
   }
-  several_meshes_derivatives_ = DeviceDerivativesOfSeveralMeshes{
-      exec, slot_meshes,
-      partial_derivative_components<subcell::gh_tags_on_device>(),
-      divergence_components<flux_tags_on_device>()};
+  several_meshes_divergence_ = DeviceDerivativesOfSeveralMeshes{
+      exec, slot_meshes, {}, divergence_components<flux_tags_on_device>()};
   // Whether each grid point's element is in the atmosphere
   allocate(exec, meshes.number_of_points(), 1, meshes.number_of_points());
 }
@@ -156,10 +151,6 @@ void VolumeTermsOnDevice::allocate(const Kokkos::DefaultExecutionSpace& exec,
                                    const size_t number_of_points,
                                    const size_t number_of_elements,
                                    const size_t number_of_atmosphere_flags) {
-  derivatives_ =
-      PatchVariables<deriv_tags>{exec, number_of_points, number_of_elements};
-  gammas_ =
-      PatchVariables<gamma_tags>{exec, number_of_points, number_of_elements};
   computed_spacetime_ = PatchVariables<subcell::computed_cell_spacetime_tags>{
       exec, number_of_points, number_of_elements};
   fluxes_ = PatchVariables<flux_tags_on_device>{exec, number_of_points,
@@ -225,29 +216,19 @@ void VolumeTermsOnDevice::apply(
   auto dt = meshes_.points_as_elements(*dt_vars);
   const auto evolved = meshes_.points_as_elements(evolved_variables);
   const auto prims = meshes_.points_as_elements(primitives);
-  const auto derivatives = meshes_.points_as_elements(derivatives_);
-  const auto gammas = meshes_.points_as_elements(gammas_);
   auto computed_spacetime = meshes_.points_as_elements(computed_spacetime_);
   auto fluxes_at_points = meshes_.points_as_elements(fluxes_);
   const auto divergences_at_points = meshes_.points_as_elements(divergences_);
 
-  // 1. The derivatives of the GH variables
-  if (several_meshes) {
-    several_meshes_derivatives_.partial_derivatives(
-        exec, derivatives_.view(), evolved_variables.view(), inverse_jacobian);
-  } else {
-    partial_derivatives_.apply(exec, derivatives_.view(),
-                               evolved_variables.view(), inverse_jacobian);
+  // 1.-3. The GH time derivatives (with the derivatives of the GH variables,
+  // the constraint damping parameters and the mesh velocity terms)
+  {
+    auto gh_dt = leading_tags<gh::dt_tags_on_device>(*dt_vars);
+    gh_terms_.apply(exec, make_not_null(&gh_dt),
+                    leading_tags<gh::evolved_tags_on_device>(evolved_variables),
+                    inverse_jacobian, grid_coordinates, inertial_coordinates,
+                    mesh_velocity, damping_functions);
   }
-
-  // 2. The constraint damping parameters
-  gh::constraint_gammas_on_device(
-      exec, get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas),
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas),
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas),
-      grid_coordinates, damping_functions);
-
-  // 3. The GH time derivatives, and the mesh velocity times the derivatives
   using spacetime_metric_tag = gr::Tags::SpacetimeMetric<DataVector, dim>;
   using pi_tag = gh::Tags::Pi<DataVector, dim>;
   using phi_tag = gh::Tags::Phi<DataVector, dim>;
@@ -255,22 +236,9 @@ void VolumeTermsOnDevice::apply(
       get<::Tags::PatchView<spacetime_metric_tag>>(evolved);
   const auto pi = get<::Tags::PatchView<pi_tag>>(evolved);
   const auto phi = get<::Tags::PatchView<phi_tag>>(evolved);
-  gh_.apply(
-      exec, get<::Tags::PatchView<::Tags::dt<spacetime_metric_tag>>>(dt),
-      get<::Tags::PatchView<::Tags::dt<pi_tag>>>(dt),
-      get<::Tags::PatchView<::Tags::dt<phi_tag>>>(dt),
-      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 0>>>(derivatives),
-      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 1>>>(derivatives),
-      get<::Tags::PatchView<tmpl::at_c<deriv_tags, 2>>>(derivatives),
-      spacetime_metric, pi, phi,
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma0>>(gammas),
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma1>>(gammas),
-      get<::Tags::PatchView<gh::Tags::ConstraintGamma2>>(gammas), mesh_velocity,
-      gauge_,
-      gauge_.has_value() ? std::optional{inertial_coordinates} : std::nullopt);
 
   // 4. The spacetime variables that the GRMHD fluxes and sources need
-  const auto& gh_cache = gh_.cache();
+  const auto& gh_cache = gh_terms_.gh_cache();
   const auto lapse =
       get<::Tags::PatchView<gr::Tags::Lapse<DataVector>>>(gh_cache);
   const auto shift =
@@ -427,8 +395,8 @@ void VolumeTermsOnDevice::apply(
   // 9. The divergence of the fluxes, which is subtracted, and no GRMHD time
   // derivatives and fluxes in the atmosphere
   if (several_meshes) {
-    several_meshes_derivatives_.divergence(exec, divergences_.view(),
-                                           fluxes_.view(), inverse_jacobian);
+    several_meshes_divergence_.divergence(exec, divergences_.view(),
+                                          fluxes_.view(), inverse_jacobian);
   } else {
     divergence_.apply(exec, divergences_.view(), fluxes_.view(),
                       inverse_jacobian);

@@ -172,6 +172,10 @@ SpatialDiscretization:
     UpwindPenalty:
 
 EventsAndTriggersAtSlabs:
+  # Discard old data to reduce memory use
+  - Trigger: Always
+    Events:
+      - CleanFunctionsOfTime
   - Trigger:
       Slabs:
         EvenlySpaced:

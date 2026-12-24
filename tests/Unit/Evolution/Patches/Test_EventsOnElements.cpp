@@ -118,6 +118,13 @@ void test_event_types() {
                 NonFactoryCreatableWrapper<UnsupportedEvent>>::value);
   static_assert(not evolution::patches::IsInterpolationEvent<
                 NonFactoryCreatableWrapper<NormsOfA>>::value);
+  // Events that reduce over the members of the component run once per patch
+  static_assert(evolution::patches::RunsOnPatch<
+                control_system::CleanFunctionsOfTime>::value);
+  static_assert(not evolution::patches::RunsOnPatch<NormsOfA>::value);
+  static_assert(
+      std::is_same_v<evolution::patches::events_on_patch<Metavariables>,
+                     tmpl::list<>>);
 
   // The element boxes have `ScalarA`, so only `ScalarB` is computed for the
   // observations

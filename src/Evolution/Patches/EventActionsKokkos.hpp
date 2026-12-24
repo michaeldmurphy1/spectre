@@ -311,6 +311,30 @@ void run_events_on_elements(
       });
 }
 
+// Runs the `events` that the patch runs once for all its elements, on its own
+// DataBox (see `RunsOnPatch`), with the patch as the array index, so that the
+// patch contributes once to their reductions over the members of the
+// `ParallelComponent`
+template <typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void run_events_on_patch(const std::vector<const Event*>& events,
+                         const gsl::not_null<db::DataBox<DbTagsList>*> box,
+                         Parallel::GlobalCache<Metavariables>& cache,
+                         const int array_index,
+                         const Event::ObservationValue& observation_value) {
+  for (const Event* const event : events) {
+    call_with_dynamic_type<void, events_on_patch<Metavariables>>(
+        event, [&]<typename EventType>(const EventType* const derived_event) {
+          auto observation_box = make_observation_box<
+              typename EventType::compute_tags_for_observation_box>(box);
+          mutate_apply(*derived_event, make_not_null(&observation_box), cache,
+                       array_index,
+                       static_cast<const ParallelComponent*>(nullptr),
+                       observation_value);
+        });
+  }
+}
+
 // Runs the `events` that integrate tensors over the volume of the elements
 // (see `IntegratesOverVolume`), e.g. the measurements of
 // control systems, each with the time its trigger fired before: the patch
@@ -610,6 +634,9 @@ struct RegisterWithObservers {
  *   equal-rate region reduce the steps they request over the region (see
  *   `ReduceFixedLtsRatioStep`), as the elements of the region do on the
  *   host. `evolution::dg::Actions::ChangeFixedLtsRatio` changes the ratio.
+ * - Events that reduce over the members of the parallel component (see
+ *   `RunsOnPatch`, e.g. `control_system::CleanFunctionsOfTime`) run once on
+ *   the DataBox of the patch, which contributes once to their reductions.
  *
  * Other events and `Triggers::OnSubsteps` are an error. The observation value
  * is the time.
@@ -638,10 +665,13 @@ struct RunEventsAndTriggers {
         "patches::RunEventsAndTriggers"};
     const TriggeredEvents events = triggered_events<Metavariables>(
         db::get<::Tags::EventsAndTriggers<WhenToCheck>>(box), box);
+    const Event::ObservationValue observation_value{
+        db::tag_name<::Tags::Time>(), db::get<::Tags::Time>(box)};
     EventActions_detail::run_events_on_elements<PatchTag, ParallelComponent>(
-        events.on_elements, make_not_null(&box), cache,
-        Event::ObservationValue{db::tag_name<::Tags::Time>(),
-                                db::get<::Tags::Time>(box)});
+        events.on_elements, make_not_null(&box), cache, observation_value);
+    EventActions_detail::run_events_on_patch<ParallelComponent>(
+        events.on_patch, make_not_null(&box), cache, array_index,
+        observation_value);
     for (const auto* const change_slab_size : events.slab_size_changes) {
       EventActions_detail::change_slab_size<PatchTag, ParallelComponent>(
           *change_slab_size, make_not_null(&box), cache, array_index);

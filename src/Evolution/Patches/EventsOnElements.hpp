@@ -34,6 +34,9 @@ class FindApparentHorizon;
 }  // namespace ah::Events
 template <typename FactoryCreatableClass>
 struct NonFactoryCreatableWrapper;
+namespace control_system {
+class CleanFunctionsOfTime;
+}  // namespace control_system
 /// \endcond
 
 namespace evolution::patches {
@@ -102,6 +105,24 @@ template <typename Metavariables>
 using events_on_elements = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     RunsOnElements<tmpl::_1>>;
+
+/// The events that a patch runs once for all its elements, on its own
+/// DataBox: events that reduce over the members of the parallel component
+/// that runs them, to which each patch contributes once (e.g.
+/// `control_system::CleanFunctionsOfTime`, which deletes old data of the
+/// functions of time once all members reached the time)
+template <typename T>
+struct RunsOnPatch : std::false_type {};
+/// \cond
+template <>
+struct RunsOnPatch<control_system::CleanFunctionsOfTime> : std::true_type {};
+/// \endcond
+
+/// The events of the executable that a patch runs once (see `RunsOnPatch`)
+template <typename Metavariables>
+using events_on_patch = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    RunsOnPatch<tmpl::_1>>;
 
 /// Whether `T` is an `Events::ObserveNorms`
 template <typename T>
@@ -273,6 +294,13 @@ bool runs_on_elements(const Event& event) {
       event);
 }
 
+/// Whether a patch runs the `event` once (see `RunsOnPatch`)
+template <typename Metavariables>
+bool runs_on_patch(const Event& event) {
+  return EventsOnElements_detail::is_one_of<events_on_patch<Metavariables>>(
+      event);
+}
+
 /// Whether the elements of a patch run the `event` at the times of dense
 /// triggers (see `RunsDenseOnElements`)
 template <typename Metavariables>
@@ -312,10 +340,12 @@ std::string event_names() {
 /// Errors because patches don't run the `event`
 template <typename Metavariables>
 [[noreturn]] void error_about_unsupported_event(const Event& event) {
+  const std::string on_patch = event_names<events_on_patch<Metavariables>>();
   ERROR(
       "Patches only run the events Completion, ChangeSlabSize, "
       "ChangeFixedLtsRatio, "
-      << event_names<events_on_elements<Metavariables>>() << ", but got "
+      << event_names<events_on_elements<Metavariables>>()
+      << (on_patch.empty() ? std::string{} : ", " + on_patch) << ", but got "
       << pretty_type::get_runtime_type_name(event));
 }
 
@@ -345,6 +375,8 @@ struct TriggeredEvents {
   bool completed = false;
   /// The events that run on the elements (see `RunsOnElements`)
   std::vector<const Event*> on_elements{};
+  /// The events that the patch runs once (see `RunsOnPatch`)
+  std::vector<const Event*> on_patch{};
   /// The `Events::ChangeSlabSize` events
   std::vector<const ::Events::ChangeSlabSize*> slab_size_changes{};
   /// The `dg::Events::ChangeFixedLtsRatio` events
@@ -378,7 +410,8 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
           dynamic_cast<const ::Events::ChangeSlabSize*>(event.get()) ==
               nullptr and
           dynamic_cast<const ChangeFixedLtsRatio*>(event.get()) == nullptr and
-          not runs_on_elements<Metavariables>(*event)) {
+          not runs_on_elements<Metavariables>(*event) and
+          not runs_on_patch<Metavariables>(*event)) {
         error_about_unsupported_event<Metavariables>(*event);
       }
     }
@@ -395,6 +428,8 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
       } else if (dynamic_cast<const ChangeFixedLtsRatio*>(event.get()) !=
                  nullptr) {
         result.fixed_lts_ratio_changes.push_back(event.get());
+      } else if (runs_on_patch<Metavariables>(*event)) {
+        result.on_patch.push_back(event.get());
       } else {
         result.on_elements.push_back(event.get());
       }

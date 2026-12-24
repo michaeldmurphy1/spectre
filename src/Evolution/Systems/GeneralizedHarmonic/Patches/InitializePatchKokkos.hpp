@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -22,6 +23,7 @@
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
 #include "Domain/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
+#include "Domain/Structure/ElementId.hpp"
 #include "Evolution/BoundaryCorrectionTags.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementFilters.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
@@ -33,11 +35,14 @@
 #include "Evolution/Patches/PatchTable.hpp"
 #include "Evolution/Patches/RepatchKokkos.hpp"
 #include "Evolution/Patches/Tags.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Actions/SetInitialData.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/DgPatch/PatchKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/SetPiAndPhiFromConstraints.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/Tags/GaugeCondition.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
+#include "IO/Importers/Actions/ReadVolumeData.hpp"
+#include "IO/Importers/Tags.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Tags/Formulation.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/Tag.hpp"
@@ -66,6 +71,7 @@
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/CallWithDynamicType.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/FileSystem.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/TMPL.hpp"
@@ -216,8 +222,8 @@ Variables<evolved_tags_on_device> initial_data_of_element(
           set_from_analytic(*initial_data);
         } else {
           ERROR(
-              "GH patches only support analytic initial data (and "
-              "WithNoise), not numeric initial data.");
+              "Numeric initial data is set by "
+              "numeric_initial_data_of_elements.");
         }
       });
   // As `gh::gauges::SetPiAndPhiFromConstraints`
@@ -232,6 +238,113 @@ Variables<evolved_tags_on_device> initial_data_of_element(
            Parallel::get<gh::Tags::SetPiAndPhiFromConstraints>(cache));
   return result;
 }
+
+// The GH variables of the elements of the patch with the `patch_elements`
+// (in slot order) from numeric initial data, as the elements of a
+// `DgElementArray` import them (`gh::Actions::SetInitialData` and
+// `gh::Actions::ReceiveNumericInitialData`) and set Pi and Phi from the
+// constraints (`gh::gauges::SetPiAndPhiFromConstraints`). The volume data is
+// interpolated to the grid points of all elements at once, as the importer
+// does (`importers::Actions::ReadAllVolumeDataAndDistribute`); the patch
+// always interpolates, also if the importer copies the data of identical
+// elements.
+template <typename Metavariables, typename DbTagsList>
+std::vector<Variables<evolved_tags_on_device>> numeric_initial_data_of_elements(
+    const db::DataBox<DbTagsList>& box,
+    Parallel::GlobalCache<Metavariables>& cache,
+    const evolution::dg::dg_patch::DgPatchElements& patch_elements,
+    const gh::NumericInitialData& initial_data) {
+  using all_vars = gh::NumericInitialData::all_vars;
+  const size_t number_of_elements = patch_elements.number_of_elements();
+  const double time = db::get<::Tags::Time>(box);
+  const auto& functions_of_time =
+      Parallel::get<domain::Tags::FunctionsOfTime>(cache);
+
+  std::vector<decltype(patch_elements.host_inertial_geometry(
+      0, time, functions_of_time, patch_elements.slot_meshes()[0]))>
+      geometry{};
+  geometry.reserve(number_of_elements);
+  std::vector<const tnsr::I<DataVector, 3, Frame::Inertial>*> target_coords{};
+  target_coords.reserve(number_of_elements);
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    geometry.push_back(patch_elements.host_inertial_geometry(
+        slot, time, functions_of_time, patch_elements.slot_meshes()[slot]));
+    target_coords.push_back(
+        &get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry.back()));
+  }
+
+  // The data the importer would send to the elements
+  tuples::tagged_tuple_from_typelist<
+      db::wrap_tags_in<importers::Tags::Selected, all_vars>>
+      selected_fields{};
+  initial_data.select_for_import(make_not_null(&selected_fields));
+  const auto& options = initial_data.importer_options();
+  const std::string& file_glob = get<importers::OptionTags::FileGlob>(options);
+  const std::vector<std::string> file_paths = file_system::glob(file_glob);
+  if (file_paths.empty()) {
+    ERROR_NO_TRACE("The file glob '" << file_glob << "' matches no files.");
+  }
+  std::vector<tuples::tagged_tuple_from_typelist<all_vars>> numeric_data(
+      number_of_elements);
+  {
+    // HDF5 isn't thread-safe, and the patches of a process may be set up
+    // concurrently
+    static std::mutex hdf5_mutex{};
+    const std::lock_guard lock{hdf5_mutex};
+    importers::detail::interpolate_to_targets<3, all_vars>(
+        file_paths, get<importers::OptionTags::Subgroup>(options),
+        importers::detail::observation_variant(
+            get<importers::OptionTags::ObservationValue>(options),
+            get<importers::OptionTags::ObservationValueEpsilon>(options)),
+        get<importers::OptionTags::ExtrapolateIntoExcisions>(options),
+        get<importers::OptionTags::NumThreads>(options), target_coords,
+        selected_fields, [&numeric_data](const size_t slot, auto data) {
+          numeric_data[slot] = std::move(data);
+        });
+  }
+
+  // With the GH variables from the file, Pi and Phi aren't set from the
+  // constraints: as the zeroth element of a `DgElementArray` turns this off
+  // for all elements, the patch does if it holds the zeroth element
+  const bool gh_variables_imported =
+      std::holds_alternative<gh::NumericInitialData::GhVars>(
+          initial_data.selected_variables());
+  if (gh_variables_imported and
+      alg::any_of(patch_elements.element_ids(), [](const ElementId<3>& id) {
+        return is_zeroth_element(id);
+      })) {
+    Parallel::mutate<gh::Tags::SetPiAndPhiFromConstraints,
+                     gh::gauges::SetPiAndPhiFromConstraintsCacheMutator>(cache,
+                                                                         false);
+  }
+
+  std::vector<Variables<evolved_tags_on_device>> result{};
+  result.reserve(number_of_elements);
+  for (size_t slot = 0; slot < number_of_elements; ++slot) {
+    const Mesh<3>& mesh = patch_elements.slot_meshes()[slot];
+    auto& vars = result.emplace_back(mesh.number_of_grid_points());
+    initial_data.set_initial_data(
+        make_not_null(&get<gr::Tags::SpacetimeMetric<DataVector, 3>>(vars)),
+        make_not_null(&get<gh::Tags::Pi<DataVector, 3>>(vars)),
+        make_not_null(&get<gh::Tags::Phi<DataVector, 3>>(vars)),
+        make_not_null(&numeric_data[slot]), mesh,
+        get<domain::Tags::InverseJacobian<3, Frame::ElementLogical,
+                                          Frame::Inertial>>(geometry[slot]),
+        get<domain::Tags::Coordinates<3, Frame::Inertial>>(geometry[slot]));
+    // As `gh::gauges::SetPiAndPhiFromConstraints`
+    gh::gauges::SetPiAndPhiFromConstraints<gh::Solutions::all_solutions<3>, 3>::
+        impl(make_not_null(&get<gh::Tags::Pi<DataVector, 3>>(vars)),
+             make_not_null(&get<gh::Tags::Phi<DataVector, 3>>(vars)), time,
+             mesh, patch_elements.element_maps()[slot],
+             patch_elements.grid_to_inertial_map(slot), functions_of_time,
+             logical_coordinates(mesh),
+             get<gr::Tags::SpacetimeMetric<DataVector, 3>>(vars),
+             db::get<gauges::Tags::GaugeCondition>(box),
+             not gh_variables_imported and
+                 Parallel::get<gh::Tags::SetPiAndPhiFromConstraints>(cache));
+  }
+  return result;
+}
 }  // namespace detail
 
 namespace Actions {
@@ -242,7 +355,10 @@ namespace Actions {
  * \details The initial data is evaluated at `::Tags::Time` on the host at the
  * DG grid points of the elements, as the GH executables set it (see
  * `detail::initial_data_of_element`): analytic data and solutions, with or
- * without noise. The time stepper history of the elements is
+ * without noise, and numeric initial data (`gh::NumericInitialData`), which
+ * the patch interpolates from the volume data files to the grid points of all
+ * its elements (see `detail::numeric_initial_data_of_elements`). The time
+ * stepper history of the elements is
  * `::Tags::DeviceHistoryEvolvedVariables`. The time stepping tags must be
  * initialized before, e.g. by `Initialization::TimeStepping`. The patch
  * estimates the errors of the time stepper if the step choosers of the events
@@ -324,10 +440,19 @@ struct InitializePatch {
     }
     const auto& patch_elements = new_patch.patch_elements();
     std::vector<Variables<evolved_tags_on_device>> initial_data{};
-    initial_data.reserve(patch_elements.number_of_elements());
-    for (size_t slot = 0; slot < patch_elements.number_of_elements(); ++slot) {
-      initial_data.push_back(
-          detail::initial_data_of_element(box, cache, patch_elements, slot));
+    if (const auto* const numeric_initial_data =
+            dynamic_cast<const gh::NumericInitialData*>(
+                &db::get<evolution::initial_data::Tags::InitialData>(box));
+        numeric_initial_data != nullptr) {
+      initial_data = detail::numeric_initial_data_of_elements(
+          box, cache, patch_elements, *numeric_initial_data);
+    } else {
+      initial_data.reserve(patch_elements.number_of_elements());
+      for (size_t slot = 0; slot < patch_elements.number_of_elements();
+           ++slot) {
+        initial_data.push_back(
+            detail::initial_data_of_element(box, cache, patch_elements, slot));
+      }
     }
     auto state = new_patch.initial_state(exec, initial_data);
     auto history = new_patch.initial_history(

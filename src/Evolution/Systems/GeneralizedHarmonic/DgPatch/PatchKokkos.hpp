@@ -27,6 +27,7 @@
 #include "Evolution/Patches/SavedBatchesKokkos.hpp"
 #include "Evolution/Patches/TagsKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryTermsKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/DgPatch/BoundaryFacesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservablesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservationSourcesKokkos.hpp"
@@ -94,8 +95,9 @@ using element_variables_tags =
  *    faces with neighbors in other patches into the patch's outboxes;
  * 2. `receive()`: store the notices of the neighbor patches;
  * 3. `compute_time_derivative()`: compute the boundary corrections on all
- *    faces from the neighbors' data, lift them into the volume terms and
- *    record the time derivative in the history;
+ *    faces from the neighbors' data, lift them into the volume terms, add the
+ *    corrections of the boundary conditions on external boundaries and record
+ *    the time derivative in the history;
  * 4. `update_variables()`: update the evolved variables and apply the
  *    spectral filters.
  *
@@ -104,8 +106,10 @@ using element_variables_tags =
  * `evolution::dg::dg_patch::DgPatchFaces`. Supported are the harmonic and
  * damped harmonic gauges (see `gh::gauges::gauge_on_device()`), damping
  * functions that are sums of Gaussians, the `UpwindPenalty` boundary
- * correction, and grid to inertial maps with a device version. External
- * boundaries aren't supported yet. Anything else is an error.
+ * correction, grid to inertial maps with a device version, and the boundary
+ * conditions of `BoundaryFaces::boundary_conditions` on external boundaries,
+ * which the host applies (see `evolution::dg::dg_patch::BoundaryFaces`).
+ * Anything else is an error.
  */
 class Patch {
  public:
@@ -143,8 +147,9 @@ class Patch {
    * \f$\gamma_2\f$, and the `gauge` is the gauge condition (`std::nullopt`
    * for the harmonic gauge, see `gh::gauges::gauge_on_device()`). The
    * `filters` are the spectral filters of the elements, in slot order, as
-   * `evolution::dg::Initialization::SpectralFilters` chooses them. ERRORs if
-   * an element has an external boundary.
+   * `evolution::dg::Initialization::SpectralFilters` chooses them. The
+   * `external_boundary_conditions` are those of the domain (by block and
+   * direction).
    */
   Patch(const Kokkos::DefaultExecutionSpace& exec, const Domain<3>& domain,
         const evolution::patches::PatchTable<3>& patch_table, size_t patch,
@@ -404,6 +409,8 @@ class Patch {
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
   // The faces of the elements and their boundary corrections
   Faces faces_{};
+  // The faces on external boundaries and their boundary conditions
+  BoundaryFaces boundary_faces_{};
 
   // Configuration
   std::optional<gauges::DampedHarmonicOnDevice> gauge_{};

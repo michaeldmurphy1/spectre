@@ -85,7 +85,7 @@ Patch::Patch(
     const std::vector<std::unique_ptr<Filters::Filter<3, FilterTags>>>& filters,
     const std::vector<DirectionMap<
         3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
-    /*external_boundary_conditions*/)
+        external_boundary_conditions)
     : patch_elements_(exec, domain, patch_table, patch,
                       initial_refinement_levels, time, functions_of_time),
       gauge_(gauge) {
@@ -95,13 +95,6 @@ Patch::Patch(
         "GH DG patches only support the UpwindPenalty boundary correction, "
         "but got "
         << pretty_type::get_runtime_type_name(boundary_correction));
-  }
-  if (not patch_elements_.boundary_faces().empty()) {
-    const auto& [slot, face] = patch_elements_.boundary_faces().front();
-    ERROR(
-        "GH DG patches don't support external boundaries yet, but the element "
-        << patch_elements_.elements()[slot].id() << " has one in the direction "
-        << patch_elements_.face_directions()[face]);
   }
   // Errors if a damping function isn't a sum of Gaussians
   for (size_t i = 0; i < 3; ++i) {
@@ -145,6 +138,9 @@ Patch::Patch(
         boundary_terms_on_device(local_exec, corrections, interior, exterior,
                                  elements, points);
       }};
+  // The faces on external boundaries and their boundary conditions
+  boundary_faces_ =
+      BoundaryFaces{exec, patch_elements_, external_boundary_conditions};
 }
 
 auto Patch::initial_state(
@@ -310,6 +306,14 @@ void Patch::prepare_send(const Kokkos::DefaultExecutionSpace& exec,
         make_not_null(&normals[face]), meshes, face_directions[face],
         evolved_variables, volume_terms_, inverse_jacobian, mesh_velocity);
   }
+  // The data of the faces on external boundaries for their boundary
+  // conditions, which the host applies after the wait below
+  if (not boundary_faces_.empty()) {
+    gather_boundary_inputs(
+        exec, boundary_faces_, evolved_variables, volume_terms_, volume_dt_,
+        several_meshes ? patch_elements_.inertial_of_all()
+                       : patch_elements_.geometry().inertial());
+  }
   // The faces that other patches read in device memory (complete after the
   // wait below, before the notices are sent), and the data of the outboxes
   // for remote patches, sent after the wait
@@ -334,11 +338,36 @@ void Patch::compute_time_derivative(
       record, *evolved_variables);
   deep_copy(exec, make_not_null(&dt_variables_), volume_dt_);
   // The boundary corrections of the faces with neighbors, filtered, and their
-  // lifting
-  faces_.compute_corrections(exec, patch_elements_, {});
+  // lifting. The boundary conditions on external boundaries only correct the
+  // time derivatives (there are no boundary terms on their faces).
+  static_assert(not BoundaryFaces::has_ghost_conditions,
+                "Lift the boundary terms of the ghost conditions");
+  typename Faces::Hooks hooks{};
+  if (not boundary_faces_.empty()) {
+    hooks.zero_external_corrections =
+        [this, &exec](const size_t face,
+                      const typename Faces::View& corrections) {
+          boundary_faces_.zero_corrections(exec, corrections, face);
+        };
+  }
+  faces_.compute_corrections(exec, patch_elements_, hooks);
+  // The boundary conditions on external boundaries, from the data of the last
+  // `prepare_send()` (which waited for the device), into pinned memory that
+  // the device reads below
+  if (not boundary_faces_.empty()) {
+    boundary_faces_.apply(BoundaryCorrections::UpwindPenalty<3>{},
+                          {.gauge_gathered = gauge_.has_value()},
+                          time_step_id.substep_time(),
+                          patch_elements_.mesh_is_moving());
+  }
   for (size_t face = 0; face < patch_elements_.face_directions().size();
        ++face) {
     faces_.lift(exec, patch_elements_, face, dt_variables_.view());
+  }
+  // The corrections of the boundary conditions at the points of the faces on
+  // external boundaries
+  if (not boundary_faces_.empty()) {
+    boundary_faces_.add_dt_corrections(exec, dt_variables_.view());
   }
   TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
   // The data of the faces with neighbors of other equal-rate regions, as an

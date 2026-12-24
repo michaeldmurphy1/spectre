@@ -9,6 +9,8 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  BoundaryFacesKokkos.hpp
+  BoundaryFacesKokkos.tpp
   DgPatchElementsKokkos.hpp
   DgPatchFacesKokkos.hpp
   DgPatchFacesKokkos.tpp
@@ -36,6 +38,7 @@ spectre_target_headers(
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  BoundaryFacesKokkos.cpp
   DgPatchElementsKokkos.cpp
   ElementDataKokkos.cpp
   FaceExchangeKokkos.cpp

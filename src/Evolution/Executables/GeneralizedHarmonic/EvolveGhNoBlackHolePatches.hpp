@@ -15,6 +15,7 @@
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/DgPatch/BoundaryFacesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/InitializePatchKokkos.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.hpp"
 #include "Options/Protocols/FactoryCreation.hpp"
@@ -36,8 +37,9 @@
  * 3D with all elements on the device in DG patches (see
  * `gh::dg_patch::Patch` and `evolution::patches::PatchElementArray`).
  *
- * \details As `EvolveGhNoBlackHole3D`, without AMR, memory monitoring,
- * numeric initial data and external boundaries (for now). The patches set
+ * \details As `EvolveGhNoBlackHole3D`, without AMR, memory monitoring and
+ * numeric initial data (for now), and with only the external boundary
+ * conditions of `gh::dg_patch::BoundaryFaces`. The patches set
  * their initial data when they are initialized.
  */
 struct EvolutionMetavarsWithPatches
@@ -179,7 +181,8 @@ struct EvolutionMetavarsWithPatches
   using patch_table_tag =
       evolution::dg::subcell::patches::Tags::DgOnlyPatchTable<volume_dim>;
   // The boundary conditions on external boundaries that DG patches apply
-  using dg_patch_boundary_conditions = tmpl::list<>;
+  using dg_patch_boundary_conditions =
+      gh::dg_patch::BoundaryFaces::boundary_conditions;
 
   // The patches register their elements with the observers themselves
   struct registration

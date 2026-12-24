@@ -239,27 +239,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         return fd_neighbor_patches;
       }};
   // The faces on external boundaries and their boundary conditions
-  {
-    std::vector<std::unique_ptr<BoundaryFaces::BoundaryCondition>>
-        boundary_conditions{};
-    for (const auto& [slot, face] : patch_elements_.boundary_faces()) {
-      const ElementId<3>& id = patch_elements_.elements()[slot].id();
-      const Direction<3>& direction = patch_elements_.face_directions()[face];
-      const auto& condition =
-          external_boundary_conditions.at(id.block_id()).at(direction);
-      if (dynamic_cast<const BoundaryFaces::BoundaryCondition*>(
-              condition.get()) == nullptr) {
-        ERROR("DG patches don't support the boundary condition "
-              << pretty_type::get_runtime_type_name(*condition)
-              << " of the element " << id << " in the direction " << direction);
-      }
-      boundary_conditions.emplace_back(
-          dynamic_cast<BoundaryFaces::BoundaryCondition*>(
-              condition->get_clone().release()));
-    }
-    boundary_faces_ =
-        BoundaryFaces{exec, patch_elements_, std::move(boundary_conditions)};
-  }
+  boundary_faces_ =
+      BoundaryFaces{exec, patch_elements_, external_boundary_conditions};
   use_hydro_speeds_.resize(patch_elements_.face_directions().size());
 }
 
@@ -510,8 +491,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The data of the faces on external boundaries for their boundary
   // conditions, which the host applies after the wait below
   if (not boundary_faces_.empty()) {
-    boundary_faces_.gather(exec, evolved_variables, primitives, volume_terms_,
-                           volume_dt_,
+    gather_boundary_inputs(exec, boundary_faces_, evolved_variables, primitives,
+                           volume_terms_, volume_dt_,
                            patch_elements_.has_several_meshes()
                                ? patch_elements_.inertial_of_all()
                                : patch_elements_.geometry().inertial());
@@ -631,7 +612,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   // memory.
   if (not boundary_faces_.empty()) {
     stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
-    boundary_faces_.apply(*boundary_correction_, fixing_.equation_of_state(),
+    boundary_faces_.apply(*boundary_correction_,
+                          {.equation_of_state = &fixing_.equation_of_state(),
+                           .gauge_gathered = volume_terms_.gauge().has_value()},
+                          time_step_id.substep_time(),
                           patch_elements_.mesh_is_moving());
   }
   stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
@@ -640,9 +624,9 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   for (size_t face = 0; face < face_directions.size(); ++face) {
     // The faces on external boundaries, whose corrections aren't filtered, as
     // on the host
-    if (const auto& boundary_in_direction =
-            patch_elements_.boundary_faces_in_direction(face);
-        not boundary_in_direction.faces.empty()) {
+    if (boundary_faces_.has_ghost_faces(face)) {
+      const auto& boundary_in_direction =
+          patch_elements_.boundary_faces_in_direction(face);
       evolution::dg::dg_patch::scatter_elements(
           exec, faces_.exterior_data()[face].view(),
           boundary_faces_.exterior(face).view(), boundary_in_direction.slots);

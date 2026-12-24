@@ -748,8 +748,8 @@ DgPatchFaces<PackagedTags, CorrectionTags>::DgPatchFaces(
 
 template <typename PackagedTags, typename CorrectionTags>
 size_t DgPatchFaces<PackagedTags, CorrectionTags>::write(
-    const Kokkos::DefaultExecutionSpace& exec, const DgPatchElements& elements,
-    const bool step_complete) {
+    const Kokkos::DefaultExecutionSpace& exec,
+    const DgPatchElements& /*elements*/, const bool step_complete) {
   step_complete_ = step_complete;
   // The packaged data on the mortars onto which it's projected, which the
   // neighbors of exchanged faces read too

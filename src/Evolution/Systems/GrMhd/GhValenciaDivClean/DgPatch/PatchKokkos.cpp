@@ -28,6 +28,7 @@
 #include "Evolution/DgSubcell/Mesh.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchFacesKokkos.tpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/ElementDataKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/MatrixProductsKokkos.hpp"
@@ -267,45 +268,10 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
     const Kokkos::DefaultExecutionSpace& exec,
     const std::vector<Variables<patches::initial_data_tags>>& initial_data)
     -> tuples::tagged_tuple_from_typelist<state_tags> {
-  const size_t number_of_elements = patch_elements_.number_of_elements();
   const size_t number_of_points = number_of_grid_points();
   const size_t number_of_batch_elements = this->number_of_batch_elements();
-  if (initial_data.size() != number_of_elements) {
-    ERROR("Got the initial data of " << initial_data.size()
-                                     << " elements, but the patch has "
-                                     << number_of_elements);
-  }
-  const ElementMajorPatchVariables<patches::initial_data_tags,
-                                   Kokkos::HostSpace>
-      host_batch{Kokkos::DefaultHostExecutionSpace{}, number_of_points,
-                 number_of_batch_elements};
-  if (patch_elements_.has_several_meshes()) {
-    // Each element's points at its offset among all points
-    const auto& meshes = patch_elements_.meshes();
-    const auto& host_view = host_batch.view();
-    for (size_t slot = 0; slot < number_of_elements; ++slot) {
-      const size_t offset = meshes.offset(slot);
-      size_t component = 0;
-      tmpl::for_each<patches::initial_data_tags>(
-          [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-            for (const auto& tensor_component : get<Tag>(initial_data[slot])) {
-              for (size_t i = 0; i < tensor_component.size(); ++i) {
-                host_view(offset + i, component, 0) = tensor_component[i];
-              }
-              ++component;
-            }
-          });
-    }
-  } else {
-    for (size_t slot = 0; slot < number_of_elements; ++slot) {
-      Variables<patches::initial_data_tags> element{};
-      set_data_ref_to_element(make_not_null(&element), host_batch, slot);
-      element.assign_subset(initial_data[slot]);
-    }
-  }
-  PatchVariables<patches::initial_data_tags> device_batch{
-      exec, number_of_points, number_of_batch_elements};
-  deep_copy(exec, make_not_null(&device_batch), host_batch);
+  const auto device_batch = evolution::dg::dg_patch::batch_from_elements(
+      exec, patch_elements_, initial_data);
 
   tuples::tagged_tuple_from_typelist<state_tags> result{
       EvolvedVariables{exec, number_of_points, number_of_batch_elements},
@@ -336,24 +302,14 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_state(
     fixing_.compute_conservatives(exec, make_not_null(&evolved_variables),
                                   primitives, fixing_metric_);
   }
-  // The host batch must stay valid until the copy is done
-  exec.fence("grmhd::GhValenciaDivClean::dg_patch::Patch::initial_state");
   return result;
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
 auto Patch<OrderedListOfPrimitiveRecoverySchemes>::
     element_variables_without_values() const -> std::vector<ElementVariables> {
-  std::vector<ElementVariables> result(patch_elements_.number_of_elements());
-  for (size_t slot = 0; slot < result.size(); ++slot) {
-    tmpl::for_each<patches::element_variables_tags>(
-        [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
-          get<Tag>(result[slot])
-              .initialize(
-                  patch_elements_.slot_meshes()[slot].number_of_grid_points());
-        });
-  }
-  return result;
+  return evolution::dg::dg_patch::element_variables_without_values<
+      ElementVariables>(patch_elements_);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -371,47 +327,9 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::copy_element_variables(
   auto& host_primitives = host_primitives_.enqueue_copy(exec, primitives);
   auto& host_dt = host_dt_variables_.enqueue_copy(exec, dt_variables_);
   exec.fence("grmhd::GhValenciaDivClean::dg_patch::Patch::element_variables");
-  using tags = patches::element_variables_tags;
-  std::vector<ElementVariables> result(patch_elements_.number_of_elements());
-  if (patch_elements_.has_several_meshes()) {
-    // Copies of each element's points at its offset among all points
-    const auto& meshes = patch_elements_.meshes();
-    const auto copy_to = [&meshes]<typename Vars, typename Host>(
-                             const gsl::not_null<Vars*> vars, const Host& host,
-                             const size_t slot) {
-      const size_t points = meshes.slot_mesh(slot).number_of_grid_points();
-      const size_t offset = meshes.offset(slot);
-      vars->initialize(points);
-      const auto& view = host.view();
-      double* const data = vars->data();
-      for (size_t c = 0; c < view.extent(1); ++c) {
-        for (size_t i = 0; i < points; ++i) {
-          gsl::at(gsl::span<double>{data, vars->size()}, c * points + i) =
-              view(offset + i, c, 0);
-        }
-      }
-    };
-    for (size_t slot = 0; slot < result.size(); ++slot) {
-      copy_to(make_not_null(&get<tmpl::at_c<tags, 0>>(result[slot])),
-              host_evolved, slot);
-      copy_to(make_not_null(&get<tmpl::at_c<tags, 1>>(result[slot])),
-              host_primitives, slot);
-      copy_to(make_not_null(&get<tmpl::at_c<tags, 2>>(result[slot])), host_dt,
-              slot);
-    }
-    return result;
-  }
-  for (size_t slot = 0; slot < result.size(); ++slot) {
-    set_data_ref_to_element(
-        make_not_null(&get<tmpl::at_c<tags, 0>>(result[slot])), host_evolved,
-        slot);
-    set_data_ref_to_element(
-        make_not_null(&get<tmpl::at_c<tags, 1>>(result[slot])), host_primitives,
-        slot);
-    set_data_ref_to_element(
-        make_not_null(&get<tmpl::at_c<tags, 2>>(result[slot])), host_dt, slot);
-  }
-  return result;
+  return evolution::dg::dg_patch::element_variables_from_batches<
+      ElementVariables>(patch_elements_, host_evolved, host_primitives,
+                        host_dt);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -492,202 +410,12 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
         exec, patch_elements_, number_of_grid_points(), 0,
         MakeString{} << "the dense output at time " << time << " of ");
   }
-  // The quadrature weights of `definite_integral` on a mesh, with which the
-  // elements compute their volume
-  const auto weights_of_mesh = [&exec](const Mesh<3>& mesh) {
-    const size_t number_of_points = mesh.number_of_grid_points();
-    const Kokkos::View<double*, Kokkos::HostSpace> host_weights{
-        Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                           "GhValenciaDivClean DG patch observation weights"),
-        number_of_points};
-    DataVector unit(number_of_points, 0.0);
-    for (size_t i = 0; i < number_of_points; ++i) {
-      unit[i] = 1.0;
-      host_weights(i) = definite_integral(unit, mesh);
-      unit[i] = 0.0;
-    }
-    Kokkos::View<double*> weights{
-        Kokkos::view_alloc(exec, Kokkos::WithoutInitializing,
-                           "GhValenciaDivClean DG patch observation weights"),
-        number_of_points};
-    Kokkos::deep_copy(exec, weights, host_weights);
-    // The host weights are freed when this returns
-    exec.fence("GhValenciaDivClean DG patch observation weights");
-    return weights;
-  };
-  if (patch_elements_.has_several_meshes()) {
-    return several_meshes_observable_sources(
-        exec, evolved_variables, primitives, dense_output, time,
-        functions_of_time, weights_of_mesh);
-  }
-  const Mesh<3>& mesh = patch_elements_.dg_mesh();
-  const size_t number_of_points = mesh.number_of_grid_points();
-  if (observation_weights_.extent(0) != number_of_points) {
-    observation_weights_ = weights_of_mesh(mesh);
-  }
-  // The geometry at the time of the observation: that of the last substep
-  // unless the mesh moves
-  const auto& geometry = patch_elements_.geometry();
-  typename device_observable_sources::Geometry observation_geometry{
-      &geometry.inertial()};
-  if (patch_elements_.mesh_is_moving()) {
-    if (observation_geometry_.number_of_elements() !=
-        patch_elements_.number_of_elements()) {
-      observation_geometry_ =
-          PatchVariables<::domain::inertial_geometry_tags<3, false>>{
-              exec, number_of_points, patch_elements_.number_of_elements()};
-    }
-    ::domain::inertial_geometry_on_device<false>(
-        exec, make_not_null(&observation_geometry_), geometry.logical_to_grid(),
-        patch_elements_.device_maps_at(exec, time, functions_of_time));
-    observation_geometry = &observation_geometry_;
-  }
-  // The damping functions at the time of the observation
-  std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
-  for (size_t i = 0; i < 3; ++i) {
-    gsl::at(gaussian_sums, i) = gsl::at(damping_functions_, i)
-                                    ->as_gaussian_sum(time, functions_of_time);
-  }
-  observation_gaussian_sums_.set(exec, gaussian_sums);
-  const auto& logical_to_grid = geometry.logical_to_grid();
-  return device_observable_sources{
-      .evolved_variables =
-          dense_output ? &dense_evolved_variables_ : &evolved_variables,
-      .primitives = dense_output ? &dense_primitives_ : &primitives,
-      .fixing_metric = dense_output ? &dense_fixing_metric_ : &fixing_metric_,
-      .geometry = observation_geometry,
-      .grid_coordinates = patches::ObservablesKokkos_detail::components<
-          ::domain::Tags::Coordinates<3, Frame::Grid>>(
-          logical_to_grid, {0, logical_to_grid.number_of_elements()}),
-      .damping_functions = observation_gaussian_sums_.device_array(),
-      .gauge = gauge_,
-      .mesh = mesh,
-      .weights = observation_weights_,
-      .buffers = &device_observables_scratch_};
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-template <typename WeightsOfMesh>
-auto Patch<OrderedListOfPrimitiveRecoverySchemes>::
-    several_meshes_observable_sources(
-        const Kokkos::DefaultExecutionSpace& exec,
-        const EvolvedVariables& evolved_variables,
-        const PrimitiveVariables& primitives, const bool dense_output,
-        const double time, const domain::FunctionsOfTimeMap& functions_of_time,
-        const WeightsOfMesh& weights_of_mesh) -> device_observable_sources {
-  const auto& meshes = patch_elements_.meshes();
-  const size_t number_of_meshes = meshes.number_of_meshes();
-  if (observation_weights_of_meshes_.size() != number_of_meshes) {
-    observation_weights_of_meshes_.clear();
-    for (size_t m = 0; m < number_of_meshes; ++m) {
-      observation_weights_of_meshes_.push_back(weights_of_mesh(meshes.mesh(m)));
-    }
-    observation_scratches_ =
-        std::vector<evolution::patches::device_compute::Scratch>(
-            number_of_meshes);
-  }
-  // The geometry of all grid points at the time of the observation: that of
-  // the last substep unless the mesh moves
-  const bool moving = patch_elements_.mesh_is_moving();
-  if (moving) {
-    if (observation_geometry_.number_of_grid_points() !=
-        meshes.number_of_points()) {
-      observation_geometry_ =
-          PatchVariables<::domain::inertial_geometry_tags<3, false>>{
-              exec, meshes.number_of_points(), 1};
-    }
-    ::domain::inertial_geometry_on_device<false>(
-        exec, make_not_null(&observation_geometry_),
-        patch_elements_.logical_to_grid_of_all(),
-        patch_elements_.device_maps_at(exec, time, functions_of_time),
-        meshes.device_tables().offsets);
-  }
-  // The damping functions at the time of the observation
-  std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
-  for (size_t i = 0; i < 3; ++i) {
-    gsl::at(gaussian_sums, i) = gsl::at(damping_functions_, i)
-                                    ->as_gaussian_sum(time, functions_of_time);
-  }
-  observation_gaussian_sums_.set(exec, gaussian_sums);
-
-  // The batches of all grid points and their segments for each mesh, which
-  // are kept until the next observation since the sources refer to them
-  const EvolvedVariables& evolved =
-      dense_output ? dense_evolved_variables_ : evolved_variables;
-  const PrimitiveVariables& prims =
-      dense_output ? dense_primitives_ : primitives;
-  const PatchVariables<subcell::fixing_metric_tags>& fixing_metric =
-      dense_output ? dense_fixing_metric_ : fixing_metric_;
-  const auto& logical_to_grid = patch_elements_.logical_to_grid_of_all();
-  observed_evolved_variables_.clear();
-  observed_primitives_.clear();
-  observed_fixing_metrics_.clear();
-  observed_geometries_.clear();
-  observed_moving_geometries_.clear();
-  for (size_t m = 0; m < number_of_meshes; ++m) {
-    observed_evolved_variables_.push_back(meshes.segment(evolved, m));
-    observed_primitives_.push_back(meshes.segment(prims, m));
-    observed_fixing_metrics_.push_back(meshes.segment(fixing_metric, m));
-    if (moving) {
-      observed_moving_geometries_.push_back(
-          meshes.segment(observation_geometry_, m));
-    } else {
-      observed_geometries_.push_back(
-          meshes.segment(patch_elements_.inertial_of_all(), m));
-    }
-  }
-  const auto grid_coordinates_of = [](const auto& batch) {
-    return patches::ObservablesKokkos_detail::components<
-        ::domain::Tags::Coordinates<3, Frame::Grid>>(
-        batch, {0, batch.number_of_elements()});
-  };
-  std::vector<device_observable_sources> segments{};
-  std::vector<size_t> first_slots{};
-  segments.reserve(number_of_meshes);
-  for (size_t m = 0; m < number_of_meshes; ++m) {
-    typename device_observable_sources::Geometry geometry{};
-    if (moving) {
-      geometry = &observed_moving_geometries_[m];
-    } else {
-      geometry = &observed_geometries_[m];
-    }
-    segments.push_back(device_observable_sources{
-        .evolved_variables = &observed_evolved_variables_[m],
-        .primitives = &observed_primitives_[m],
-        .fixing_metric = &observed_fixing_metrics_[m],
-        .geometry = geometry,
-        .grid_coordinates =
-            grid_coordinates_of(meshes.segment(logical_to_grid, m)),
-        .damping_functions = observation_gaussian_sums_.device_array(),
-        .gauge = gauge_,
-        .mesh = meshes.mesh(m),
-        .weights = observation_weights_of_meshes_[m],
-        .buffers = &observation_scratches_[m]});
-    first_slots.push_back(meshes.first_slot(m));
-  }
-  std::vector<size_t> points_of_slots(meshes.number_of_elements());
-  for (size_t slot = 0; slot < points_of_slots.size(); ++slot) {
-    points_of_slots[slot] = meshes.slot_mesh(slot).number_of_grid_points();
-  }
-  typename device_observable_sources::Geometry geometry{
-      &patch_elements_.inertial_of_all()};
-  if (moving) {
-    geometry = &observation_geometry_;
-  }
-  return device_observable_sources{
-      .evolved_variables = &evolved,
-      .primitives = &prims,
-      .fixing_metric = &fixing_metric,
-      .geometry = geometry,
-      .grid_coordinates = grid_coordinates_of(logical_to_grid),
-      .damping_functions = observation_gaussian_sums_.device_array(),
-      .gauge = gauge_,
-      .mesh = meshes.mesh(0),
-      .weights = observation_weights_of_meshes_.front(),
-      .buffers = &device_observables_scratch_,
-      .segments = std::move(segments),
-      .segment_first_slots = std::move(first_slots),
-      .points_of_slots = std::move(points_of_slots)};
+  return observations_.sources(
+      exec, patch_elements_,
+      dense_output ? dense_evolved_variables_ : evolved_variables,
+      dense_output ? dense_primitives_ : primitives,
+      dense_output ? dense_fixing_metric_ : fixing_metric_, damping_functions_,
+      gauge_, time, functions_of_time);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>

@@ -26,6 +26,7 @@
 #include "Evolution/DgSubcell/Tags/ReconstructionOrder.hpp"
 #include "Evolution/DgSubcell/Tags/TciStatus.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/Tags/EqualRateRegions.hpp"
+#include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
 #include "Evolution/Patches/ElementBoxItems.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Parallel/GlobalCache.hpp"
@@ -87,6 +88,15 @@ using simple_tags = tmpl::append<
     initialized_tags<Dim, Metavariables, VariablesTags>,
     evolution::patches::element_box_default_initialized_tags<Metavariables>>;
 
+// The (unused) subcell mesh, which some observation compute tags take, if the
+// executable has subcell options
+template <size_t Dim, typename Metavariables>
+using subcell_mesh_tags = tmpl::conditional_t<
+    tmpl::list_contains_v<
+        Parallel::get_const_global_cache_tags<Metavariables>,
+        evolution::dg::Tags::NumberOfSubcellPointsCoefficients>,
+    tmpl::list<evolution::dg::subcell::Tags::MeshCompute<Dim>>, tmpl::list<>>;
+
 // As `evolution::dg::Initialization::Domain` for an element and the
 // `SystemComputeTags` of the evolved system
 template <size_t Dim, typename Metavariables, typename SystemComputeTags>
@@ -116,8 +126,7 @@ using compute_tags = tmpl::remove_duplicates<tmpl::flatten<tmpl::list<
                                           Frame::Inertial>,
     ::domain::Tags::InertialMeshVelocityCompute<Dim>,
     ::domain::Tags::MinimumGridSpacingCompute<Dim, Frame::Inertial>,
-    // The (unused) subcell mesh, which some observation compute tags take
-    evolution::dg::subcell::Tags::MeshCompute<Dim>, observer_geometry_tags<Dim>,
+    subcell_mesh_tags<Dim, Metavariables>, observer_geometry_tags<Dim>,
     // As for an element of a `DgElementArray`
     evolution::dg::Tags::EqualRateRegionsRef<
         Dim, typename Metavariables::equal_rate_regions>,

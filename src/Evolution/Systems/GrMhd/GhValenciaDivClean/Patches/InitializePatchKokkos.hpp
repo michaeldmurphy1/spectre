@@ -50,6 +50,7 @@
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
 #include "Evolution/DgSubcell/Tags/Jacobians.hpp"
 #include "Evolution/DgSubcell/Tags/SubcellOptions.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/ElementFilters.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/QuadratureTag.hpp"
 #include "Evolution/DiscontinuousGalerkin/Initialization/SpectralFilters.hpp"
 #include "Evolution/DiscontinuousGalerkin/NumberOfSubcellPoints.hpp"
@@ -59,6 +60,7 @@
 #include "Evolution/Patches/DeviceOutboxesKokkos.hpp"
 #include "Evolution/Patches/ElementStatesKokkos.hpp"
 #include "Evolution/Patches/InboxTags.hpp"
+#include "Evolution/Patches/InitializePatchHelpers.hpp"
 #include "Evolution/Patches/LocalTimeStepping.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Evolution/Patches/PatchTable.hpp"
@@ -153,14 +155,8 @@ struct Patch : db::SimpleTag {
   using type = patches::Patch<OrderedListOfPrimitiveRecoverySchemes>;
 };
 
-/// The processor (PE) of each patch, as `evolution::patches::PatchElementArray`
-/// placed them (see `evolution::patches::PatchTable::procs()`), which decides
-/// which neighbor patches exchange data in device memory. Kept in the DataBox
-/// for restarts from checkpoints, which don't restore the
-/// `Parallel::ResourceInfo` that placed the patches.
-struct PatchProcs : db::SimpleTag {
-  using type = std::vector<size_t>;
-};
+/// The processor of each patch (see `evolution::patches::Tags::PatchProcs`)
+using PatchProcs = evolution::patches::Tags::PatchProcs;
 
 /// For each element that may use subcell and is in an FD patch, the slab at
 /// which it went to FD and the troubled-cell decision it has since (nonzero if
@@ -208,52 +204,24 @@ void check_dg_options(const db::DataBox<DbTagsList>& box) {
   }
 }
 
-// The spectral filter of each element of the DG patch `patch` (in slot order),
-// as `evolution::dg::Initialization::SpectralFilters` chooses it
+// The spectral filter of each element of the DG patch `patch` (in slot order)
 template <typename DbTagsList>
 std::vector<std::unique_ptr<
     Filters::Filter<3, typename System::variables_tag::tags_list>>>
 element_filters(const db::DataBox<DbTagsList>& box,
                 const evolution::patches::PatchTable<3>& patch_table,
                 const size_t patch) {
-  const auto& domain = db::get<domain::Tags::Domain<3>>(box);
-  std::vector<std::unique_ptr<
-      Filters::Filter<3, typename System::variables_tag::tags_list>>>
-      result{};
-  const auto& element_ids = patch_table.element_ids(patch);
-  for (size_t slot = 0; slot < element_ids.size(); ++slot) {
-    evolution::dg::Initialization::
-        SpectralFilters<3, typename System::variables_tag::tags_list>::apply(
-            make_not_null(&result.emplace_back()),
-            db::get<Filters::Tags::SpectralFilters<
-                3, typename System::variables_tag::tags_list>>(box),
-            domain::create_initial_element(
-                element_ids[slot], domain.blocks(),
-                db::get<domain::Tags::InitialRefinementLevels<3>>(box)),
-            patch_table.dg_mesh(patch, slot));
-  }
-  return result;
+  return evolution::dg::dg_patch::element_filters<
+      typename System::variables_tag::tags_list>(box, patch_table, patch);
 }
 
 // The tolerances of the error estimates of the time stepper that the step
-// choosers of the events at slabs need, as
-// `::Tags::StepperErrorTolerancesCompute` gives them to an element (patches
-// have no `::Tags::LtsStepChoosers`, see
-// `evolution::patches::ChangeStepSizeCacheTag`)
-// (The variables tag is a template parameter: nvcc's front end garbles
-// `typeid` of the non-dependent tag in the template.)
-template <typename DbTagsList,
-          typename VariablesTag = typename System::variables_tag>
+// choosers need (see `evolution::patches::stepper_error_tolerances()`)
+template <typename DbTagsList>
 StepperErrorTolerances stepper_error_tolerances(
     const db::DataBox<DbTagsList>& box) {
-  using events_tag =
-      ::Tags::EventsAndTriggers<::Triggers::WhenToCheck::AtSlabs>;
-  StepperErrorTolerances result{};
-  ::Tags::StepperErrorTolerancesCompute_detail::function(
-      make_not_null(&result), db::get<events_tag>(box), {},
-      db::get<::Tags::TimeStepper<TimeStepper>>(box),
-      db::get<::Tags::VariableOrderAlgorithm>(box), typeid(VariablesTag));
-  return result;
+  return evolution::patches::stepper_error_tolerances<
+      typename System::variables_tag>(box);
 }
 
 // The patch of the `evolution::patches::PatchElementArray` member `array_index`
@@ -271,20 +239,8 @@ Patch<OrderedListOfPrimitiveRecoverySchemes> make_patch(
       db::get<::Tags::LtsMode>(box),
       db::get<::Tags::TimeStepper<TimeStepper>>(box), patch_table);
   const auto patch = static_cast<size_t>(array_index);
-  const auto& procs = db::get<Tags::PatchProcs>(box);
-  if (procs.size() != patch_table.number_of_patches()) {
-    ERROR("There are processors of " << procs.size() << " patches instead of "
-                                     << patch_table.number_of_patches());
-  }
-  if (procs[patch] != Parallel::my_proc<size_t>(cache)) {
-    ERROR("Patch " << patch << " is on processor "
-                   << Parallel::my_proc<size_t>(cache) << " instead of "
-                   << procs[patch]
-                   << ". Restarts from checkpoints must use the same "
-                      "processors and nodes.");
-  }
-  // E.g. after `RebuildFromElementStates`
-  evolution::patches::prepare_exchange(patch, procs, cache);
+  evolution::patches::prepare_patch(patch_table, patch,
+                                    db::get<Tags::PatchProcs>(box), cache);
   const std::array<const ConstraintDamping::DampingFunction<3, Frame::Grid>*, 3>
       damping_functions{
           &db::get<gh::Tags::DampingFunctionGamma0<3, Frame::Grid>>(box),
@@ -483,53 +439,7 @@ inline bool may_use_subcell(
          evolution::patches::Method::FiniteDifference;
 }
 
-// Prints the kind, size, cost, partition and place of the patch, with the
-// thread of its processor (whose CUDA calls profilers attribute to it, e.g.
-// to tell the kernels of the patches apart)
-template <typename Metavariables>
-void print_patch(const evolution::patches::PatchTable<3>& patch_table,
-                 const Parallel::GlobalCache<Metavariables>& cache,
-                 const int array_index) {
-  using Kind = evolution::patches::PatchTable<3>::Kind;
-  const auto patch = static_cast<size_t>(array_index);
-  const size_t number_of_elements = patch_table.element_ids(patch).size();
-  if (patch_table.has_several_meshes(patch)) {
-    size_t points = 0;
-    std::vector<Mesh<3>> meshes{};
-    for (size_t slot = 0; slot < number_of_elements; ++slot) {
-      const Mesh<3>& mesh = patch_table.dg_mesh(patch, slot);
-      points += mesh.number_of_grid_points();
-      if (meshes.empty() or meshes.back() != mesh) {
-        meshes.push_back(mesh);
-      }
-    }
-    Parallel::printf(
-        "Patch %zu: %s, %zu DG meshes, %zu elements, %zu points, partition "
-        "%zu, proc %zu, node %zu\n",
-        patch, get_output(patch_table.method(patch)), meshes.size(),
-        number_of_elements, points, patch_table.partition(patch),
-        Parallel::my_proc<size_t>(cache), Parallel::my_node<size_t>(cache));
-    return;
-  }
-  const Kind kind{patch_table.method(patch), patch_table.dg_mesh(patch)};
-  const auto& extents = kind.dg_mesh.extents();
-#ifdef __linux__
-  const long thread = static_cast<long>(gettid());
-#else
-  const long thread = -1;
-#endif
-  Parallel::printf(
-      "Patch %zu: %s, DG mesh %zux%zux%zu, %zu elements, %zu points, cost "
-      "%.4g, partition %zu, proc %zu, node %zu, thread %ld\n",
-      patch, get_output(kind.method), extents[0], extents[1], extents[2],
-      number_of_elements,
-      number_of_elements *
-          evolution::patches::PatchTable<3>::number_of_points(kind),
-      static_cast<double>(number_of_elements) *
-          evolution::patches::PatchTable<3>::cost(kind),
-      patch_table.partition(patch), Parallel::my_proc<size_t>(cache),
-      Parallel::my_node<size_t>(cache), thread);
-}
+using evolution::patches::print_patch;
 
 // The points at which the host sets the initial data of (some of) the
 // elements of a patch, as an element on the host sets it on its active grid:
@@ -1002,18 +912,10 @@ struct InitializePatch {
   using patch_tag = Tags::Patch<OrderedListOfPrimitiveRecoverySchemes>;
   using history_tag =
       ::Tags::DeviceHistoryEvolvedVariables<typename System::variables_tag>;
-  using simple_tags = tmpl::push_back<
+  using simple_tags = tmpl::append<
       evolution::patches::initial_patch_tags<patch_tag, history_tag>,
-      Tags::PatchProcs, evolution::patches::Tags::CurrentPatchTable<3>,
-      evolution::patches::Tags::NextPatchTable<3>,
-      evolution::patches::Tags::TroubledElements<3>,
-      evolution::patches::Tags::PatchesChange,
-      evolution::patches::Tags::NumberOfRepatches,
-      evolution::patches::Tags::RepatchTiming,
-      evolution::patches::Tags::OwnElementStates<3>,
-      evolution::patches::Tags::StatesOnOtherGrid<3>,
-      evolution::patches::Tags::RepatchPending, Tags::FdElementDecisions,
-      ::Tags::FixedLtsRatio, evolution::patches::Tags::FixedLtsRatioRequests>;
+      tmpl::list<Tags::PatchProcs, Tags::FdElementDecisions>,
+      evolution::patches::repatch_and_lts_tags>;
   // The dense triggers of the patch (see
   // `evolution::patches::Actions::RunEventsAndDenseTriggers`)
   using simple_tags_from_options = tmpl::list<

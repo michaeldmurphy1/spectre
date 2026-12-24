@@ -13,6 +13,8 @@ spectre_target_headers(
   DgPatchFacesKokkos.hpp
   DgPatchFacesKokkos.tpp
   ElementBox.hpp
+  ElementDataKokkos.hpp
+  ElementFilters.hpp
   FaceExchangeKokkos.hpp
   FaceProjectionsKokkos.hpp
   FilterKokkos.hpp
@@ -35,6 +37,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   DgPatchElementsKokkos.cpp
+  ElementDataKokkos.cpp
   FaceExchangeKokkos.cpp
   FaceProjectionsKokkos.cpp
   FilterKokkos.cpp

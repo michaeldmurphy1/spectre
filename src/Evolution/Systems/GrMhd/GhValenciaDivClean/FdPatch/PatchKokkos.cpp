@@ -404,8 +404,8 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
   return device_observable_sources{
       .evolved_variables =
           dense_output ? &dense_evolved_variables_ : &evolved_variables,
-      .primitives = dense_output ? &dense_primitives_ : &primitives,
-      .fixing_metric = dense_output ? &dense_fixing_metric_ : &fixing_metric_,
+      .extra_variables = dense_output ? &dense_primitives_ : &primitives,
+      .spatial_metric = dense_output ? &dense_fixing_metric_ : &fixing_metric_,
       .geometry = &patch_elements().observation_cell_geometry(
           exec, time, functions_of_time),
       .grid_coordinates = patches::ObservablesKokkos_detail::components<

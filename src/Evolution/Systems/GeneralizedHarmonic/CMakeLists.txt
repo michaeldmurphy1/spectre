@@ -73,6 +73,7 @@ target_link_libraries(
   Initialization
   LinearOperators
   Options
+  Patches
   Serialization
   Spectral
   SphericalHarmonics
@@ -92,4 +93,5 @@ add_subdirectory(BoundaryCorrections)
 add_subdirectory(DgPatch)
 add_subdirectory(GaugeSourceFunctions)
 add_subdirectory(Instantiations)
+add_subdirectory(Patches)
 add_subdirectory(Python)

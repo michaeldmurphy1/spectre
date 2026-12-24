@@ -1,21 +1,23 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-#include "Evolution/Systems/GrMhd/GhValenciaDivClean/Patches/ObservablesKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservablesKokkos.hpp"
 
 #ifdef SPECTRE_KOKKOS
 #include <cstddef>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/PatchVariablesKokkos.hpp"
+#include "DataStructures/Tensor/AtIndex.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/ConstraintGammasKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.tpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/ThreePlusOneKokkos.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/Gsl.hpp"
 
-namespace grmhd::GhValenciaDivClean::patches::ObservablesKokkos_detail {
+namespace gh::patches::ObservablesKokkos_detail {
 namespace {
 constexpr size_t dim = 3;
 template <typename Tag>
@@ -95,7 +97,7 @@ struct GaugeSourceKernel {
 void det_spatial_metric(const Kokkos::DefaultExecutionSpace& exec,
                         const View& result, const View& spatial_metric) {
   Kokkos::parallel_for(
-      "GhValenciaDivClean::patches::det_spatial_metric",
+      "gh::patches::det_spatial_metric",
       Kokkos::RangePolicy<>(exec, 0, result.extent(0) * result.extent(2)),
       DetSpatialMetricKernel{
           .spatial_metric = as_batch<tnsr::ii<DataVector, dim>>(spatial_metric),
@@ -109,7 +111,7 @@ void gauge_source(const Kokkos::DefaultExecutionSpace& exec,
                   const View& inertial_coordinates,
                   const gh::gauges::DampedHarmonicOnDevice& gauge) {
   Kokkos::parallel_for(
-      "GhValenciaDivClean::patches::gauge_source",
+      "gh::patches::gauge_source",
       Kokkos::RangePolicy<>(exec, 0, gauge_h.extent(0) * gauge_h.extent(2)),
       GaugeSourceKernel{.spacetime_metric = spacetime_metric,
                         .pi = pi,
@@ -134,5 +136,47 @@ void constraint_gammas(
       damping_functions);
 }
 
-}  // namespace grmhd::GhValenciaDivClean::patches::ObservablesKokkos_detail
+}  // namespace gh::patches::ObservablesKokkos_detail
+
+namespace gh::patches {
+void spatial_metric_on_device(
+    const Kokkos::DefaultExecutionSpace& exec,
+    const gsl::not_null<PatchVariables<spatial_metric_tags>*> metric,
+    const typename ::Tags::PatchView<
+        gr::Tags::SpacetimeMetric<DataVector, 3>>::type& spacetime_metric) {
+  const size_t number_of_points = metric->number_of_grid_points();
+  const size_t number_of_elements = metric->number_of_elements();
+  ASSERT((get<0, 0>(spacetime_metric).extent(0) == number_of_points and
+          get<0, 0>(spacetime_metric).extent(1) == number_of_elements),
+         "The spacetime metric must have "
+             << number_of_points << " grid points and " << number_of_elements
+             << " elements, but has " << (get<0, 0>(spacetime_metric).extent(0))
+             << " and " << (get<0, 0>(spacetime_metric).extent(1)));
+  const auto spatial_metric_out =
+      get<::Tags::PatchView<gr::Tags::SpatialMetric<DataVector, 3>>>(*metric);
+  const auto inverse_spatial_metric_out =
+      get<::Tags::PatchView<gr::Tags::InverseSpatialMetric<DataVector, 3>>>(
+          *metric);
+  const auto sqrt_det_spatial_metric_out =
+      get<::Tags::PatchView<gr::Tags::SqrtDetSpatialMetric<DataVector>>>(
+          *metric);
+  Kokkos::parallel_for(
+      "gh::patches::spatial_metric_on_device",
+      Kokkos::RangePolicy<>(exec, 0, number_of_points * number_of_elements),
+      KOKKOS_LAMBDA(const size_t index) {
+        const size_t i = index % number_of_points;
+        const size_t e = index / number_of_points;
+        const auto g = make_at_index(spacetime_metric, i, e);
+        const tnsr::ii<double, 3> spatial_metric =
+            gr::device::spatial_metric(g);
+        const auto [det, inverse] =
+            gr::device::determinant_and_inverse(spatial_metric);
+        for (size_t c = 0; c < spatial_metric.size(); ++c) {
+          spatial_metric_out[c](i, e) = spatial_metric[c];
+          inverse_spatial_metric_out[c](i, e) = inverse[c];
+        }
+        get(sqrt_det_spatial_metric_out)(i, e) = sqrt(det);
+      });
+}
+}  // namespace gh::patches
 #endif  // SPECTRE_KOKKOS

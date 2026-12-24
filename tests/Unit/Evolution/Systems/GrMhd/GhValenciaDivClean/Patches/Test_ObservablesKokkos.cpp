@@ -292,8 +292,8 @@ struct Device {
 
   Sources sources() {
     return Sources{.evolved_variables = &evolved,
-                   .primitives = &primitives,
-                   .fixing_metric = &fixing_metric,
+                   .extra_variables = &primitives,
+                   .spatial_metric = &fixing_metric,
                    .geometry = &geometry,
                    .grid_coordinates = grid_coordinates.view(),
                    .damping_functions = damping_functions.device_array(),

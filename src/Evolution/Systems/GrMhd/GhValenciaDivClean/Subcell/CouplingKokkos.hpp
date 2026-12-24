@@ -16,6 +16,7 @@
 
 #ifdef SPECTRE_KOKKOS
 #include "DataStructures/PatchVariablesKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservablesKokkos.hpp"
 
 /// Kokkos kernels that couple the GH and GRMHD parts of the FD time derivative
 /// of a batch of elements
@@ -93,26 +94,16 @@ ValenciaDivClean::subcell::CellSpacetimeViews cell_spacetime_views(
 
 /// The spatial metric, its inverse and the square root of its determinant,
 /// which the fixing of the GRMHD variables and the primitive recovery use
-using fixing_metric_tags =
-    tmpl::list<gr::Tags::SpatialMetric<DataVector, 3>,
-               gr::Tags::InverseSpatialMetric<DataVector, 3>,
-               gr::Tags::SqrtDetSpatialMetric<DataVector>>;
+using fixing_metric_tags = gh::patches::spatial_metric_tags;
 
-/*!
- * \brief The `fixing_metric_tags` from the spacetime metric, in a Kokkos
- * kernel on `exec`.
- *
- * \details This computes the same values as the compute tags of an element on
- * the host (`gr::Tags::SpatialMetricCompute`,
- * `gr::Tags::DetAndInverseSpatialMetricCompute` and
- * `gr::Tags::SqrtDetSpatialMetricCompute`) and
- * `FixConservativesAndComputePrims`, with the same operations in the same
- * order.
- */
-void fixing_metric_on_device(
+/// The `fixing_metric_tags` from the spacetime metric (see
+/// `gh::patches::spatial_metric_on_device`)
+inline void fixing_metric_on_device(
     const Kokkos::DefaultExecutionSpace& exec,
-    gsl::not_null<PatchVariables<fixing_metric_tags>*> metric,
-    const Batch<gr::Tags::SpacetimeMetric<DataVector, 3>>& spacetime_metric);
+    const gsl::not_null<PatchVariables<fixing_metric_tags>*> metric,
+    const Batch<gr::Tags::SpacetimeMetric<DataVector, 3>>& spacetime_metric) {
+  gh::patches::spatial_metric_on_device(exec, metric, spacetime_metric);
+}
 
 /*!
  * \brief Add the trace-reversed stress energy of the fluid to

@@ -25,6 +25,7 @@ spectre_target_headers(
   EventsOnElements.hpp
   GridToInertial.hpp
   HostCopyKokkos.hpp
+  InitializePatchHelpers.hpp
   InboxTags.hpp
   LocalTimeStepping.hpp
   PatchElementArray.hpp

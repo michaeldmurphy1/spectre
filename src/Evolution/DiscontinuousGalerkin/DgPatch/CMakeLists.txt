@@ -10,6 +10,8 @@ spectre_target_headers(
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
   DgPatchElementsKokkos.hpp
+  DgPatchFacesKokkos.hpp
+  DgPatchFacesKokkos.tpp
   ElementBox.hpp
   FaceExchangeKokkos.hpp
   FaceProjectionsKokkos.hpp

@@ -20,6 +20,7 @@
 #include "Domain/Structure/DirectionMap.hpp"
 #include "Evolution/DgSubcell/ReconstructionMethod.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceExchangeKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FaceProjectionsKokkos.hpp"
@@ -269,9 +270,9 @@ class Patch {
   /// `FdNeighborFaces`), in increasing order, and the buffer that the last
   /// `prepare_send()` wrote
   const std::vector<size_t>& device_neighbor_patches() const {
-    return device_neighbor_patches_;
+    return faces_.device_neighbor_patches();
   }
-  size_t device_data_buffer() const { return device_data_buffer_; }
+  size_t device_data_buffer() const { return faces_.device_data_buffer(); }
   /// @}
 
   /// @{
@@ -280,12 +281,12 @@ class Patch {
   /// of the outboxes for them that the last `prepare_send()` wrote, and the
   /// data of that substep for the remote ones
   std::vector<size_t> lts_neighbor_patches() const {
-    return lts_faces_.device_neighbor_patches();
+    return faces_.lts_neighbor_patches();
   }
-  size_t lts_buffer() const { return lts_faces_.buffer(); }
+  size_t lts_buffer() const { return faces_.lts_buffer(); }
   std::vector<std::pair<size_t, evolution::patches::RemoteData>>
   lts_remote_data() {
-    return lts_faces_.remote_data();
+    return faces_.lts_remote_data();
   }
   /// @}
 
@@ -305,7 +306,7 @@ class Patch {
   /// The data of the outboxes of the last `prepare_send()` for the remote
   /// patches that read them (see `evolution::patches::RemoteOutboxes`)
   std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
-    return remote_outboxes_.data();
+    return faces_.remote_data();
   }
 
   /// @{
@@ -466,11 +467,15 @@ class Patch {
   /// Take over the state that the deserialized `checkpointed` patch (of the
   /// same elements) kept (see `pup()`), after a restart
   void restore(Patch checkpointed) {
-    lts_faces_.restore(std::move(checkpointed.lts_faces_));
+    faces_.restore(std::move(checkpointed.faces_));
     stepper_errors_ = std::move(checkpointed.stepper_errors_);
   }
 
  private:
+  using Faces =
+      evolution::dg::dg_patch::DgPatchFaces<packaged_data_tags,
+                                            subcell::evolved_tags_on_device>;
+
   void fix_primitives_and_update_conservatives(
       const Kokkos::DefaultExecutionSpace& exec,
       gsl::not_null<EvolvedVariables*> evolved_variables,
@@ -491,43 +496,13 @@ class Patch {
   size_t number_of_batch_elements() const {
     return patch_elements_.meshes().buffer_elements();
   }
-  // The Jacobians for the TensorYlm filters of a moving mesh (else none), of
-  // the elements of the mesh `mesh_index`
-  std::optional<evolution::dg::dg_patch::DeviceShellFilter::Geometry>
-  shell_filter_geometry(size_t mesh_index) const;
-  // Filter the boundary corrections of the faces in the direction `face`, as
-  // `ApplyBoundaryCorrections` does before lifting them (in substeps where
-  // the filters act on the faces). With an `lts_group` (see
-  // `LtsFaces::groups()`), only those faces are needed, so the TensorYlm
-  // filters act only on them.
-  void filter_corrections(
-      const Kokkos::DefaultExecutionSpace& exec, size_t face,
-      const Kokkos::View<double***, Kokkos::LayoutStride>& corrections,
-      std::optional<size_t> lts_group = std::nullopt);
-  // Lift the boundary corrections of the faces in the direction `face`, with
-  // the magnitude of the normal, into the `variables` (time derivatives or,
-  // with local time stepping, variables)
-  void lift_corrections(
-      const Kokkos::DefaultExecutionSpace& exec, size_t face,
-      const Kokkos::View<double***, Kokkos::LayoutStride>& variables,
-      const Kokkos::View<const double***, Kokkos::LayoutStride>& corrections,
-      const Kokkos::View<const double**, Kokkos::LayoutStride>&
-          magnitude_of_normal) const;
   // The time stepper as an `LtsTimeStepper` (an ERROR if it isn't one)
   static const LtsTimeStepper& lts_time_stepper(
       const TimeStepper& time_stepper);
 
   evolution::dg::dg_patch::DgPatchElements patch_elements_{};
-  // The faces with FD and non-conforming neighbors
-  evolution::dg::dg_patch::NonconformingAndFdFaces
-      nonconforming_and_fd_faces_{};
-  // Those whose neighbor's data they interpolate to their points, and that
-  // interpolation
-  std::vector<size_t> interpolating_faces_{};
-  evolution::dg::dg_patch::DeviceInterpolatedFaces interpolated_faces_{};
-  // The faces of non-conforming interfaces whose data is exchanged with
-  // other patches in device memory
-  evolution::dg::dg_patch::DeviceNonconformingFaces nonconforming_faces_{};
+  // The faces of the elements and their boundary corrections
+  Faces faces_{};
   // The faces on external boundaries, whose boundary conditions the host
   // applies
   BoundaryFaces boundary_faces_{};
@@ -535,23 +510,6 @@ class Patch {
   // `evolution::dg::dg_patch::PatchMeshes`) that has them, and those meshes
   std::vector<FdNeighborFaces> fd_neighbor_faces_{};
   std::vector<size_t> fd_neighbor_face_meshes_{};
-  // The exchange of faces with other patches in device memory, the buffer of
-  // the last `prepare_send()` and the notices of the last `receive()`
-  evolution::dg::dg_patch::DeviceFaceExchange face_exchange_{};
-  size_t device_data_buffer_ = 0;
-  evolution::patches::Tags::DeviceDataInbox::messages_type device_notices_{};
-  std::vector<size_t> device_neighbor_patches_{};
-  // With local time stepping, the faces with neighbors of other equal-rate
-  // regions, and for each face direction the slots of their elements, whose
-  // corrections aren't part of the time derivative
-  LtsFaces lts_faces_{};
-  std::vector<Kokkos::View<size_t*>> lts_slots_{};
-  // For each group of `lts_faces_` (see `LtsFaces::groups()`), the slots of
-  // its elements among those of each of the `shell_filters_` (in their mesh's
-  // segment)
-  std::vector<std::vector<Kokkos::View<size_t*>>> lts_shell_filter_slots_{};
-  // The data of the outboxes for remote patches
-  evolution::patches::RemoteOutboxes remote_outboxes_{};
   ValenciaDivClean::patches::FixingAndRecovery<
       OrderedListOfPrimitiveRecoverySchemes>
       fixing_{};
@@ -562,19 +520,6 @@ class Patch {
   double constraint_damping_parameter_ = 0.0;
   double atmosphere_density_ = 0.0;
   std::optional<gh::gauges::DampedHarmonicOnDevice> gauge_{};
-  // The spectral filters of groups of elements: TensorYlm filters
-  // (SphericalShell) and the others
-  std::vector<evolution::dg::dg_patch::DeviceFilter> filters_{};
-  // The mesh (see `evolution::dg::dg_patch::PatchMeshes`) of the elements of
-  // each of the `filters_`, which act on that mesh's segment of the data
-  std::vector<size_t> filter_meshes_{};
-  // With several meshes, each filter on all its meshes at once
-  std::vector<evolution::dg::dg_patch::DeviceFiltersOfSeveralMeshes>
-      several_meshes_filters_{};
-  // The TensorYlm filters, each of the elements of one mesh (whose segment of
-  // the data it acts on, as the `filters_`)
-  std::vector<evolution::dg::dg_patch::DeviceShellFilter> shell_filters_{};
-  std::vector<size_t> shell_filter_meshes_{};
   std::array<
       std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
       damping_functions_{};
@@ -583,86 +528,10 @@ class Patch {
 
   // Scratch data
   VolumeTermsOnDevice volume_terms_{};
-  // Whether the current substep completes a step, from `prepare_send()`
-  bool step_complete_ = false;
   // The volume terms of the substep, computed before sending
   PatchVariables<subcell::dt_tags_on_device> volume_dt_{};
-  // For each face direction: the packaged data, the normals, the exterior
-  // packaged data, the boundary corrections and the `Hll` decisions
-  std::vector<PatchVariables<packaged_data_tags>> packaged_data_{};
-  std::vector<PatchVariables<face_normal_tags>> normals_{};
-  std::vector<PatchVariables<packaged_data_tags>> exterior_data_{};
-  std::vector<PatchVariables<subcell::evolved_tags_on_device>> corrections_{};
+  // For each face direction, the `Hll` decisions
   std::vector<Kokkos::View<bool*>> use_hydro_speeds_{};
-  // With several meshes, for each face direction the lifting factor of each
-  // element's mesh (see `dg::lift_flux_factor`)
-  std::vector<Kokkos::View<double*>> lift_factors_{};
-  // For each face direction, the faces whose boundary terms are computed at
-  // the points of the faces: those with neighbors at the same points, with
-  // FD or non-conforming neighbors, and the exchanged faces whose data isn't
-  // projected
-  std::vector<Kokkos::View<bool*>> boundary_terms_at_face_points_{};
-  // Exchanged faces in one direction with the same mortar onto which their
-  // data is projected (see `DgPatchElements::exchanged_faces()`), whose
-  // boundary corrections are computed on the mortar: their indices there and
-  // slots, the meshes, the projections, the neighbors' data on the mortars,
-  // and the data and corrections on the faces and mortars. The packaged data
-  // on the mortars is that of the last `prepare_send()`. The corrections of a
-  // mortar that covers part of its face (h refinement) add up with those of
-  // the other mortars of the face (`adds_corrections`).
-  using MortarSize = std::array<Spectral::SegmentSize, 2>;
-  struct MortarFaces {
-    size_t face = 0;
-    Mesh<2> face_mesh{};
-    Mesh<2> mortar_mesh{};
-    MortarSize mortar_size{};
-    bool adds_corrections = false;
-    std::vector<size_t> faces{};
-    std::vector<size_t> host_slots{};
-    Kokkos::View<size_t*> slots{};
-    DeviceMatrixStages to_mortar{};
-    DeviceMatrixStages from_mortar{};
-    PatchVariables<packaged_data_tags> exterior{};
-    PatchVariables<packaged_data_tags> packaged_on_face{};
-    PatchVariables<packaged_data_tags> packaged_on_mortar{};
-    PatchVariables<subcell::evolved_tags_on_device> corrections{};
-    PatchVariables<subcell::evolved_tags_on_device> corrections_on_face{};
-  };
-  std::vector<MortarFaces> mortar_faces_{};
-  // With several meshes, instead of the `mortar_faces_`: the exchanged faces
-  // of a direction whose data is projected onto their mortars, in one batch
-  // padded to the most points of a mortar (see
-  // `evolution::dg::dg_patch::PatchMeshes`): their indices among the
-  // exchanged faces and slots, the projections onto the mortars and back in
-  // each dimension (`projections`), or where they aren't tensor products the
-  // points of each face and of its mortar and the dense projections
-  // (column-major, each face's at its offsets), and the data and corrections
-  // on the mortars
-  struct MortarBatch {
-    size_t face = 0;
-    std::vector<size_t> faces{};
-    Kokkos::View<size_t*> slots{};
-    std::optional<evolution::dg::dg_patch::DeviceFaceProjections> projections{};
-    Kokkos::View<size_t*> face_points{};
-    Kokkos::View<size_t*> mortar_points{};
-    Kokkos::View<size_t*> to_mortar_offsets{};
-    Kokkos::View<size_t*> from_mortar_offsets{};
-    Kokkos::View<double*> to_mortar{};
-    Kokkos::View<double*> from_mortar{};
-    size_t max_face_points = 0;
-    size_t max_mortar_points = 0;
-    PatchVariables<packaged_data_tags> packaged_on_mortar{};
-    PatchVariables<packaged_data_tags> exterior{};
-    PatchVariables<subcell::evolved_tags_on_device> corrections{};
-  };
-  std::vector<MortarBatch> mortar_batches_{};
-  // The slots of the faces with several mortars in each direction
-  std::vector<Kokkos::View<size_t*>> multi_mortar_slots_{};
-  // The batches of the data of the exchanged faces on their mortars: the
-  // packaged data of the faces in each direction, followed by that on the
-  // mortars of the `mortar_faces_` (see `DeviceFaceExchange`)
-  std::vector<Kokkos::View<const double***, Kokkos::LayoutStride>>
-  exchange_batches() const;
   PatchVariables<subcell::fixing_metric_tags> fixing_metric_{};
   // The time derivative in the latest record of the history, for the element
   // boxes

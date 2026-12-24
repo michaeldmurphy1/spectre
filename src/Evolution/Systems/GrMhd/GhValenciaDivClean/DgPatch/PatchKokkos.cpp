@@ -26,8 +26,8 @@
 #include "Domain/Tags.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/DgSubcell/Mesh.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchCoreKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
-#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchFacesKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementDataKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/FilterKokkos.tpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/InterpolatedFacesKokkos.hpp"
@@ -94,15 +94,17 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     const std::vector<DirectionMap<
         3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
         external_boundary_conditions)
-    : patch_elements_(exec, domain, patch_table, patch,
-                      initial_refinement_levels, time, functions_of_time),
+    : Core(exec, domain, patch_table, patch, initial_refinement_levels, time,
+           functions_of_time, "GhValenciaDivClean::dg_patch"),
       fixing_(exec, equation_of_state, fix_to_atmosphere, fix_conservatives,
               primitive_from_conservative_options),
       limit_lorentz_factor_(limit_lorentz_factor),
       constraint_damping_parameter_(constraint_damping_parameter),
       atmosphere_density_(
           atmosphere_density_of_time_derivative(fix_to_atmosphere)),
-      gauge_(gauge) {
+      gauge_(gauge),
+      damping_functions_(damping_functions, time, functions_of_time,
+                         "GhValenciaDivClean DG patch damping functions") {
   const auto* const correction =
       dynamic_cast<const BoundaryCorrectionOnDevice*>(&boundary_correction);
   if (correction == nullptr) {
@@ -113,13 +115,6 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
   }
   boundary_correction_ =
       std::make_unique<BoundaryCorrectionOnDevice>(*correction);
-  // Errors if a damping function isn't a sum of Gaussians
-  for (size_t i = 0; i < 3; ++i) {
-    gsl::at(damping_functions_, i) = gsl::at(damping_functions, i)->get_clone();
-    (void)gsl::at(damping_functions_, i)
-        ->as_gaussian_sum(time, functions_of_time);
-  }
-
   const auto& meshes = patch_elements_.meshes();
   const size_t number_of_elements = patch_elements_.number_of_elements();
   volume_terms_ = VolumeTermsOnDevice{exec, meshes, gauge_};
@@ -133,24 +128,14 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
     fixing_.set_element_offsets(std::move(offsets),
                                 meshes.device_tables().offsets);
   }
-  volume_dt_ = PatchVariables<subcell::dt_tags_on_device>{
-      exec, number_of_grid_points(), number_of_batch_elements()};
   fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
       exec, number_of_grid_points(), number_of_batch_elements()};
-  stepper_errors_.resize(number_of_batch_elements());
 
   // The faces of the elements and their boundary corrections, with the faces
-  // with FD neighbors of this system
-  faces_ = Faces{
-      exec,
-      domain,
-      patch_table,
-      patch,
-      patch_elements_,
-      initial_refinement_levels,
-      initial_extents,
-      quadrature,
-      filters,
+  // with FD neighbors of this system, and the faces on external boundaries
+  set_up_faces(
+      exec, domain, patch_table, patch, initial_refinement_levels,
+      initial_extents, quadrature, filters,
       [](const Kokkos::DefaultExecutionSpace& local_exec,
          const Filters::SphericalShell<subcell::evolved_tags_on_device>& filter,
          const Mesh<3>& mesh, const std::vector<Direction<3>>& face_directions,
@@ -169,6 +154,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
         boundary_terms_on_device(local_exec, corrections, interior, exterior,
                                  elements, points);
       },
+      external_boundary_conditions,
       [&](const evolution::dg::dg_patch::NonconformingAndFdFaces&
               nonconforming_and_fd_faces) {
         // The faces with FD neighbors, of the elements of each mesh
@@ -237,10 +223,7 @@ Patch<OrderedListOfPrimitiveRecoverySchemes>::Patch(
           fd_neighbor_patches = std::move(union_of_patches);
         }
         return fd_neighbor_patches;
-      }};
-  // The faces on external boundaries and their boundary conditions
-  boundary_faces_ =
-      BoundaryFaces{exec, patch_elements_, external_boundary_conditions};
+      });
   use_hydro_speeds_.resize(patch_elements_.face_directions().size());
 }
 
@@ -298,15 +281,8 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::copy_element_variables(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
     const PrimitiveVariables& primitives) -> std::vector<ElementVariables> {
-  if (dt_variables_.number_of_elements() == 0) {
-    // Before the first time derivative, uninitialized as on the host
-    dt_variables_ = PatchVariables<subcell::dt_tags_on_device>{
-        exec, number_of_grid_points(), number_of_batch_elements()};
-  }
-  auto& host_evolved =
-      host_evolved_variables_.enqueue_copy(exec, evolved_variables);
+  auto [host_evolved, host_dt] = enqueue_host_copies(exec, evolved_variables);
   auto& host_primitives = host_primitives_.enqueue_copy(exec, primitives);
-  auto& host_dt = host_dt_variables_.enqueue_copy(exec, dt_variables_);
   exec.fence("grmhd::GhValenciaDivClean::dg_patch::Patch::element_variables");
   return evolution::dg::dg_patch::element_variables_from_batches<
       ElementVariables>(patch_elements_, host_evolved, host_primitives,
@@ -329,10 +305,8 @@ bool Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_output(
     const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
     const TimeStepper& time_stepper, const double time) {
   // As `fd_patch::Patch::dense_output`
-  if (dense_evolved_variables_.number_of_elements() == 0) {
+  if (dense_primitives_.number_of_elements() == 0) {
     const size_t number_of_elements = number_of_batch_elements();
-    dense_evolved_variables_ =
-        EvolvedVariables{exec, number_of_grid_points(), number_of_elements};
     dense_primitives_ =
         PrimitiveVariables{exec, number_of_grid_points(), number_of_elements};
     dense_fixing_metric_ = PatchVariables<subcell::fixing_metric_tags>{
@@ -340,16 +314,8 @@ bool Patch<OrderedListOfPrimitiveRecoverySchemes>::dense_output(
     dense_statuses_ = typename ValenciaDivClean::patches::FixingAndRecovery<
         OrderedListOfPrimitiveRecoverySchemes>::Statuses{exec};
   }
-  if (not TimeSteppers::dense_update_u_on_device(
-          exec, make_not_null(&dense_evolved_variables_), history, time_stepper,
-          time)) {
+  if (not dense_update(exec, history, time_stepper, time)) {
     return false;
-  }
-  if (faces_.has_lts_faces()) {
-    // As `evolution::dg::ApplyLtsDenseBoundaryCorrections`
-    faces_.add_lts_dense_output(exec, patch_elements_,
-                                dense_evolved_variables_.view(),
-                                lts_time_stepper(time_stepper), time);
   }
   deep_copy(exec, make_not_null(&dense_primitives_), primitives);
   dense_statuses_.reset(exec);
@@ -395,8 +361,8 @@ auto Patch<OrderedListOfPrimitiveRecoverySchemes>::observable_sources(
       exec, patch_elements_,
       dense_output ? dense_evolved_variables_ : evolved_variables,
       dense_output ? dense_primitives_ : primitives,
-      dense_output ? dense_fixing_metric_ : fixing_metric_, damping_functions_,
-      gauge_, time, functions_of_time);
+      dense_output ? dense_fixing_metric_ : fixing_metric_,
+      damping_functions_.functions(), gauge_, time, functions_of_time);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -413,67 +379,33 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
   stage.emplace("GhValenciaDivClean::dg_patch::geometry");
   const double time = time_step_id.substep_time();
-  patch_elements_.update_geometry(exec, time, functions_of_time);
-  std::array<ConstraintDamping::GaussianSum<3>, 3> gaussian_sums{};
-  for (size_t i = 0; i < 3; ++i) {
-    gsl::at(gaussian_sums, i) = gsl::at(damping_functions_, i)
-                                    ->as_gaussian_sum(time, functions_of_time);
-  }
-  gaussian_sums_.set(exec, gaussian_sums);
+  const VolumeGeometry geometry =
+      update_geometry(exec, time, functions_of_time);
+  damping_functions_.update(exec, time, functions_of_time);
 
   // The volume terms
   stage.emplace("GhValenciaDivClean::dg_patch::volume_terms");
   const auto& meshes = patch_elements_.meshes();
   const auto& face_directions = patch_elements_.face_directions();
-  using inverse_jacobian_tag =
-      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>;
-  using geometry_tags = ::domain::inertial_geometry_tags<3, true>;
-  constexpr size_t first_inverse_jacobian_component =
-      tmpl::front<geometry_tags>::type::size();
-  static_assert(
-      std::is_same_v<tmpl::at_c<geometry_tags, 1>, inverse_jacobian_tag>);
-  // With several meshes, the geometry of all grid points (see
-  // `evolution::dg::dg_patch::PatchMeshes`)
-  const bool several_meshes = meshes.has_several_meshes();
-  const auto& inertial = several_meshes ? patch_elements_.inertial_of_all()
-                                        : patch_elements_.geometry().inertial();
-  const auto& logical_to_grid =
-      several_meshes ? patch_elements_.logical_to_grid_of_all()
-                     : patch_elements_.geometry().logical_to_grid();
-  const VolumeTermsOnDevice::InverseJacobianView inverse_jacobian =
-      Kokkos::subview(inertial.view(), Kokkos::ALL(),
-                      Kokkos::make_pair(first_inverse_jacobian_component,
-                                        first_inverse_jacobian_component + 9),
-                      Kokkos::ALL());
-  std::optional<VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::MeshVelocity>>
-      mesh_velocity{};
   std::optional<
       VolumeTermsOnDevice::Batch<VolumeTermsOnDevice::DivMeshVelocity>>
       div_mesh_velocity{};
   if (patch_elements_.mesh_is_moving()) {
     // With several meshes as one grid point per element, as the steps at each
-    // grid point and the packaging read them
-    mesh_velocity =
-        get<::Tags::PatchView<::domain::Tags::MeshVelocityTensor<3>>>(
-            meshes.points_as_elements(inertial));
+    // grid point read them
     div_mesh_velocity =
         get<::Tags::PatchView<evolution::dg::dg_patch::Tags::DivMeshVelocity>>(
             meshes.points_as_elements(
-                several_meshes
+                meshes.has_several_meshes()
                     ? patch_elements_.div_mesh_velocity_of_all()
                     : patch_elements_.geometry().div_mesh_velocity()));
   }
-  // The coordinates as the steps at each grid point read them (with several
-  // meshes as one grid point per element)
-  volume_terms_.apply(
-      exec, make_not_null(&volume_dt_), evolved_variables, primitives,
-      inverse_jacobian,
-      get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Grid>>>(
-          meshes.points_as_elements(logical_to_grid)),
-      get<::Tags::PatchView<::domain::Tags::Coordinates<3, Frame::Inertial>>>(
-          meshes.points_as_elements(inertial)),
-      mesh_velocity, div_mesh_velocity, gaussian_sums_.device_array(),
-      constraint_damping_parameter_, atmosphere_density_);
+  volume_terms_.apply(exec, make_not_null(&volume_dt_), evolved_variables,
+                      primitives, geometry.inverse_jacobian,
+                      geometry.grid_coordinates, geometry.inertial_coordinates,
+                      geometry.mesh_velocity, div_mesh_velocity,
+                      damping_functions_.device_array(),
+                      constraint_damping_parameter_, atmosphere_density_);
 
   // The packaged data on the faces
   stage.emplace("GhValenciaDivClean::dg_patch::package_faces");
@@ -484,7 +416,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
         exec, make_not_null(&packaged_data[face]),
         make_not_null(&normals[face]), make_not_null(&use_hydro_speeds_[face]),
         meshes, face_directions[face], evolved_variables, primitives,
-        volume_terms_, inverse_jacobian, mesh_velocity,
+        volume_terms_, geometry.inverse_jacobian, geometry.mesh_velocity,
         boundary_correction_->valencia_correction(),
         fixing_.equation_of_state());
   }
@@ -492,10 +424,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // conditions, which the host applies after the wait below
   if (not boundary_faces_.empty()) {
     gather_boundary_inputs(exec, boundary_faces_, evolved_variables, primitives,
-                           volume_terms_, volume_dt_,
-                           patch_elements_.has_several_meshes()
-                               ? patch_elements_.inertial_of_all()
-                               : patch_elements_.geometry().inertial());
+                           volume_terms_, volume_dt_, *geometry.inertial);
   }
   // The faces that other patches read in device memory (complete after the
   // wait below, before the notices are sent)
@@ -524,32 +453,7 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // substep are reported before its state is sent
   stage.emplace("GhValenciaDivClean::dg_patch::wait_for_device");
   check_last_step(exec);
-  faces_.device_waited();
-  if (not boundary_faces_.empty()) {
-    // The host reads the data of the faces on external boundaries
-    exec.fence("GhValenciaDivClean::dg_patch::host_read_faces");
-  }
-  if (not faces_.device_neighbor_patches().empty()) {
-    // The neighbors read the outbox once notified, and they notify this patch
-    // of the next substep only after their reads of the last outbox completed
-    // (`DeviceFaceExchange`). `check_last_step()` already waited, so this
-    // costs nothing, but the exchange doesn't depend on how it waits.
-    exec.fence("GhValenciaDivClean::dg_patch::face_exchange");
-  }
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-bool Patch<OrderedListOfPrimitiveRecoverySchemes>::received_all(
-    const evolution::patches::Tags::DeviceDataInbox::messages_type&
-        device_messages) const {
-  return faces_.received_all(device_messages);
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-void Patch<OrderedListOfPrimitiveRecoverySchemes>::receive(
-    const Kokkos::DefaultExecutionSpace& /*exec*/,
-    evolution::patches::Tags::DeviceDataInbox::messages_type device_messages) {
-  faces_.receive(std::move(device_messages));
+  finish_sending(exec);
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -565,11 +469,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
   // The failures of this substep are recorded on the device and reported by
   // `check_last_step()`
   fixing_.reset_statuses(exec);
-  const auto record = history->insert(exec, time_step_id, true);
-  dt_variables_ = TimeSteppers::derivative_batch<subcell::dt_tags_on_device>(
-      record, *evolved_variables);
-  auto& dt_variables = dt_variables_;
-  deep_copy(exec, make_not_null(&dt_variables), volume_dt_);
+  const auto record =
+      begin_time_derivative(exec, *evolved_variables, history, time_step_id);
 
   std::optional<Kokkos::Profiling::ScopedRegion> stage{};
   if (not fd_neighbor_faces_.empty()) {
@@ -582,12 +483,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
                        fixing_.equation_of_state());
     }
   }
+  stage.reset();
 
-  // The boundary corrections of the faces with neighbors, filtered, and then
-  // (below) those of the faces on external boundaries and the lifting of all
-  // corrections. The host applies the boundary conditions while the device
-  // computes the former.
-  stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms");
+  // The boundary corrections, with those of the faces with FD neighbors from
+  // the reconstructed data
   typename Faces::Hooks hooks{};
   if (not fd_neighbor_faces_.empty()) {
     hooks.fd_exterior = [this, &exec](const size_t face,
@@ -597,90 +496,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::compute_time_derivative(
       }
     };
   }
-  if (not boundary_faces_.empty()) {
-    hooks.zero_external_corrections =
-        [this, &exec](const size_t face,
-                      const typename Faces::View& corrections) {
-          boundary_faces_.zero_corrections(exec, corrections, face);
-        };
-  }
-  faces_.compute_corrections(exec, patch_elements_, hooks);
-  // The boundary conditions on external boundaries, from the data of the last
-  // `prepare_send()`, into pinned memory that the device reads below. The
-  // device's reads of the last substep are done, since `prepare_send()`
-  // waited for the device, and the work enqueued above doesn't touch that
-  // memory.
-  if (not boundary_faces_.empty()) {
-    stage.emplace("GhValenciaDivClean::dg_patch::boundary_conditions");
-    boundary_faces_.apply(*boundary_correction_,
-                          {.equation_of_state = &fixing_.equation_of_state(),
-                           .gauge_gathered = volume_terms_.gauge().has_value()},
-                          time_step_id.substep_time(),
-                          patch_elements_.mesh_is_moving());
-  }
-  stage.emplace("GhValenciaDivClean::dg_patch::boundary_terms_and_lift");
-  const auto& meshes = patch_elements_.meshes();
-  const auto& face_directions = patch_elements_.face_directions();
-  for (size_t face = 0; face < face_directions.size(); ++face) {
-    // The faces on external boundaries, whose corrections aren't filtered, as
-    // on the host
-    if (boundary_faces_.has_ghost_faces(face)) {
-      const auto& boundary_in_direction =
-          patch_elements_.boundary_faces_in_direction(face);
-      evolution::dg::dg_patch::scatter_elements(
-          exec, faces_.exterior_data()[face].view(),
-          boundary_faces_.exterior(face).view(), boundary_in_direction.slots);
-      boundary_terms_on_device(
-          exec, make_not_null(&faces_.corrections()[face]),
-          faces_.packaged_data()[face], faces_.exterior_data()[face],
-          boundary_faces_.mask(face),
-          meshes.has_several_meshes()
-              ? Kokkos::View<
-                    const size_t*>{meshes.device_tables().face_points
-                                       [face_directions[face].dimension()]}
-              : Kokkos::View<const size_t*>{});
-    }
-    faces_.lift(exec, patch_elements_, face, dt_variables.view());
-  }
-  // The corrections of the boundary conditions at the points of the faces on
-  // external boundaries
-  if (not boundary_faces_.empty()) {
-    boundary_faces_.add_dt_corrections(exec, dt_variables.view());
-  }
-  TimeSteppers::record_value_on_device(exec, record, *evolved_variables);
-  // The data of the faces with neighbors of other equal-rate regions, as an
-  // element records its mortar data with `LtsMode::Conservative`
-  faces_.record_lts(exec, time_step_id, history->integration_order());
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-const LtsTimeStepper&
-Patch<OrderedListOfPrimitiveRecoverySchemes>::lts_time_stepper(
-    const TimeStepper& time_stepper) {
-  const auto* const lts_time_stepper =
-      dynamic_cast<const LtsTimeStepper*>(&time_stepper);
-  if (lts_time_stepper == nullptr) {
-    ERROR("Local time stepping needs an LtsTimeStepper.");
-  }
-  return *lts_time_stepper;
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-bool Patch<OrderedListOfPrimitiveRecoverySchemes>::receive_lts(
-    const Kokkos::DefaultExecutionSpace& exec,
-    const gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
-    const gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
-        remote_inbox,
-    const TimeStepper& time_stepper, const TimeStepId& time_step_id,
-    const TimeStepId& next_time_step_id) {
-  if (not faces_.has_lts_faces()) {
-    return true;
-  }
-  const Kokkos::Profiling::ScopedRegion region{
-      "GhValenciaDivClean::dg_patch::Patch::receive_lts"};
-  return faces_.receive_lts(exec, inbox, remote_inbox,
-                            lts_time_stepper(time_stepper), time_step_id,
-                            next_time_step_id);
+  finish_time_derivative(exec, *evolved_variables, history, record,
+                         time_step_id, std::move(hooks), *boundary_correction_,
+                         {.equation_of_state = &fixing_.equation_of_state(),
+                          .gauge_gathered = volume_terms_.gauge().has_value()});
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
@@ -691,27 +510,10 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::update_variables(
     const gsl::not_null<TimeSteppers::DeviceHistory<>*> history,
     const TimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id, const TimeDelta& time_step) {
-  std::optional<Kokkos::Profiling::ScopedRegion> region{};
-  region.emplace("GhValenciaDivClean::dg_patch::Patch::update_u");
-  TimeSteppers::update_u_on_device(
-      exec, evolved_variables, make_not_null(&stepper_errors_), history,
-      time_stepper, time_step_id, next_time_step_id, time_step,
-      stepper_tolerances_.estimates != StepperErrorTolerances::Estimates::None,
-      stepper_tolerances_);
-  if (faces_.has_lts_faces()) {
-    // As `evolution::dg::Actions::ApplyLtsBoundaryCorrections` after the
-    // update (not on steps that the self start discards), and
-    // `CleanMortarHistory`
-    region.emplace("GhValenciaDivClean::dg_patch::Patch::lts_corrections");
-    faces_.add_lts_corrections(exec, patch_elements_, evolved_variables->view(),
-                               lts_time_stepper(time_stepper), time_step_id,
-                               next_time_step_id, time_step);
-  }
-  // As `dg::Actions::SpectralFilter` after the update
-  region.emplace("GhValenciaDivClean::dg_patch::filter");
-  faces_.filter_volume(exec, patch_elements_, evolved_variables->view(),
-                       next_time_step_id.substep() == 0);
-  region.emplace("GhValenciaDivClean::dg_patch::fix_and_recover");
+  update_u_and_filter(exec, evolved_variables, history, time_stepper,
+                      time_step_id, next_time_step_id, time_step);
+  const Kokkos::Profiling::ScopedRegion region{
+      "GhValenciaDivClean::dg_patch::fix_and_recover"};
 
   // As `TciAndRollback` for elements that can't use FD (its DG-only
   // mutators), with the metric of the updated spacetime
@@ -766,16 +568,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::check_last_step(
 }
 
 template <typename OrderedListOfPrimitiveRecoverySchemes>
-TimeSteppers::DeviceHistory<>
-Patch<OrderedListOfPrimitiveRecoverySchemes>::initial_history(
-    const TimeStepper& time_stepper) const {
-  return patch_elements_.initial_history(
-      time_stepper, TimeSteppers::history_values_of_batches<
-                        typename EvolvedVariables::tags_list>(
-                        number_of_grid_points(), number_of_batch_elements()));
-}
-
-template <typename OrderedListOfPrimitiveRecoverySchemes>
 void Patch<OrderedListOfPrimitiveRecoverySchemes>::save_initial_values(
     const Kokkos::DefaultExecutionSpace& exec,
     const EvolvedVariables& evolved_variables,
@@ -796,12 +588,6 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::discard_initial_values() {
   initial_values_.discard();
 }
 
-template <typename OrderedListOfPrimitiveRecoverySchemes>
-void Patch<OrderedListOfPrimitiveRecoverySchemes>::pup(PUP::er& p) {
-  p | faces_;
-  p | stepper_errors_;
-}
-
 template class Patch<
     tmpl::list<ValenciaDivClean::PrimitiveRecoverySchemes::KastaunEtAl,
                ValenciaDivClean::PrimitiveRecoverySchemes::NewmanHamlin,
@@ -811,4 +597,8 @@ template class Patch<
 template class evolution::dg::dg_patch::DgPatchFaces<
     grmhd::GhValenciaDivClean::packaged_data_tags,
     grmhd::GhValenciaDivClean::subcell::evolved_tags_on_device>;
+template class evolution::dg::dg_patch::DgPatchCore<
+    grmhd::GhValenciaDivClean::packaged_data_tags,
+    grmhd::GhValenciaDivClean::subcell::evolved_tags_on_device,
+    grmhd::GhValenciaDivClean::dg_patch::BoundaryFacesPolicy>;
 #endif  // SPECTRE_KOKKOS

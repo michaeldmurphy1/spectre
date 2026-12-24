@@ -11,6 +11,8 @@ spectre_target_headers(
   HEADERS
   BoundaryFacesKokkos.hpp
   BoundaryFacesKokkos.tpp
+  DgPatchCoreKokkos.hpp
+  DgPatchCoreKokkos.tpp
   DgPatchElementsKokkos.hpp
   DgPatchFacesKokkos.hpp
   DgPatchFacesKokkos.tpp

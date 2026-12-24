@@ -194,6 +194,10 @@ class DgPatchFaces {
     return nonconforming_and_fd_faces_;
   }
 
+  /// The boundary terms of the system (e.g. for the faces on external
+  /// boundaries with ghost conditions, see `BoundaryFaces`)
+  const BoundaryTerms& boundary_terms() const { return boundary_terms_; }
+
   /*!
    * \brief Write the packaged data of the faces of a substep into the
    * outboxes of the patch for the neighbors (projected onto the mortars of

@@ -19,6 +19,7 @@
 #include "Domain/ElementMap.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
 #include "Domain/Structure/DirectionMap.hpp"
+#include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchCoreKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchElementsKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/DgPatchFacesKokkos.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgPatch/ElementBox.hpp"
@@ -28,6 +29,7 @@
 #include "Evolution/Patches/TagsKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/BoundaryTermsKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/DgPatch/BoundaryFacesKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/DgPatch/DampingFunctionsKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/GaugeSourceFunctions/GaugeOnDeviceKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservablesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/ObservationSourcesKokkos.hpp"
@@ -101,9 +103,9 @@ using element_variables_tags =
  * 4. `update_variables()`: update the evolved variables and apply the
  *    spectral filters.
  *
- * The faces, their exchange with other patches, the boundary corrections of
- * local time stepping and the filters are those of
- * `evolution::dg::dg_patch::DgPatchFaces`. Supported are the harmonic and
+ * The elements, the faces, their exchange with other patches, the boundary
+ * conditions, local time stepping and the filters are those of
+ * `evolution::dg::dg_patch::DgPatchCore`. Supported are the harmonic and
  * damped harmonic gauges (see `gh::gauges::gauge_on_device()`), damping
  * functions that are sums of Gaussians, the `UpwindPenalty` boundary
  * correction, grid to inertial maps with a device version, and the boundary
@@ -111,7 +113,12 @@ using element_variables_tags =
  * which the host applies (see `evolution::dg::dg_patch::BoundaryFaces`).
  * Anything else is an error.
  */
-class Patch {
+class Patch
+    : public evolution::dg::dg_patch::DgPatchCore<
+          packaged_data_tags, evolved_tags_on_device, BoundaryFacesPolicy> {
+  using Core = evolution::dg::dg_patch::DgPatchCore<
+      packaged_data_tags, evolved_tags_on_device, BoundaryFacesPolicy>;
+
  public:
   /// @{
   /// The state of the elements, in the DataBox of the patch: the evolved
@@ -169,11 +176,6 @@ class Patch {
             3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>&
             external_boundary_conditions);
 
-  /// The elements of the patch
-  const evolution::dg::dg_patch::DgPatchElements& patch_elements() const {
-    return patch_elements_;
-  }
-
   /// The initial state of the elements from their `initial_data` on the
   /// host, on the DG grid, in slot order
   tuples::tagged_tuple_from_typelist<state_tags> initial_state(
@@ -196,64 +198,6 @@ class Patch {
                     const domain::FunctionsOfTimeMap& functions_of_time);
 
   /// @{
-  /// Whether the `device_messages` hold the notices of all patches that
-  /// exchange data with the patch in device memory, and store them
-  bool received_all(
-      const evolution::patches::Tags::DeviceDataInbox::messages_type&
-          device_messages) const {
-    return faces_.received_all(device_messages);
-  }
-  void receive(const Kokkos::DefaultExecutionSpace& /*exec*/,
-               evolution::patches::Tags::DeviceDataInbox::messages_type
-                   device_messages) {
-    faces_.receive(std::move(device_messages));
-  }
-  /// @}
-
-  /// @{
-  /// The patches that read the data of faces with this patch's elements from
-  /// device memory, in increasing order, and the buffer that the last
-  /// `prepare_send()` wrote
-  const std::vector<size_t>& device_neighbor_patches() const {
-    return faces_.device_neighbor_patches();
-  }
-  size_t device_data_buffer() const { return faces_.device_data_buffer(); }
-  /// @}
-
-  /// @{
-  /// With local time stepping, the neighbor patches with other equal-rate
-  /// regions in the process, the substep of the outboxes that the last
-  /// `prepare_send()` wrote, and the data of that substep for the remote ones
-  /// (see `evolution::dg::dg_patch::LtsFaces`)
-  std::vector<size_t> lts_neighbor_patches() const {
-    return faces_.lts_neighbor_patches();
-  }
-  size_t lts_buffer() const { return faces_.lts_buffer(); }
-  std::vector<std::pair<size_t, evolution::patches::RemoteData>>
-  lts_remote_data() {
-    return faces_.lts_remote_data();
-  }
-  /// @}
-
-  /// Read the data of the neighbor patches with other equal-rate regions that
-  /// the substep to `next_time_step_id` needs (see
-  /// `evolution::dg::dg_patch::LtsFaces::receive()`). Returns whether all of
-  /// it was there.
-  bool receive_lts(
-      const Kokkos::DefaultExecutionSpace& exec,
-      gsl::not_null<evolution::patches::Tags::LtsDataInbox::type*> inbox,
-      gsl::not_null<evolution::patches::Tags::LtsRemoteDataInbox::type*>
-          remote_inbox,
-      const TimeStepper& time_stepper, const TimeStepId& time_step_id,
-      const TimeStepId& next_time_step_id);
-
-  /// The data of the outboxes of the last `prepare_send()` for the remote
-  /// patches that read them (see `evolution::patches::RemoteOutboxes`)
-  std::vector<std::pair<size_t, evolution::patches::RemoteData>> remote_data() {
-    return faces_.remote_data();
-  }
-
-  /// @{
   /// Take the substep `time_step_id` in two parts (see the class
   /// documentation). Must be called after `prepare_send()` and `receive()` of
   /// the substep.
@@ -271,12 +215,6 @@ class Patch {
                         const TimeStepId& next_time_step_id,
                         const TimeDelta& time_step);
   /// @}
-
-  /// The number of grid points of the variables of all elements for events
-  /// (those of `element_variables_without_values()`): the DG grid points
-  size_t element_variables_points() const {
-    return patch_elements_.meshes().number_of_points();
-  }
 
   /// @{
   /// The variables of each element for events: without values (with the right
@@ -298,12 +236,6 @@ class Patch {
       const Kokkos::DefaultExecutionSpace& exec,
       const EvolvedVariables& evolved_variables, double time);
   /// @}
-
-  /// Nothing to prepare: the DataBoxes of the elements compute their geometry
-  /// with the compute tags of an element
-  void prepare_element_boxes(
-      const Kokkos::DefaultExecutionSpace& /*exec*/, double /*time*/,
-      const domain::FunctionsOfTimeMap& /*functions_of_time*/) const {}
 
   /// Call `function` with the DataBox of the element in `slot` for events
   /// (see `evolution::dg::dg_patch::make_element_box`), at the `time` of the
@@ -340,11 +272,6 @@ class Patch {
   /// Waits for `exec`. (The GH evolution has no failures to report.)
   static void check_last_step(const Kokkos::DefaultExecutionSpace& exec);
 
-  /// The time stepper history of the elements, empty and at the starting
-  /// order of the `time_stepper`
-  TimeSteppers::DeviceHistory<> initial_history(
-      const TimeStepper& time_stepper) const;
-
   /// @{
   /// Save and restore the state, e.g. in the self start
   void save_initial_values(const Kokkos::DefaultExecutionSpace& exec,
@@ -355,92 +282,28 @@ class Patch {
   void discard_initial_values();
   /// @}
 
-  /// The tolerances of the error estimates of the time stepper that the step
-  /// choosers need (see `::Tags::StepperErrorTolerances`): with estimates,
-  /// `update_variables()` estimates the error of each step, as `UpdateU` does
-  /// for an element, and `stepper_errors()` are the estimates
-  void set_stepper_error_tolerances(const StepperErrorTolerances& tolerances) {
-    stepper_tolerances_ = tolerances;
-  }
-  /// The error estimates of the time stepper of the last two steps with
-  /// estimates (see `::Tags::StepperErrors`), the largest of the elements of
-  /// the patch, which step together
-  const std::array<std::optional<StepperErrorEstimate>, 2>& stepper_errors()
-      const {
-    static const std::array<std::optional<StepperErrorEstimate>, 2> none{};
-    return stepper_errors_.empty() ? none : stepper_errors_.front();
-  }
-
-  /// Serializes only the histories of the faces with neighbors of other
-  /// equal-rate regions and the `stepper_errors()`: the patch otherwise holds
-  /// operations and scratch data, which are rebuilt after a restart. The
-  /// patch rebuilt after a restart takes them over with `restore()`.
-  // NOLINTNEXTLINE(google-runtime-references)
-  void pup(PUP::er& p);
-
   /// Take over the state that the deserialized `checkpointed` patch (of the
   /// same elements) kept (see `pup()`), after a restart
-  void restore(Patch checkpointed) {
-    faces_.restore(std::move(checkpointed.faces_));
-    stepper_errors_ = std::move(checkpointed.stepper_errors_);
-  }
+  void restore(Patch checkpointed) { Core::restore(std::move(checkpointed)); }
 
  private:
-  using Faces = evolution::dg::dg_patch::DgPatchFaces<packaged_data_tags,
-                                                      evolved_tags_on_device>;
-
   // The variables of the elements and the last time derivative, copied to
   // the host on `exec`, which is fenced
   std::vector<ElementVariables> copy_element_variables(
       const Kokkos::DefaultExecutionSpace& exec,
       const EvolvedVariables& evolved_variables);
-  // The shape of the patch's batches of volume data (see
-  // `evolution::dg::dg_patch::PatchMeshes`)
-  size_t number_of_grid_points() const {
-    return patch_elements_.meshes().buffer_points();
-  }
-  size_t number_of_batch_elements() const {
-    return patch_elements_.meshes().buffer_elements();
-  }
-  // The time stepper as an `LtsTimeStepper` (an ERROR if it isn't one)
-  static const LtsTimeStepper& lts_time_stepper(
-      const TimeStepper& time_stepper);
-
-  evolution::dg::dg_patch::DgPatchElements patch_elements_{};
-  // The faces of the elements and their boundary corrections
-  Faces faces_{};
-  // The faces on external boundaries and their boundary conditions
-  BoundaryFaces boundary_faces_{};
 
   // Configuration
   std::optional<gauges::DampedHarmonicOnDevice> gauge_{};
-  std::array<
-      std::unique_ptr<ConstraintDamping::DampingFunction<3, Frame::Grid>>, 3>
-      damping_functions_{};
-  DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
-      gaussian_sums_{"GH DG patch damping functions"};
+  DampingFunctions damping_functions_{};
 
   // Scratch data
   VolumeTermsOnDevice volume_terms_{};
-  // The volume terms of the substep, computed before sending
-  PatchVariables<dt_tags_on_device> volume_dt_{};
-  // The time derivative in the latest record of the history, for the element
-  // boxes
-  PatchVariables<dt_tags_on_device> dt_variables_{};
-  // The dense output, allocated at the first dense output
-  EvolvedVariables dense_evolved_variables_{};
   // The spatial metric of the observations
   PatchVariables<patches::spatial_metric_tags> spatial_metric_{};
   // The observations on the device
   patches::ObservationSources<evolved_tags_on_device> observations_{};
-  // The variables of the elements copied to the host for the element boxes
-  evolution::patches::HostCopy<typename System::variables_tag::tags_list>
-      host_evolved_variables_{};
-  evolution::patches::HostCopy<dt_tags_on_device> host_dt_variables_{};
   evolution::patches::SavedBatches<EvolvedVariables> initial_values_{};
-  StepperErrorTolerances stepper_tolerances_{};
-  std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
-      stepper_errors_{};
 };
 }  // namespace gh::dg_patch
 #endif  // SPECTRE_KOKKOS

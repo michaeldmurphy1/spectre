@@ -1,0 +1,568 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# The BBH pipeline's inspiral input (support/Pipelines/Bbh/Inspiral.yaml,
+# rendered from low-resolution numeric initial data) with all elements in GH
+# DG patches: global time stepping, the UpwindPenalty boundary correction,
+# spherical initial shape maps, excision boundaries well inside the horizons,
+# and without the events that patches don't run yet (common horizon,
+# constraint checks, BBH completion). With the initial data of the pipeline
+# (support/Pipelines/Bbh/InitialData.yaml, e.g. at L0P5 with a single Newton
+# step; set the FileGlob to its volume data), the patches agree with the host:
+# to roundoff in the initial data, and the roundoff differences grow steadily
+# to ~2e-13 of the largest values at slab 20 (the host is bitwise identical on
+# any number of cores), so the volume data of small components needs an
+# absolute tolerance of 1e-12.
+
+Executable: EvolveGhBinaryBlackHolePatches
+Testing:
+  Check: parse
+  Priority: Normal
+  RequiresKokkos: True
+
+HostComparison:
+  Executable: EvolveGhBinaryBlackHole
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+    BbhCompletionCriteria:
+      MinCommonHorizonSuccessesBeforeChecks: 8
+      MaxCommonHorizonSuccesses: 100
+      GaugeConstraintLinfThreshold: 1.0
+      ThreeIndexConstraintLinfThreshold: 1.0
+      CommonHorizonLMaxThreshold: 8
+      ConstraintCheckVerbose: false
+    ApparentHorizons:
+      ObservationAhC:
+        Criteria: null
+        InitialGuess:
+          InitialL: 33
+          InitialShape:
+            Sphere:
+              Radius: 10.0
+              Center:
+              - 0.0
+              - 0.0
+              - 0.0
+        FastFlow:
+          Flow: Fast
+          Alpha: 1.0
+          Beta: 0.5
+          AbsTol: 1e-12
+          TruncationTol: 1e-2
+          DivergenceTol: 1.2
+          DivergenceIter: 5
+          MaxIts: 100
+        Verbosity: Quiet
+        MaxComputeCoordsRetries: 3
+        BlocksForHorizonFind:
+        - ObjectAShell
+        - ObjectACube
+        - ObjectBShell
+        - ObjectBCube
+        - Envelope
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  - Subfile: ObservationAhA.dat
+  - Subfile: ObservationAhB.dat
+  - Subfile: ApparentHorizons/ObservationAhA_Centers.dat
+  - Subfile: ApparentHorizons/ObservationAhB_Centers.dat
+  - Subfile: ObservationAhA_Ylm.dat
+  - Subfile: ObservationAhB_Ylm.dat
+  - Subfile: ObservationExcisionBoundaryA_Ylm.dat
+  - Subfile: ObservationExcisionBoundaryB_Ylm.dat
+  Volume: true
+  AbsoluteTolerance: 1e-12
+  RelativeTolerance: 1e-10
+
+---
+
+InitialData:
+  NumericInitialData:
+    VolumeData:
+      FileGlob: "BbhVolume*.h5"
+      Subgroup: "VolumeData"
+      ObservationValue: Last
+      ObservationValueEpsilon: Auto
+      ElementsAreIdentical: False
+      ExtrapolateIntoExcisions: True
+      NumThreads: 1
+    Variables:
+      Lapse: Lapse
+      # Load a shift that is not corotating. See `docs/Examples/BbhInitialData`
+      # for details.
+      Shift: ShiftExcess
+      SpatialMetric: SpatialMetric
+      ExtrinsicCurvature: ExtrinsicCurvature
+
+DomainCreator:
+  BinaryCompactObject:
+    ObjectA:
+      InnerRadius: &ExcisionRadiusA 0.5
+      # Found that the max allowable value for the OuterRadius is 6.0. Higher
+      # values cause the constraints to blow up the cubes around each object.
+      OuterRadius: 4.0
+      XCoord: &XCoordA 5.0
+      Interior:
+        ExciseWithBoundaryCondition:
+          DemandOutgoingCharSpeeds:
+      ShellLogMapStrength: 1.0
+      CubeLogMapStrength: None
+    ObjectB:
+      InnerRadius: &ExcisionRadiusB 0.5
+      # Found that the max allowable value for the OuterRadius is 6.0. Higher
+      # values cause the constraints to blow up the cubes around each object.
+      OuterRadius: 4.0
+      XCoord: &XCoordB -5.0
+      Interior:
+        ExciseWithBoundaryCondition:
+          DemandOutgoingCharSpeeds:
+      ShellLogMapStrength: 1.0
+      CubeLogMapStrength: None
+    CenterOfMassOffset:
+      - &YOffset 0.0
+      - &ZOffset 0.0
+    Envelope:
+      Radius: 66.66666666666667
+      # Radial distribution is logarithmic to transition from grid point
+      # spacing around the excisions to the grid point spacing in the
+      # outer shell
+      RadialDistribution: Logarithmic
+    OuterShell:
+      UseSphericalHarmonics: false
+      Radius: 400.0
+      # Radial distribution is linear to resolve gravitational waves
+      RadialPartitioning: []
+      RadialDistribution: Linear
+      OpeningAngle: 120.0
+      BoundaryCondition:
+        ConstraintPreservingBjorhus:
+          Type: ConstraintPreservingPhysical
+          IncomingWaveProfile: None
+    UseEquiangularMap: True
+    # Found that a CubeScale of 1.2 worked well for equal mass non-spinning
+    # inspirals and allowed for more common horizon finds.
+    CubeScale: 1.2
+    # These values have been tested to be stable for full equal mass mergers
+    # with constraints ~10^-7 for L=1, P=10
+    InitialRefinement:
+      ObjectAShell:   [1, 1, 1]
+      ObjectACube:    [2, 2, 1]
+      ObjectBShell:   [1, 1, 1]
+      ObjectBCube:    [2, 2, 1]
+      Envelope:       [1, 1, 1]
+      OuterShell0:    [0, 0, 2]
+    InitialGridPoints:
+      ObjectAShell:   [8, 8, 6]
+      ObjectACube:    [5, 5, 4]
+      ObjectBShell:   [8, 8, 6]
+      ObjectBCube:    [5, 5, 4]
+      Envelope:       [8, 8, 10]
+      OuterShell0:    [8, 8, 9]
+    UseWorldtube: false
+    TimeDependentMaps:
+      InitialTime: &InitialTime 0.0
+      ExpansionMap:
+        InitialValues: [1.0, -1e-05, 0.0]
+        AsymptoticVelocityOuterBoundary: -1.0e-6
+        DecayTimescaleOuterBoundary: 50.0
+      RotationMap:
+        InitialAngularVelocity: [0.0, 0.0, 0.0316]
+      TranslationMap:
+        InitialValues: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+      SkewMap:
+        InitialValuesY: [0.0, 0.0, 0.0]
+        InitialValuesZ: [0.0, 0.0, 0.0]
+      ShapeMapA:
+        LMax: &ShapeLMax 10
+        CoefficientTruncationLimit: 1e-16
+        InitialValues: Spherical
+        SizeInitialValues: [0.0, 0.0, 0.0]
+        TransitionEndsAtCube: true
+      ShapeMapB:
+        LMax: *ShapeLMax
+        CoefficientTruncationLimit: 1e-16
+        InitialValues: Spherical
+        SizeInitialValues: [0.0, 0.0, 0.0]
+        TransitionEndsAtCube: true
+      GridCenters: None
+
+Evolution:
+  InitialTime: *InitialTime
+  InitialTimeStep: 0.002
+  MinimumTimeStep: 1e-7
+  # This is the smallest interval we'd need to observe time step/constraints. If
+  # you need it smaller you can edit it, but make sure to change the slab
+  # intervals in the EventsAndTriggersAtSlabs
+  InitialSlabSize: 0.002
+  LocalTimeStepping: Off
+  VariableOrderAlgorithm:
+    GoalOrder: 4
+  # Found that order 4 offers a significant speedup compared to order 5
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 4
+
+# Set gauge and constraint damping parameters.
+# The values here are chosen empirically based on values that proved
+# sucessful in SpEC evolutions of binary black holes.
+# Note: Gaussian width = W / sqrt(34.54), so exp(-W^2/w^2) = 1e-15 at x=W,
+# is used in the damped-harmonic gauge parameters.
+# In SpEC, GaugeItems.input set what spectre calls W and spec calls
+# SecondaryWeightRmax. See
+# EvolutionSystems/GeneralizedHarmonic/DampedHarmonicGaugeItems.cpp
+# line 463 in https://github.com/sxs-collaboration/spec for where the Gaussian
+# is actually computed in SpEC.
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      DampedHarmonic:
+        SpatialDecayWidth: 17.0152695482514 # From SpEC run: 100.0/sqrt(34.54)
+        Amplitudes: [1.0, 0.0, 1.0]         # From SpEC run: damped harmonic
+        Exponents: [2, 2, 2]                # From SpEC run
+    DampingFunctionGamma0: &ConstraintDampingTripleGaussian
+      TimeDependentTripleGaussian:
+        Constant: 0.01
+        Gaussian1:
+          Amplitude: 8.0
+          Width: 3.5
+          Center: [*XCoordA, *YOffset, *ZOffset]
+        Gaussian2:
+          Amplitude: 8.0
+          Width:  3.5
+          Center: [*XCoordB, *YOffset, *ZOffset]
+        Gaussian3:
+          Amplitude: 0.75
+          Width: 25.0
+          Center: [0.0, 0.0, 0.0]
+        MovementMethod: ExpansionFactor
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -0.999
+        Amplitude: 0.999
+        Width: 100.0
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2: *ConstraintDampingTripleGaussian
+
+SpatialDiscretization:
+  BoundaryCorrection:
+    UpwindPenalty:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    # Half power was determined to filter only the last term up to N = 19
+    # since we support up to 20 gridpoints.
+    Filtering:
+      - Hypercube:
+          HalfPower: 420
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: false
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+
+Observers:
+  VolumeFileName: "BbhVolume"
+  ReductionFileName: "BbhReductions"
+  SurfaceFileName: "BbhSurfaces"
+
+Cce:
+  BondiSachsOutputFilePrefix: "BondiSachs"
+
+PhaseChangeAndTriggers:
+
+EventsAndTriggersAtSlabs:
+  # Observe time step and cheap constraints every slab
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: True
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          TensorsToObserve:
+          - Name: Lapse
+            NormType: L2Norm
+            Components: Individual
+          - Name: PointwiseL2Norm(GaugeConstraint)
+            NormType: L2Norm
+            Components: Sum
+          - Name: PointwiseL2Norm(ThreeIndexConstraint)
+            NormType: L2Norm
+            Components: Sum
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+  # Observe apparent horizons often enough so they find the next horizon based
+  # on the previous initial guess. This is an issue with the AH finders not
+  # sharing initial guesses and needs to be fixed.
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 4
+          Offset: 0
+    Events:
+      - ObservationAhA
+      - ObservationAhB
+      - ObservationExcisionBoundaryA
+      - ObservationExcisionBoundaryB
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [20]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+  # Discard old data to reduce memory use
+  - Trigger: Always
+    Events:
+      - CleanFunctionsOfTime
+
+EventsAndTriggersAtSteps:
+
+EventsAndDenseTriggers:
+  # BondiSachs output needs to be often enough for CCE to run properly. An
+  # interval of 0.1 was found to work well in SpEC.
+  - Trigger:
+      Times:
+        EvenlySpaced:
+          Interval: 0.1
+          Offset: 0.0
+    Events:
+      - BondiSachsInterpolation
+
+Interpolator:
+  Verbosity: Silent
+
+ApparentHorizons:
+  LMax: 33
+  ObservationAhA: &AhA
+    Criteria:
+      - Residual:
+          MinResidual: 1.35335e-06
+          MaxResidual: 1.35335e-05
+          MinResolutionL: 6
+      - Shape:
+          MinTruncationError: 1.3533500000000001e-07
+          MaxTruncationError: 1.35335e-05
+          MaxPileUpModes: 4
+          MinResolutionL: 6
+    InitialGuess:
+      InitialL: &ObsLMax 10
+      InitialShape:
+        Sphere:
+          Radius: 1.18794015
+          Center: [*XCoordA, *YOffset, *ZOffset]
+    FastFlow: &DefaultFastFlow
+      Flow: Fast
+      Alpha: 1.0
+      Beta: 0.5
+      AbsTol: 1e-12
+      TruncationTol: 1e-2
+      DivergenceTol: 1.2
+      DivergenceIter: 5
+      MaxIts: 100
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind: ["ObjectAShell", "ObjectACube"]
+  ObservationAhB: &AhB
+    Criteria:
+      - Residual:
+          MinResidual: 1.35335e-06
+          MaxResidual: 1.35335e-05
+          MinResolutionL: 6
+      - Shape:
+          MinTruncationError: 1.3533500000000001e-07
+          MaxTruncationError: 1.35335e-05
+          MaxPileUpModes: 4
+          MinResolutionL: 6
+    InitialGuess:
+      InitialL: *ObsLMax
+      InitialShape:
+        Sphere:
+          Radius: 1.18794015
+          Center: [*XCoordB, *YOffset, *ZOffset]
+    FastFlow: *DefaultFastFlow
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind: ["ObjectBShell", "ObjectBCube"]
+  ControlSystemAhA: *AhA
+  ControlSystemAhB: *AhB
+  ControlSystemCharSpeedAhA: *AhA
+  ControlSystemCharSpeedAhB: *AhB
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 16
+    Radius: [100, 150, 200]
+    Center: [0, 0, 0]
+    AngularOrdering: Cce
+  ObservationExcisionBoundaryA: &ExBdryA
+    LMax: *ObsLMax
+    Center: [*XCoordA, *YOffset, *ZOffset]
+    Radius: *ExcisionRadiusA
+    AngularOrdering: "Strahlkorper"
+  ObservationExcisionBoundaryB: &ExBdryB
+    LMax: *ObsLMax
+    Center: [*XCoordB, *YOffset, *ZOffset]
+    Radius: *ExcisionRadiusB
+    AngularOrdering: "Strahlkorper"
+  ControlSystemCharSpeedExcisionA: *ExBdryA
+  ControlSystemCharSpeedExcisionB: *ExBdryB
+
+ControlSystems:
+  WriteDataToDisk: false
+  MeasurementsPerUpdate: 4
+  DelayUpdate: true
+  Verbosity: Silent
+  Expansion: &KinematicControlSystem
+    Averager: &KinematicAverager
+      AverageTimescaleFraction: &AvgTimescaleFrac 0.25
+      Average0thDeriv: false
+    Controller: &KinematicController
+      # Changed UpdateFraction from 0.03 to 0.3 to increase run speed
+      UpdateFraction: 0.3
+    TimescaleTuner: &KinematicTuner
+      InitialTimescales: 0.2
+      MinTimescale: &MinTimescale 0.01
+      MaxTimescale: &MaxTimescale 20.0
+      IncreaseThreshold: &IncreaseThreshold 2.5e-05
+      DecreaseThreshold: &DecreaseThreshold 0.0001
+      IncreaseFactor: &IncreaseFactor 1.01
+      DecreaseFactor: &DecreaseFactor 0.98
+    ControlError:
+  Rotation: *KinematicControlSystem
+  Translation: *KinematicControlSystem
+  Skew:
+    Averager: *KinematicAverager
+    Controller: *KinematicController
+    TimescaleTuner:
+      InitialTimescales: 10.025
+      MinTimescale: 0.05
+      MaxTimescale: *MaxTimescale
+      IncreaseThreshold: *IncreaseThreshold
+      DecreaseThreshold: *DecreaseThreshold
+      IncreaseFactor: *IncreaseFactor
+      DecreaseFactor: *DecreaseFactor
+    ControlError:
+  ShapeA:
+    Averager: &SizeShapeAverager
+      AverageTimescaleFraction: *AvgTimescaleFrac
+      Average0thDeriv: true
+    Controller: *KinematicController
+    TimescaleTuner:
+      InitialTimescales: 1.0
+      MinTimescale: *MinTimescale
+      MaxTimescale: *MaxTimescale
+      IncreaseThreshold: *IncreaseThreshold
+      DecreaseThreshold: *DecreaseThreshold
+      IncreaseFactor: *IncreaseFactor
+      DecreaseFactor: *DecreaseFactor
+    ControlError:
+  ShapeB:
+    Averager: *SizeShapeAverager
+    Controller: *KinematicController
+    TimescaleTuner:
+      InitialTimescales: 1.0
+      MinTimescale: *MinTimescale
+      MaxTimescale: *MaxTimescale
+      IncreaseThreshold: *IncreaseThreshold
+      DecreaseThreshold: *DecreaseThreshold
+      IncreaseFactor: *IncreaseFactor
+      DecreaseFactor: *DecreaseFactor
+    ControlError:
+  SizeA:
+    Averager: *SizeShapeAverager
+    Controller: &SizeController
+      UpdateFraction: 0.2
+    TimescaleTuner:
+      InitialTimescales: &SizeATimescale 0.020000000000000004
+      MinTimescale: &SizeMinTimescale 1.0e-4
+      MaxTimescale: 20
+      IncreaseThreshold: &SizeIncreaseThreshold 0.001
+      IncreaseFactor: *IncreaseFactor
+    ControlError:
+      MaxNumTimesForZeroCrossingPredictor: 4
+      SmoothAvgTimescaleFraction: 0.25
+      DeltaRDriftOutwardOptions: None
+      DeltaRDriftInwardOptions: None
+      InitialState: Initial
+      SmootherTuner:
+        InitialTimescales: *SizeATimescale
+        MinTimescale: *MinTimescale
+        MaxTimescale: *MaxTimescale
+        IncreaseThreshold: *IncreaseThreshold
+        DecreaseThreshold: *DecreaseThreshold
+        IncreaseFactor: *IncreaseFactor
+        DecreaseFactor: *DecreaseFactor
+  SizeB:
+    Averager: *SizeShapeAverager
+    Controller: *SizeController
+    TimescaleTuner:
+      InitialTimescales: &SizeBTimescale 0.020000000000000004
+      MinTimescale: *SizeMinTimescale
+      MaxTimescale: 20
+      IncreaseThreshold: *SizeIncreaseThreshold
+      IncreaseFactor: *IncreaseFactor
+    ControlError:
+      MaxNumTimesForZeroCrossingPredictor: 4
+      SmoothAvgTimescaleFraction: 0.25
+      DeltaRDriftOutwardOptions: None
+      DeltaRDriftInwardOptions: None
+      InitialState: Initial
+      SmootherTuner:
+        InitialTimescales: *SizeBTimescale
+        MinTimescale: *MinTimescale
+        MaxTimescale: *MaxTimescale
+        IncreaseThreshold: *IncreaseThreshold
+        DecreaseThreshold: *DecreaseThreshold
+        IncreaseFactor: *IncreaseFactor
+        DecreaseFactor: *DecreaseFactor
+
+Patches:
+  MaxElementsPerDgPatch: Auto
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+  Singletons: Auto

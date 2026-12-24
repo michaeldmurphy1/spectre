@@ -3,13 +3,16 @@
 
 // The evaluation of the observable tensors of patches on the device (see
 // `evolution::patches::device_compute`), instantiated for the events of
-// `EvolveGhNoBlackHolePatches` or (with `SINGLE_BLACK_HOLE`)
-// `EvolveGhSingleBlackHolePatches`. It is in its own file so that the kernels
-// of all observable tensors don't add to the compilation of the executable's
-// main file.
+// `EvolveGhNoBlackHolePatches`, or `EvolveGhSingleBlackHolePatches` (with
+// `SINGLE_BLACK_HOLE`) or `EvolveGhBinaryBlackHolePatches` (with
+// `BINARY_BLACK_HOLE`). It is in its own file so that the kernels of all
+// observable tensors don't add to the compilation of the executable's main
+// file.
 
 #if defined(SINGLE_BLACK_HOLE) and SINGLE_BLACK_HOLE
 #include "Evolution/Executables/GeneralizedHarmonic/EvolveGhSingleBlackHolePatches.hpp"
+#elif defined(BINARY_BLACK_HOLE) and BINARY_BLACK_HOLE
+#include "Evolution/Executables/GeneralizedHarmonic/EvolveGhBinaryBlackHolePatches.hpp"
 #else
 #include "Evolution/Executables/GeneralizedHarmonic/EvolveGhNoBlackHolePatches.hpp"
 #endif

@@ -348,6 +348,7 @@ def compare_with_host(
     patch_exec,
     patch_launcher=(),
     patch_args=(),
+    host_args=(),
 ):
     bin_directory = os.path.abspath(bin_directory)
     with open(input_file) as open_input_file:
@@ -382,6 +383,7 @@ def compare_with_host(
             os.path.join(bin_directory, host_comparison["Executable"]),
             "--input-file",
             host_input,
+            *host_args,
         ],
         host_directory,
     )
@@ -467,6 +469,11 @@ if __name__ == "__main__":
         default="",
         help="Arguments of the executable with patches, e.g. '+ppn 2'",
     )
+    parser.add_argument(
+        "--host-args",
+        default="",
+        help="Arguments of the host executable, e.g. '+p 4'",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     compare_with_host(
@@ -476,4 +483,5 @@ if __name__ == "__main__":
         args.executable,
         shlex.split(args.patch_launcher),
         shlex.split(args.patch_args),
+        shlex.split(args.host_args),
     )

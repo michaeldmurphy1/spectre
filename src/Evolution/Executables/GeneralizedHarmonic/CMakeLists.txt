@@ -139,4 +139,36 @@ if (SPECTRE_KOKKOS)
     Patches
     SubcellPatches
     )
+
+  # BBH with all elements on the device in DG patches
+  set(BBH_PATCHES_EXECUTABLE EvolveGhBinaryBlackHolePatches)
+  add_spectre_executable(
+    ${BBH_PATCHES_EXECUTABLE}
+    EXCLUDE_FROM_ALL
+    DeviceObservablesKokkos.cpp
+    EvolveGhBinaryBlackHolePatches.cpp
+    )
+  target_compile_definitions(
+    ${BBH_PATCHES_EXECUTABLE}
+    PRIVATE
+    BINARY_BLACK_HOLE=true
+    )
+  target_link_libraries(
+    ${BBH_PATCHES_EXECUTABLE}
+    PRIVATE
+    ${LIBS_TO_LINK}
+    ApparentHorizonFinder
+    ApparentHorizonFinderCriteria
+    Cce
+    ControlSystem
+    Deadlock
+    DgPatch
+    EvolutionTriggers
+    Patches
+    SubcellPatches
+    )
+  if (TARGET SpEC::Exporter)
+    target_compile_definitions(
+      ${BBH_PATCHES_EXECUTABLE} PRIVATE HAS_SPEC_EXPORTER)
+  endif()
 endif()

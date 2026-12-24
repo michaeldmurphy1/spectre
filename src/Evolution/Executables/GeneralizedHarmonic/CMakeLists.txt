@@ -112,4 +112,31 @@ if (SPECTRE_KOKKOS)
     Patches
     SubcellPatches
     )
+
+  # Single BH with all elements on the device in DG patches
+  set(SINGLE_BH_PATCHES_EXECUTABLE EvolveGhSingleBlackHolePatches)
+  add_spectre_executable(
+    ${SINGLE_BH_PATCHES_EXECUTABLE}
+    EXCLUDE_FROM_ALL
+    DeviceObservablesKokkos.cpp
+    EvolveGhSingleBlackHolePatches.cpp
+    )
+  target_compile_definitions(
+    ${SINGLE_BH_PATCHES_EXECUTABLE}
+    PRIVATE
+    SINGLE_BLACK_HOLE=true
+    )
+  target_link_libraries(
+    ${SINGLE_BH_PATCHES_EXECUTABLE}
+    PRIVATE
+    ${LIBS_TO_LINK}
+    ApparentHorizonFinder
+    ApparentHorizonFinderCriteria
+    Cce
+    ControlSystem
+    Deadlock
+    DgPatch
+    Patches
+    SubcellPatches
+    )
 endif()

@@ -1,0 +1,396 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# KerrSchildDgPatchesHorizon.yaml with the shape, size and translation
+# control systems on: their measurements (apparent horizon finds and the
+# interpolation to the excision boundary, at the times of dense triggers) run
+# on the elements of the patches, and they control the shape and translation
+# maps of the excision boundary. Their initial timescales are long enough that
+# the functions of time don't expire during the self start, in which they
+# aren't measured. The run is short: with the damped harmonic gauge (without
+# a roll-on), the horizon grows quickly, and the size control system moves the
+# excision boundary after it until its characteristic speeds become incoming
+# (at t ~ 0.08, on the host too).
+
+Executable: EvolveGhSingleBlackHolePatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 120
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhSingleBlackHole
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  - Subfile: ApparentHorizon.dat
+  - Subfile: ControlSystems/Size/Size.dat
+  - Subfile: ControlSystems/Size/Diagnostics.dat
+  - Subfile: ControlSystems/Translation/x.dat
+  - Subfile: ControlSystems/Translation/y.dat
+  - Subfile: ControlSystems/Translation/z.dat
+  - Subfile: ControlSystems/Shape/l2m0.dat
+  - Subfile: ControlSystems/Shape/l2m2.dat
+  - Subfile: ControlSystems/Shape/l4m0.dat
+  H5Files: [GhKerrSchildDgPatchesControlSystemsSurfaces.h5]
+  Volume: true
+  # The time derivatives of the control errors are differences of the
+  # measurements (horizon finds) over short times, which amplify the roundoff
+  # of the measurements (and the translation is roundoff around zero)
+  AbsoluteTolerance: 1e-13
+  RelativeTolerance: 1e-10
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+  Singletons: Auto
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  EqualRateRegions: None
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(KerrSchild):
+    Mass: 1.0
+    Spin: [0.0, 0.0, 0.3]
+    Center: &Center [0.0, 0.0, 0.0]
+    Velocity: [0.0, 0.0, 0.0]
+
+DomainCreator:
+  Sphere:
+    InnerRadius: &InnerRadius 1.5
+    OuterRadius: 20.0
+    Interior:
+      ExciseWithBoundaryCondition:
+        DemandOutgoingCharSpeeds:
+    InitialRefinement: [0, 0, 0]
+    InitialGridPoints: [5, 5, 5]
+    EquatorialCompression: None
+    WhichWedges: All
+    RadialPartitioning: [7.0]
+    RadialDistribution: [Logarithmic, Linear]
+    UseEquiangularMap: True
+    TimeDependentMaps:
+      InitialTime: 0.0
+      ShapeMap:
+        LMax: 8
+        InitialValues: Spherical
+        SizeInitialValues: [0.0, 0.0, 0.0]
+        CoefficientTruncationLimit: 1.0e-16
+      RotationMap: None
+      ExpansionMap: None
+      TranslationMap:
+        InitialValues: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+      TransitionRotScaleTrans: True
+      NumberOfRadialShellsWithShapeMap: Auto
+    OuterBoundaryCondition:
+      ConstraintPreservingBjorhus:
+        Type: ConstraintPreservingPhysical
+        IncomingWaveProfile: None
+
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      DampedHarmonic:
+        SpatialDecayWidth: 17.0152695482514
+        Amplitudes: [1.0, 0.0, 1.0]
+        Exponents: [2, 2, 2]
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 3.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -1.0
+        Amplitude: 0.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 1.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+
+SpatialDiscretization:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - Hypercube:
+          HalfPower: 8
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: false
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+  BoundaryCorrection:
+    UpwindPenalty:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: GaugeConstraint
+              NormType: L2Norm
+              Components: Individual
+            - Name: ThreeIndexConstraint
+              NormType: L2Norm
+              Components: Sum
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 2
+          Offset: 0
+    Events:
+      - ApparentHorizon
+      - ExcisionBoundary
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [6]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.055]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+
+Patches:
+  MaxElementsPerDgPatch: 4
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+Observers:
+  VolumeFileName: "GhKerrSchildDgPatchesControlSystemsVolume"
+  ReductionFileName: "GhKerrSchildDgPatchesControlSystemsReductions"
+  SurfaceFileName: "GhKerrSchildDgPatchesControlSystemsSurfaces"
+
+ApparentHorizons:
+  LMax: 10
+  ApparentHorizon: &Ah
+    Criteria:
+      - Residual:
+          MinResidual: 1.e-2
+          MaxResidual: 1.e-1
+          MinResolutionL: 4
+    InitialGuess:
+      InitialL: &LMax 8
+      InitialShape:
+        Sphere:
+          Radius: 2.2
+          Center: *Center
+    FastFlow:
+      Flow: Fast
+      Alpha: 1.0
+      Beta: 0.5
+      AbsTol: 1e-12
+      TruncationTol: 1e-2
+      DivergenceTol: 1.2
+      DivergenceIter: 5
+      MaxIts: 100
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind: All
+  # The horizons of the control systems are in the distorted frame, which only
+  # the blocks with the shape map have
+  ControlSystemSingleAh: &DistortedAh
+    Criteria:
+      - Residual:
+          MinResidual: 1.e-2
+          MaxResidual: 1.e-1
+          MinResolutionL: 4
+    InitialGuess:
+      InitialL: *LMax
+      InitialShape:
+        Sphere:
+          Radius: 2.2
+          Center: *Center
+    FastFlow:
+      Flow: Fast
+      Alpha: 1.0
+      Beta: 0.5
+      AbsTol: 1e-12
+      TruncationTol: 1e-2
+      DivergenceTol: 1.2
+      DivergenceIter: 5
+      MaxIts: 100
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind: [Shell0]
+  ControlSystemCharSpeedAh: *DistortedAh
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 8
+    Radius: [15.0]
+    Center: [0, 0, 0]
+    AngularOrdering: Cce
+  ExcisionBoundary: &ExBdry
+    LMax: *LMax
+    Center: *Center
+    Radius: *InnerRadius
+    AngularOrdering: "Strahlkorper"
+  ControlSystemCharSpeedExcision: *ExBdry
+
+Cce:
+  BondiSachsOutputFilePrefix: "BondiSachs"
+
+Interpolator:
+  Verbosity: Silent
+
+ControlSystems:
+  WriteDataToDisk: true
+  MeasurementsPerUpdate: 4
+  DelayUpdate: true
+  Verbosity: Silent
+  Translation:
+    Averager:
+      AverageTimescaleFraction: 0.25
+      Average0thDeriv: false
+    Controller:
+      UpdateFraction: 0.3
+    TimescaleTuner:
+      InitialTimescales: 0.2
+      MinTimescale: 1.0e-2
+      MaxTimescale: 10.0
+      IncreaseThreshold: 2.5e-4
+      DecreaseThreshold: 1.0e-3
+      IncreaseFactor: 1.01
+      DecreaseFactor: 0.98
+    ControlError:
+  Shape:
+    Averager:
+      AverageTimescaleFraction: 0.25
+      Average0thDeriv: true
+    Controller:
+      UpdateFraction: 0.3
+    TimescaleTuner:
+      InitialTimescales: 0.2
+      MinTimescale: 1.0e-3
+      MaxTimescale: 10.0
+      IncreaseThreshold: 2.5e-4
+      DecreaseThreshold: 1.0e-3
+      IncreaseFactor: 1.01
+      DecreaseFactor: 0.98
+    ControlError:
+  Size:
+    Averager:
+      AverageTimescaleFraction: 0.25
+      Average0thDeriv: true
+    Controller:
+      UpdateFraction: 0.1
+    TimescaleTuner:
+      InitialTimescales: 0.5
+      MinTimescale: 1.0e-5
+      MaxTimescale: 20.0
+      IncreaseThreshold: 2.5e-4
+      IncreaseFactor: 1.01
+    ControlError:
+      MaxNumTimesForZeroCrossingPredictor: 4
+      SmoothAvgTimescaleFraction: 0.25
+      DeltaRDriftOutwardOptions: None
+      DeltaRDriftInwardOptions: None
+      InitialState: DeltaR
+      SmootherTuner:
+        InitialTimescales: [0.5]
+        MinTimescale: 1.0e-4
+        MaxTimescale: 20.0
+        IncreaseThreshold: 2.5e-4
+        DecreaseThreshold: 1.0e-3
+        IncreaseFactor: 1.01
+        DecreaseFactor: 0.9

@@ -75,6 +75,9 @@ PUP::able::PUP_ID VolumeIntegralsEvent::my_PUP_ID = 0;  // NOLINT
 using NormsOfA = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarA>>>;
 using NormsOfB = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarB>>>;
 
+// The metavariables of a horizon (only named)
+struct HorizonMetavars {};
+
 struct Metavariables {
   static constexpr size_t volume_dim = 3;
   using component_list = tmpl::list<>;
@@ -100,6 +103,21 @@ void test_event_types() {
                      tmpl::list<VolumeIntegralsEvent>>);
   static_assert(evolution::patches::IntegratesOverVolume<VolumeIntegralsEvent>);
   static_assert(not evolution::patches::IntegratesOverVolume<NormsOfA>);
+
+  // Horizon finds run on the elements, also at the times of dense triggers,
+  // and the events that control systems wrap in `NonFactoryCreatableWrapper`
+  // run as those they wrap
+  using FindHorizon = ah::Events::FindApparentHorizon<HorizonMetavars>;
+  static_assert(evolution::patches::RunsOnElements<FindHorizon>::value);
+  static_assert(evolution::patches::RunsDenseOnElements<FindHorizon>::value);
+  static_assert(evolution::patches::RunsOnElements<
+                NonFactoryCreatableWrapper<FindHorizon>>::value);
+  static_assert(evolution::patches::RunsDenseOnElements<
+                NonFactoryCreatableWrapper<NormsOfA>>::value);
+  static_assert(not evolution::patches::RunsOnElements<
+                NonFactoryCreatableWrapper<UnsupportedEvent>>::value);
+  static_assert(not evolution::patches::IsInterpolationEvent<
+                NonFactoryCreatableWrapper<NormsOfA>>::value);
 
   // The element boxes have `ScalarA`, so only `ScalarB` is computed for the
   // observations

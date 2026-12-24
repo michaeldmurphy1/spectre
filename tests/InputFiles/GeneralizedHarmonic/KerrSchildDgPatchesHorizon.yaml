@@ -1,0 +1,289 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# KerrSchildDgPatches.yaml with the executable for a single black hole: the
+# elements of the patches send their data to the apparent horizon finder and
+# interpolate to the excision boundary every other slab, as the elements of
+# `EvolveGhSingleBlackHole` do. The control systems are off.
+
+Executable: EvolveGhSingleBlackHolePatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 120
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhSingleBlackHole
+  RemoveOptions: [Patches]
+  AddOptions:
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    EventsRunAtCleanup:
+      ObservationValue: -1000.0
+      Events:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  - Subfile: ApparentHorizon.dat
+  H5Files: [GhKerrSchildDgPatchesHorizonSurfaces.h5]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+  Singletons: Auto
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  EqualRateRegions: None
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(KerrSchild):
+    Mass: 1.0
+    Spin: [0.0, 0.0, 0.3]
+    Center: &Center [0.0, 0.0, 0.0]
+    Velocity: [0.0, 0.0, 0.0]
+
+DomainCreator:
+  Sphere:
+    InnerRadius: &InnerRadius 1.5
+    OuterRadius: 20.0
+    Interior:
+      ExciseWithBoundaryCondition:
+        DemandOutgoingCharSpeeds:
+    InitialRefinement: [0, 0, 0]
+    InitialGridPoints: [5, 5, 5]
+    EquatorialCompression: None
+    WhichWedges: All
+    RadialPartitioning: [7.0]
+    RadialDistribution: [Logarithmic, Linear]
+    UseEquiangularMap: True
+    TimeDependentMaps: None
+    OuterBoundaryCondition:
+      ConstraintPreservingBjorhus:
+        Type: ConstraintPreservingPhysical
+        IncomingWaveProfile: None
+
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      DampedHarmonic:
+        SpatialDecayWidth: 17.0152695482514
+        Amplitudes: [1.0, 0.0, 1.0]
+        Exponents: [2, 2, 2]
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 3.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -1.0
+        Amplitude: 0.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 1.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+
+SpatialDiscretization:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - Hypercube:
+          HalfPower: 8
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: true
+          BoundaryCorrectionFilterOnSubstep: false
+          VolumeFilterEveryNSteps: None
+          BoundaryCorrectionFilterEveryNSteps: None
+  BoundaryCorrection:
+    UpwindPenalty:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: GaugeConstraint
+              NormType: L2Norm
+              Components: Individual
+            - Name: ThreeIndexConstraint
+              NormType: L2Norm
+              Components: Sum
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 2
+          Offset: 0
+    Events:
+      - ApparentHorizon
+      - ExcisionBoundary
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [10]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.055]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+
+Patches:
+  MaxElementsPerDgPatch: 4
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+Observers:
+  VolumeFileName: "GhKerrSchildDgPatchesHorizonVolume"
+  ReductionFileName: "GhKerrSchildDgPatchesHorizonReductions"
+  SurfaceFileName: "GhKerrSchildDgPatchesHorizonSurfaces"
+
+ApparentHorizons:
+  LMax: 10
+  ApparentHorizon: &Ah
+    Criteria:
+      - Residual:
+          MinResidual: 1.e-2
+          MaxResidual: 1.e-1
+          MinResolutionL: 4
+    InitialGuess:
+      InitialL: &LMax 8
+      InitialShape:
+        Sphere:
+          Radius: 2.2
+          Center: *Center
+    FastFlow:
+      Flow: Fast
+      Alpha: 1.0
+      Beta: 0.5
+      AbsTol: 1e-12
+      TruncationTol: 1e-2
+      DivergenceTol: 1.2
+      DivergenceIter: 5
+      MaxIts: 100
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind: All
+  ControlSystemSingleAh: *Ah
+  ControlSystemCharSpeedAh: *Ah
+
+InterpolationTargets:
+  BondiSachsInterpolation:
+    LMax: 8
+    Radius: [15.0]
+    Center: [0, 0, 0]
+    AngularOrdering: Cce
+  ExcisionBoundary: &ExBdry
+    LMax: *LMax
+    Center: *Center
+    Radius: *InnerRadius
+    AngularOrdering: "Strahlkorper"
+  ControlSystemCharSpeedExcision: *ExBdry
+
+Cce:
+  BondiSachsOutputFilePrefix: "BondiSachs"
+
+Interpolator:
+  Verbosity: Silent
+
+ControlSystems:
+  WriteDataToDisk: true
+  MeasurementsPerUpdate: 4
+  DelayUpdate: true
+  Verbosity: Silent
+  Translation: None
+  Shape: None
+  Size: None

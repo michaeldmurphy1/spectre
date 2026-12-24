@@ -125,6 +125,26 @@ decltype(auto) interpolation_argument(
   }
 }
 
+// Sets `::Tags::PreviousTriggerTime` of the DataBox of an element to the time
+// that the trigger of the events about to run fired before (for dense
+// triggers, else `std::nullopt`), as `EventsAndDenseTriggers::run_events`
+// does for an element. Set before the events' `ObservationBox` is made, whose
+// compute items (e.g. `::Tags::TimeAndPreviousCompute`) are evaluated once.
+template <typename ElementBox>
+void set_previous_trigger_time(
+    const gsl::not_null<ElementBox*> element_box,
+    const std::optional<double>& previous_trigger_time) {
+  if (db::get<::Tags::PreviousTriggerTime>(*element_box) !=
+      previous_trigger_time) {
+    db::mutate<::Tags::PreviousTriggerTime>(
+        [&previous_trigger_time](
+            const gsl::not_null<std::optional<double>*> previous_time) {
+          *previous_time = previous_trigger_time;
+        },
+        element_box);
+  }
+}
+
 // Runs the interpolation `events` (see `IsInterpolationEvent`) as on the
 // elements of a `DgElementArray`, on only the elements of the patch that
 // contain target points (see `elements_with_points`), since the others don't
@@ -133,11 +153,12 @@ decltype(auto) interpolation_argument(
 // events get them from there instead of from the DataBoxes of the elements.
 template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
           typename Metavariables>
-void run_interpolation_events(const std::vector<const Event*>& events,
-                              const gsl::not_null<db::DataBox<DbTagsList>*> box,
-                              Parallel::GlobalCache<Metavariables>& cache,
-                              const Event::ObservationValue& observation_value,
-                              const bool dense_output) {
+void run_interpolation_events(
+    const std::vector<const Event*>& events,
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    Parallel::GlobalCache<Metavariables>& cache,
+    const Event::ObservationValue& observation_value, const bool dense_output,
+    const std::optional<double>& previous_trigger_time) {
   constexpr size_t dim = Metavariables::volume_dim;
   for (const Event* const event : events) {
     call_with_dynamic_type<void, interpolation_events<Metavariables>>(
@@ -161,6 +182,8 @@ void run_interpolation_events(const std::vector<const Event*>& events,
               dense_output ? ElementVariables::DenseOutput
                            : ElementVariables::State,
               slots, [&](const auto& element_id, auto& element_box) {
+                set_previous_trigger_time(make_not_null(&element_box),
+                                          previous_trigger_time);
                 auto observation_box =
                     make_observation_box<element_observation_compute_tags<
                         Metavariables, std::decay_t<decltype(element_box)>>>(
@@ -188,14 +211,18 @@ void run_interpolation_events(const std::vector<const Event*>& events,
 // The patch contributes to `ObserveTimeStep` events once for all its elements
 // (see `observe_time_step`). With `Tags::ObserveOnDevice`, the events that the
 // patch can observe on the device run there instead (see
-// `observe_norms_on_device` and `observe_fields_on_device`).
+// `observe_norms_on_device` and `observe_fields_on_device`). The events of
+// dense triggers run with the time their trigger fired before (the
+// `previous_trigger_time`, see `set_previous_trigger_time`).
 template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
           typename Metavariables>
-void run_events_on_elements(const std::vector<const Event*>& events,
-                            const gsl::not_null<db::DataBox<DbTagsList>*> box,
-                            Parallel::GlobalCache<Metavariables>& cache,
-                            const Event::ObservationValue& observation_value,
-                            const bool dense_output = false) {
+void run_events_on_elements(
+    const std::vector<const Event*>& events,
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    Parallel::GlobalCache<Metavariables>& cache,
+    const Event::ObservationValue& observation_value,
+    const bool dense_output = false,
+    const std::optional<double>& previous_trigger_time = std::nullopt) {
   using Patch = typename PatchTag::type;
   std::vector<const Event*> host_events{};
   std::vector<const Event*> element_events{};
@@ -211,7 +238,8 @@ void run_events_on_elements(const std::vector<const Event*>& events,
     }
   }
   run_interpolation_events<PatchTag, ParallelComponent>(
-      interpolations, box, cache, observation_value, dense_output);
+      interpolations, box, cache, observation_value, dense_output,
+      previous_trigger_time);
   if constexpr (ComputesDeviceObservables<Patch>) {
     std::vector<const Event*> device_events{};
     std::vector<const Event*> device_field_events{};
@@ -252,6 +280,8 @@ void run_events_on_elements(const std::vector<const Event*>& events,
       [&](const auto& element_id, auto& element_box) {
         const Kokkos::Profiling::ScopedRegion events_region{
             "patches::element_boxes::run_events"};
+        set_previous_trigger_time(make_not_null(&element_box),
+                                  previous_trigger_time);
         std::optional<Kokkos::Profiling::ScopedRegion> observation_box_region{
             "patches::element_boxes::observation_box"};
         auto observation_box =
@@ -768,7 +798,10 @@ struct RunEventsAndDenseTriggers {
         }
       }
 
-      std::vector<const Event*> element_events{};
+      // The events on the elements, grouped by the time their trigger fired
+      // before, in the order of the triggers
+      std::vector<std::pair<std::optional<double>, std::vector<const Event*>>>
+          element_events{};
       std::vector<std::pair<const Event*, std::optional<double>>>
           volume_integrals_events{};
       events_and_dense_triggers.for_each_triggered_event(
@@ -780,13 +813,25 @@ struct RunEventsAndDenseTriggers {
               volume_integrals_events.emplace_back(&event,
                                                    previous_trigger_time);
             } else {
-              element_events.push_back(&event);
+              const auto group = alg::find_if(
+                  element_events, [&previous_trigger_time](const auto& entry) {
+                    return entry.first == previous_trigger_time;
+                  });
+              if (group == element_events.end()) {
+                element_events.emplace_back(previous_trigger_time,
+                                            std::vector<const Event*>{&event});
+              } else {
+                group->second.push_back(&event);
+              }
             }
           });
-      EventActions_detail::run_events_on_elements<PatchTag, ParallelComponent>(
-          element_events, make_not_null(&box), cache,
-          Event::ObservationValue{db::tag_name<::Tags::Time>(), next_trigger},
-          dense_output);
+      for (const auto& [previous_trigger_time, events] : element_events) {
+        EventActions_detail::run_events_on_elements<PatchTag,
+                                                    ParallelComponent>(
+            events, make_not_null(&box), cache,
+            Event::ObservationValue{db::tag_name<::Tags::Time>(), next_trigger},
+            dense_output, previous_trigger_time);
+      }
       EventActions_detail::run_volume_integrals_events<PatchTag,
                                                        ParallelComponent>(
           volume_integrals_events, make_not_null(&box), cache, array_index,

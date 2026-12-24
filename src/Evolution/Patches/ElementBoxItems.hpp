@@ -6,6 +6,7 @@
 #include <cstddef>
 
 #include "DataStructures/DataVector.hpp"
+#include "ParallelAlgorithms/EventsAndDenseTriggers/EventsAndDenseTriggers.hpp"
 #include "Time/StepChoosers/StepChooser.hpp"
 #include "Time/Tags/FixedLtsRatio.hpp"
 #include "Time/Tags/HistoryEvolvedVariables.hpp"
@@ -34,12 +35,15 @@ void refer_to(const gsl::not_null<TensorType*> result,
 /// and the local time stepping tags are empty placeholders, since patches keep
 /// their history on the device, don't estimate errors and use global time
 /// stepping, so the step choosers that use them are an error for patches (see
-/// `evolution::patches::Actions::RunEventsAndTriggers`).
+/// `evolution::patches::Actions::RunEventsAndTriggers`). The time the trigger
+/// of a dense event fired before is set while the event runs (see
+/// `evolution::patches::Actions::RunEventsAndDenseTriggers`), as
+/// `EventsAndDenseTriggers::run_events` does for an element.
 template <typename Metavariables>
 using element_box_default_initialized_tags = tmpl::push_back<
     ::StepChoosers::step_chooser_simple_tags<Metavariables>,
     ::Tags::StepperErrors<typename Metavariables::system::variables_tag>,
     ::Tags::HistoryEvolvedVariables<
         typename Metavariables::system::variables_tag>,
-    ::Tags::FixedLtsRatio>;
+    ::Tags::FixedLtsRatio, ::Tags::PreviousTriggerTime>;
 }  // namespace evolution::patches

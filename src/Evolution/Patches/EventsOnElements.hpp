@@ -27,13 +27,28 @@
 #include "Utilities/PrettyType.hpp"
 #include "Utilities/TMPL.hpp"
 
+/// \cond
+namespace ah::Events {
+template <typename HorizonMetavars>
+class FindApparentHorizon;
+}  // namespace ah::Events
+template <typename FactoryCreatableClass>
+struct NonFactoryCreatableWrapper;
+/// \endcond
+
 namespace evolution::patches {
 /// The events that the elements of a patch run as the elements of the
 /// `DgElementArray` do, on their DataBox (see `Patch::make_element_box`):
-/// events that each element contributes data to
+/// events that each element contributes data to. The events that control
+/// systems wrap in `NonFactoryCreatableWrapper` run as those they wrap.
 template <typename T>
 struct RunsOnElements : std::false_type {};
 /// \cond
+template <typename T>
+struct RunsOnElements<NonFactoryCreatableWrapper<T>> : RunsOnElements<T> {};
+template <typename HorizonMetavars>
+struct RunsOnElements<ah::Events::FindApparentHorizon<HorizonMetavars>>
+    : std::true_type {};
 template <size_t Dim, typename Fields, typename NonTensorComputeTags,
           typename ArraySectionIdTag>
 struct RunsOnElements<::dg::Events::ObserveFields<
@@ -61,6 +76,12 @@ struct RunsOnElements<intrp::Events::InterpolateWithoutInterpComponent<
 template <typename T>
 struct RunsDenseOnElements : std::false_type {};
 /// \cond
+template <typename T>
+struct RunsDenseOnElements<NonFactoryCreatableWrapper<T>>
+    : RunsDenseOnElements<T> {};
+template <typename HorizonMetavars>
+struct RunsDenseOnElements<ah::Events::FindApparentHorizon<HorizonMetavars>>
+    : std::true_type {};
 template <size_t Dim, typename Fields, typename NonTensorComputeTags,
           typename ArraySectionIdTag>
 struct RunsDenseOnElements<::dg::Events::ObserveFields<
@@ -122,6 +143,9 @@ using observe_fields_events = tmpl::filter<
 template <typename T>
 struct IsInterpolationEvent : std::false_type {};
 /// \cond
+template <typename T>
+struct IsInterpolationEvent<NonFactoryCreatableWrapper<T>>
+    : IsInterpolationEvent<T> {};
 template <size_t Dim, typename InterpolationTargetTag, typename SourceVarTags>
 struct IsInterpolationEvent<intrp::Events::InterpolateWithoutInterpComponent<
     Dim, InterpolationTargetTag, SourceVarTags>> : std::true_type {

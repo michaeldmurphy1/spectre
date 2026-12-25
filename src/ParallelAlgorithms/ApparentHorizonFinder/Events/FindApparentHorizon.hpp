@@ -189,8 +189,13 @@ class FindApparentHorizon : public Event {
           phi, deriv_phi, time, domain, mesh, element_id, {});
     }
 
-    auto& horizon_finder_proxy = Parallel::get_parallel_component<
-        ah::Component<Metavariables, HorizonMetavars>>(cache);
+    // To the element of the singleton rather than to the single-element array:
+    // Charm++ orders broadcasts to an array by epochs, and its broadcast queue
+    // spins forever (ckarray.h, `BcastQueue::insert`) on a broadcast that
+    // arrives after its periodic cleaning dropped later ones, which bursts of
+    // broadcasts from busy processors can cause
+    auto horizon_finder_proxy = Parallel::get_parallel_component<
+        ah::Component<Metavariables, HorizonMetavars>>(cache)[0];
 
     Parallel::simple_action<ah::FindApparentHorizon<HorizonMetavars>>(
         horizon_finder_proxy, time, element_id, mesh,

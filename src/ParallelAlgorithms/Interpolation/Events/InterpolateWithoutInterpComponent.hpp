@@ -435,9 +435,13 @@ class InterpolateWithoutInterpComponent<VolumeDim, InterpolationTargetTag,
           .interpolate(interp_vars);
     }();
 
-    // 3. Send interpolated data to target
-    auto& receiver_proxy = Parallel::get_parallel_component<
-        InterpolationTarget<Metavariables, InterpolationTargetTag>>(cache);
+    // 3. Send interpolated data to target, to the element of the singleton
+    // rather than to the single-element array (as
+    // `ah::Events::FindApparentHorizon`: Charm++'s broadcast queue spins
+    // forever on a broadcast that arrives after its periodic cleaning dropped
+    // later ones)
+    auto receiver_proxy = Parallel::get_parallel_component<
+        InterpolationTarget<Metavariables, InterpolationTargetTag>>(cache)[0];
     Parallel::simple_action<
         Actions::InterpolationTargetVarsFromElement<InterpolationTargetTag>>(
         receiver_proxy,

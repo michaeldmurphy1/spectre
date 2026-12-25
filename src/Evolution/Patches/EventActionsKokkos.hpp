@@ -43,6 +43,7 @@
 #include "Parallel/ArrayIndex.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Parallel/Invoke.hpp"
+#include "Parallel/Printf/Printf.hpp"
 #include "ParallelAlgorithms/Actions/FunctionsOfTimeAreReady.hpp"
 #include "ParallelAlgorithms/Actions/MutateApply.hpp"
 #include "ParallelAlgorithms/Events/ChangeFixedLtsRatio.hpp"
@@ -69,6 +70,7 @@
 #include "Utilities/Algorithm.hpp"
 #include "Utilities/CallWithDynamicType.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/ExecutionSpaceKokkos.hpp"
 #include "Utilities/PrettyType.hpp"
@@ -335,6 +337,39 @@ void run_events_on_patch(const std::vector<const Event*>& events,
   }
 }
 
+// Runs the `events` that reduce over the elements (see `ReducesOverElements`):
+// the patch combines the values of its elements and contributes once, with
+// the patch as the sender
+template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void run_reductions_over_elements(
+    const std::vector<const Event*>& events,
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    Parallel::GlobalCache<Metavariables>& cache, const int array_index) {
+  const double time = db::get<::Tags::Time>(*box);
+  const auto sender =
+      Parallel::get_parallel_component<ParallelComponent>(cache)[array_index];
+  for (const Event* const event : events) {
+    call_with_dynamic_type<void, reduction_events<Metavariables>>(
+        event, [&]<typename EventType>(const EventType* const /*meta*/) {
+          const Kokkos::Profiling::ScopedRegion region{
+              "patches::run_reductions_over_elements"};
+          typename EventType::element_reduction_type value{};
+          for_each_element_box<PatchTag>(
+              box, cache, ElementVariables::State,
+              [&](const auto& /*element_id*/, auto& element_box) {
+                auto observation_box =
+                    make_observation_box<element_observation_compute_tags<
+                        Metavariables, std::decay_t<decltype(element_box)>>>(
+                        make_not_null(&element_box));
+                EventType::combine(make_not_null(&value),
+                                   EventType::element_value(observation_box));
+              });
+          EventType::contribute(cache, sender, time, value);
+        });
+  }
+}
+
 // Runs the `events` that integrate tensors over the volume of the elements
 // (see `IntegratesOverVolume`), e.g. the measurements of
 // control systems, each with the time its trigger fired before: the patch
@@ -529,6 +564,8 @@ void change_fixed_lts_ratio(
  * patch observes on the device (see `Tags::ObserveOnDevice`) and
  * `ObserveTimeStep`: the patch contributes to them once per subfile, for all
  * its elements that contribute to it, so only the first of these registers.
+ * The events at checkpoints and at cleanup register if the patch runs them
+ * (see `RunEventsAndTriggers` and `RunEventsOnFailure`), as on the host.
  */
 template <typename PatchTag,
           typename ObserverAction =
@@ -605,6 +642,20 @@ struct RegisterWithObservers {
               .for_each_event(register_event);
           db::get<::Tags::EventsAndDenseTriggers>(box).for_each_event(
               register_event);
+          if constexpr (db::tag_is_retrievable_v<
+                            ::Tags::EventsAndTriggers<
+                                Triggers::WhenToCheck::AtCheckpoints>,
+                            db::DataBox<DbTagsList>>) {
+            db::get<::Tags::EventsAndTriggers<
+                Triggers::WhenToCheck::AtCheckpoints>>(box)
+                .for_each_event(register_event);
+          }
+          if constexpr (db::tag_is_retrievable_v<::Tags::EventsRunAtCleanup,
+                                                 db::DataBox<DbTagsList>>) {
+            for (const auto& event : db::get<::Tags::EventsRunAtCleanup>(box)) {
+              register_event(*event);
+            }
+          }
         });
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
@@ -637,6 +688,10 @@ struct RegisterWithObservers {
  * - Events that reduce over the members of the parallel component (see
  *   `RunsOnPatch`, e.g. `control_system::CleanFunctionsOfTime`) run once on
  *   the DataBox of the patch, which contributes once to their reductions.
+ * - Events that reduce a value of each element (see `ReducesOverElements`,
+ *   e.g. `gh::bbh::Events::CheckConstraintThresholds`) evaluate it on the
+ *   DataBox of each element, and the patch contributes the combined value of
+ *   its elements once.
  *
  * Other events and `Triggers::OnSubsteps` are an error. The observation value
  * is the time.
@@ -672,6 +727,10 @@ struct RunEventsAndTriggers {
     EventActions_detail::run_events_on_patch<ParallelComponent>(
         events.on_patch, make_not_null(&box), cache, array_index,
         observation_value);
+    EventActions_detail::run_reductions_over_elements<PatchTag,
+                                                      ParallelComponent>(
+        events.reductions_over_elements, make_not_null(&box), cache,
+        array_index);
     for (const auto* const change_slab_size : events.slab_size_changes) {
       EventActions_detail::change_slab_size<PatchTag, ParallelComponent>(
           *change_slab_size, make_not_null(&box), cache, array_index);
@@ -698,6 +757,50 @@ struct RunEventsAndTriggers {
     if (events.completed) {
       return {Parallel::AlgorithmExecution::Pause, std::nullopt};
     }
+    return {Parallel::AlgorithmExecution::Continue, std::nullopt};
+  }
+};
+
+/*!
+ * \brief Run the events of `::Tags::EventsRunAtCleanup` on the elements of the
+ * patch, as `::Actions::RunEventsOnFailure` does for an element.
+ *
+ * \details Goes in the `Parallel::Phase::PostFailureCleanup` phase. As on the
+ * host, floating point exceptions are disabled, since the data may be bad.
+ * The events run on the DataBox of each element with the state of the patch,
+ * as in `RunEventsAndTriggers`, with the observation value
+ * `::Tags::EventsRunAtCleanupObservationValue`. Patches only run the events
+ * that run on the elements (see `RunsOnElements`), and the first patch prints
+ * which others they skip, since an error would hide the failure.
+ */
+template <typename PatchTag>
+struct RunEventsOnFailure {
+  using const_global_cache_tags =
+      tmpl::list<::Tags::EventsRunAtCleanup,
+                 ::Tags::EventsRunAtCleanupObservationValue>;
+
+  template <typename DbTagsList, typename... InboxTags, typename Metavariables,
+            typename ActionList, typename ParallelComponent>
+  static Parallel::iterable_action_return_t apply(
+      db::DataBox<DbTagsList>& box,
+      const tuples::TaggedTuple<InboxTags...>& /*inboxes*/,
+      Parallel::GlobalCache<Metavariables>& cache, const int array_index,
+      ActionList /*meta*/, const ParallelComponent* const /*meta*/) {
+    disable_floating_point_exceptions();
+    std::vector<const Event*> events{};
+    for (const auto& event : db::get<::Tags::EventsRunAtCleanup>(box)) {
+      if (runs_on_elements<Metavariables>(*event)) {
+        events.push_back(event.get());
+      } else if (array_index == 0) {
+        Parallel::printf("Patches skip the event %s at cleanup.\n",
+                         pretty_type::get_runtime_type_name(*event));
+      }
+    }
+    EventActions_detail::run_events_on_elements<PatchTag, ParallelComponent>(
+        events, make_not_null(&box), cache,
+        Event::ObservationValue{
+            db::tag_name<::Tags::Time>(),
+            db::get<::Tags::EventsRunAtCleanupObservationValue>(box)});
     return {Parallel::AlgorithmExecution::Continue, std::nullopt};
   }
 };

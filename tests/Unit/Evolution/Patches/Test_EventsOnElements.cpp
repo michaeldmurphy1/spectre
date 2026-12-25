@@ -3,6 +3,7 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -35,6 +36,9 @@ struct ScalarA : db::SimpleTag {
   using type = Scalar<DataVector>;
 };
 struct ScalarB : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+struct ScalarC : db::SimpleTag {
   using type = Scalar<DataVector>;
 };
 template <typename Tag>
@@ -72,6 +76,21 @@ struct VolumeIntegralsEvent : public Event {
 };
 PUP::able::PUP_ID VolumeIntegralsEvent::my_PUP_ID = 0;  // NOLINT
 
+// An event that reduces a value of each element, as a constraint check
+struct ReductionEvent : public Event {
+  using compute_tags_for_observation_box = tmpl::list<ScalarCompute<ScalarC>>;
+  using element_reduction_type = std::array<double, 1>;
+  ReductionEvent() = default;
+  explicit ReductionEvent(CkMigrateMessage* /*unused*/) {}
+  using PUP::able::register_constructor;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+  WRAPPED_PUPable_decl_template(ReductionEvent);  // NOLINT
+#pragma GCC diagnostic pop
+  bool needs_evolved_variables() const override { return true; }
+};
+PUP::able::PUP_ID ReductionEvent::my_PUP_ID = 0;  // NOLINT
+
 using NormsOfA = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarA>>>;
 using NormsOfB = Events::ObserveNorms<tmpl::list<ScalarCompute<ScalarB>>>;
 
@@ -85,8 +104,8 @@ struct Metavariables {
       : tt::ConformsTo<Options::protocols::FactoryCreation> {
     using factory_classes = tmpl::map<
         tmpl::pair<Event, tmpl::list<Events::Completion, Events::ChangeSlabSize,
-                                     NormsOfA, NormsOfB, UnsupportedEvent,
-                                     VolumeIntegralsEvent>>,
+                                     NormsOfA, NormsOfB, ReductionEvent,
+                                     UnsupportedEvent, VolumeIntegralsEvent>>,
         tmpl::pair<Trigger, Triggers::logical_triggers>>;
   };
 };
@@ -103,6 +122,11 @@ void test_event_types() {
                      tmpl::list<VolumeIntegralsEvent>>);
   static_assert(evolution::patches::IntegratesOverVolume<VolumeIntegralsEvent>);
   static_assert(not evolution::patches::IntegratesOverVolume<NormsOfA>);
+  static_assert(
+      std::is_same_v<evolution::patches::reduction_events<Metavariables>,
+                     tmpl::list<ReductionEvent>>);
+  static_assert(evolution::patches::ReducesOverElements<ReductionEvent>);
+  static_assert(not evolution::patches::ReducesOverElements<NormsOfA>);
 
   // Horizon finds run on the elements, also at the times of dense triggers,
   // and the events that control systems wrap in `NonFactoryCreatableWrapper`
@@ -112,6 +136,10 @@ void test_event_types() {
   static_assert(evolution::patches::RunsDenseOnElements<FindHorizon>::value);
   static_assert(evolution::patches::RunsOnElements<
                 NonFactoryCreatableWrapper<FindHorizon>>::value);
+  // As the common horizon find, which also observes the volume data
+  static_assert(
+      evolution::patches::RunsOnElements<ah::Events::FindCommonHorizon<
+          HorizonMetavars, tmpl::list<>, tmpl::list<>>>::value);
   static_assert(evolution::patches::RunsDenseOnElements<
                 NonFactoryCreatableWrapper<NormsOfA>>::value);
   static_assert(not evolution::patches::RunsOnElements<
@@ -126,20 +154,25 @@ void test_event_types() {
       std::is_same_v<evolution::patches::events_on_patch<Metavariables>,
                      tmpl::list<>>);
 
-  // The element boxes have `ScalarA`, so only `ScalarB` is computed for the
-  // observations
+  // The element boxes have `ScalarA`, so only `ScalarB` and the `ScalarC` of
+  // the reduction are computed for the observations
   static_assert(std::is_same_v<
                 evolution::patches::observation_compute_tags<Metavariables>,
-                tmpl::list<ScalarCompute<ScalarA>, ScalarCompute<ScalarB>>>);
-  static_assert(
-      std::is_same_v<evolution::patches::element_observation_compute_tags<
-                         Metavariables, db::DataBox<tmpl::list<ScalarA>>>,
-                     tmpl::list<ScalarCompute<ScalarB>>>);
+                tmpl::list<ScalarCompute<ScalarA>, ScalarCompute<ScalarB>,
+                           ScalarCompute<ScalarC>>>);
+  static_assert(std::is_same_v<
+                evolution::patches::element_observation_compute_tags<
+                    Metavariables, db::DataBox<tmpl::list<ScalarA>>>,
+                tmpl::list<ScalarCompute<ScalarB>, ScalarCompute<ScalarC>>>);
 
   const NormsOfA norms{};
   const VolumeIntegralsEvent integrals{};
   const UnsupportedEvent unsupported{};
+  const ReductionEvent reduction{};
   const Events::Completion completion{};
+  CHECK(evolution::patches::reduces_over_elements<Metavariables>(reduction));
+  CHECK_FALSE(evolution::patches::reduces_over_elements<Metavariables>(norms));
+  CHECK_FALSE(evolution::patches::runs_on_elements<Metavariables>(reduction));
   CHECK(evolution::patches::runs_on_elements<Metavariables>(norms));
   CHECK(evolution::patches::runs_dense_on_elements<Metavariables>(norms));
   CHECK_FALSE(evolution::patches::integrates_over_volume<Metavariables>(norms));
@@ -164,7 +197,7 @@ void test_event_types() {
           unsupported),
       Catch::Matchers::ContainsSubstring(
           "Patches only run the events Completion, ChangeSlabSize, "
-          "ChangeFixedLtsRatio, ObserveNorms, but got") and
+          "ChangeFixedLtsRatio, ObserveNorms, ReductionEvent, but got") and
           Catch::Matchers::ContainsSubstring("UnsupportedEvent"));
   CHECK_THROWS_WITH(
       evolution::patches::error_about_unsupported_dense_event<Metavariables>(
@@ -192,7 +225,7 @@ void test_triggered_events() {
     EventsAndTriggers::Storage storage{};
     storage.push_back(trigger_and_events(std::make_unique<Triggers::Always>(),
                                          NormsOfA{}, Events::ChangeSlabSize{},
-                                         NormsOfB{},
+                                         NormsOfB{}, ReductionEvent{},
                                          dg::Events::ChangeFixedLtsRatio<3>{}));
     // Doesn't fire
     storage.push_back(trigger_and_events(
@@ -205,6 +238,10 @@ void test_triggered_events() {
     REQUIRE(events.on_elements.size() == 2);
     CHECK(dynamic_cast<const NormsOfA*>(events.on_elements[0]) != nullptr);
     CHECK(dynamic_cast<const NormsOfB*>(events.on_elements[1]) != nullptr);
+    REQUIRE(events.reductions_over_elements.size() == 1);
+    CHECK(dynamic_cast<const ReductionEvent*>(
+              events.reductions_over_elements[0]) != nullptr);
+    CHECK(events.on_patch.empty());
     CHECK(events.slab_size_changes.size() == 1);
     REQUIRE(events.fixed_lts_ratio_changes.size() == 1);
     CHECK(dynamic_cast<const dg::Events::ChangeFixedLtsRatio<3>*>(

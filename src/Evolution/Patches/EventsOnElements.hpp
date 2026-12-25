@@ -31,6 +31,9 @@
 namespace ah::Events {
 template <typename HorizonMetavars>
 class FindApparentHorizon;
+template <typename HorizonMetavars, typename Tensors,
+          typename NonTensorComputeTagsList>
+class FindCommonHorizon;
 }  // namespace ah::Events
 template <typename FactoryCreatableClass>
 struct NonFactoryCreatableWrapper;
@@ -51,6 +54,11 @@ template <typename T>
 struct RunsOnElements<NonFactoryCreatableWrapper<T>> : RunsOnElements<T> {};
 template <typename HorizonMetavars>
 struct RunsOnElements<ah::Events::FindApparentHorizon<HorizonMetavars>>
+    : std::true_type {};
+template <typename HorizonMetavars, typename Tensors,
+          typename NonTensorComputeTagsList>
+struct RunsOnElements<ah::Events::FindCommonHorizon<HorizonMetavars, Tensors,
+                                                    NonTensorComputeTagsList>>
     : std::true_type {};
 template <size_t Dim, typename Fields, typename NonTensorComputeTags,
           typename ArraySectionIdTag>
@@ -123,6 +131,43 @@ template <typename Metavariables>
 using events_on_patch = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     RunsOnPatch<tmpl::_1>>;
+
+/*!
+ * \brief Whether `EventType` reduces a value of each element over the members
+ * of the parallel component that runs it (e.g. the maxima of the constraints
+ * in `gh::bbh::Events::CheckConstraintThresholds`), which it defines by
+ * `element_reduction_type`.
+ *
+ * \details A patch combines the values of all its elements and contributes
+ * once. The event provides
+ * - `static element_reduction_type element_value(const ObservationBox& box)`,
+ *   the value of an element from the `ObservationBox` of its DataBox (with
+ *   the event's `compute_tags_for_observation_box`),
+ * - `static void combine(gsl::not_null<element_reduction_type*> result, const
+ *   element_reduction_type& value)`, which combines the `value` of an element
+ *   into the `result`, starting from a value-initialized
+ *   `element_reduction_type`, and
+ * - `static void contribute(Parallel::GlobalCache<Metavariables>& cache, const
+ *   Sender& sender, double time, const element_reduction_type& value)`, which
+ *   contributes the combined `value` with the proxy `sender` of the member at
+ *   the `time`.
+ */
+template <typename EventType>
+concept ReducesOverElements =
+    requires { typename EventType::element_reduction_type; };
+
+namespace EventsOnElements_detail {
+template <typename EventType>
+struct IsReductionOverElements
+    : std::bool_constant<ReducesOverElements<EventType>> {};
+}  // namespace EventsOnElements_detail
+
+/// The events of the executable that reduce over the elements (see
+/// `ReducesOverElements`)
+template <typename Metavariables>
+using reduction_events = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    EventsOnElements_detail::IsReductionOverElements<tmpl::_1>>;
 
 /// Whether `T` is an `Events::ObserveNorms`
 template <typename T>
@@ -256,11 +301,12 @@ using volume_integrals_events = tmpl::filter<
     EventsOnElements_detail::IsVolumeIntegralsEvent<tmpl::_1>>;
 
 /// The compute tags of the `ObservationBox` of the events that run on the
-/// elements, as `EventsAndTriggers::run_events`
+/// elements or reduce over them, as `EventsAndTriggers::run_events`
 template <typename Metavariables>
 using observation_compute_tags = tmpl::remove_duplicates<tmpl::filter<
     tmpl::flatten<tmpl::transform<
-        events_on_elements<Metavariables>,
+        tmpl::append<events_on_elements<Metavariables>,
+                     reduction_events<Metavariables>>,
         EventsOnElements_detail::get_observation_compute_tags<tmpl::_1>>>,
     db::is_compute_tag<tmpl::_1>>>;
 
@@ -298,6 +344,13 @@ bool runs_on_elements(const Event& event) {
 template <typename Metavariables>
 bool runs_on_patch(const Event& event) {
   return EventsOnElements_detail::is_one_of<events_on_patch<Metavariables>>(
+      event);
+}
+
+/// Whether the `event` reduces over the elements (see `ReducesOverElements`)
+template <typename Metavariables>
+bool reduces_over_elements(const Event& event) {
+  return EventsOnElements_detail::is_one_of<reduction_events<Metavariables>>(
       event);
 }
 
@@ -340,7 +393,9 @@ std::string event_names() {
 /// Errors because patches don't run the `event`
 template <typename Metavariables>
 [[noreturn]] void error_about_unsupported_event(const Event& event) {
-  const std::string on_patch = event_names<events_on_patch<Metavariables>>();
+  const std::string on_patch =
+      event_names<tmpl::append<events_on_patch<Metavariables>,
+                               reduction_events<Metavariables>>>();
   ERROR(
       "Patches only run the events Completion, ChangeSlabSize, "
       "ChangeFixedLtsRatio, "
@@ -377,6 +432,8 @@ struct TriggeredEvents {
   std::vector<const Event*> on_elements{};
   /// The events that the patch runs once (see `RunsOnPatch`)
   std::vector<const Event*> on_patch{};
+  /// The events that reduce over the elements (see `ReducesOverElements`)
+  std::vector<const Event*> reductions_over_elements{};
   /// The `Events::ChangeSlabSize` events
   std::vector<const ::Events::ChangeSlabSize*> slab_size_changes{};
   /// The `dg::Events::ChangeFixedLtsRatio` events
@@ -389,10 +446,11 @@ struct TriggeredEvents {
  *
  * \details All events and triggers are checked whether or not they fire, so
  * that a run fails early: patches only run `Events::Completion`,
- * `Events::ChangeSlabSize`, `dg::Events::ChangeFixedLtsRatio` and the events
- * that run on the elements (see
- * `RunsOnElements`), and they run the events at the first substep of a step,
- * so `Triggers::OnSubsteps` is an error too.
+ * `Events::ChangeSlabSize`, `dg::Events::ChangeFixedLtsRatio`, the events
+ * that run on the elements (see `RunsOnElements`) or once on the patch (see
+ * `RunsOnPatch`), and those that reduce over the elements (see
+ * `ReducesOverElements`), and they run the events at the first substep of a
+ * step, so `Triggers::OnSubsteps` is an error too.
  */
 template <typename Metavariables, typename DbTagsList>
 TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
@@ -411,7 +469,8 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
               nullptr and
           dynamic_cast<const ChangeFixedLtsRatio*>(event.get()) == nullptr and
           not runs_on_elements<Metavariables>(*event) and
-          not runs_on_patch<Metavariables>(*event)) {
+          not runs_on_patch<Metavariables>(*event) and
+          not reduces_over_elements<Metavariables>(*event)) {
         error_about_unsupported_event<Metavariables>(*event);
       }
     }
@@ -430,6 +489,8 @@ TriggeredEvents triggered_events(const EventsAndTriggers& events_and_triggers,
         result.fixed_lts_ratio_changes.push_back(event.get());
       } else if (runs_on_patch<Metavariables>(*event)) {
         result.on_patch.push_back(event.get());
+      } else if (reduces_over_elements<Metavariables>(*event)) {
+        result.reductions_over_elements.push_back(event.get());
       } else {
         result.on_elements.push_back(event.get());
       }

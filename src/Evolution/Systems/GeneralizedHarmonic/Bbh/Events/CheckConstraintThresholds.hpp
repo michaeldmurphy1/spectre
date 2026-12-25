@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <pup.h>
@@ -21,6 +22,7 @@
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/Serialization/CharmPupable.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -33,6 +35,12 @@ namespace gh::bbh::Events {
  * active (typically behind a separation-based trigger). It monitors the gauge
  * and three-index constraints, using a reduction to determine if their Linf
  * norms exceed completion thresholds.
+ *
+ * The maxima of an element are `element_value()`, and `contribute()`
+ * contributes them to the reduction, so that the members of a parallel
+ * component holding several elements (e.g. patches, see
+ * `evolution::patches::ReducesOverElements`) can `combine()` the maxima of
+ * their elements and contribute once.
  */
 class CheckConstraintThresholds : public Event {
   using ReductionData = Parallel::ReductionData<
@@ -72,23 +80,60 @@ class CheckConstraintThresholds : public Event {
       Parallel::GlobalCache<Metavariables>& cache,
       const ArrayIndex& array_index, const Component* const /*component*/,
       const ObservationValue& /*observation_value*/) const {
-    const double local_gauge_linf = local_linf_norm(gauge_constraint);
-    const double local_three_index_linf =
-        local_linf_norm(three_index_constraint);
     if constexpr (Parallel::is_dg_element_collection_v<Component>) {
+      (void)time;
+      (void)gauge_constraint;
+      (void)three_index_constraint;
+      (void)cache;
+      (void)array_index;
       ERROR(
           "BbhCheckConstraintThresholds currently requires array components "
           "(not DgElementCollection).");
     } else {
-      const auto& self_proxy =
-          Parallel::get_parallel_component<Component>(cache)[array_index];
-      auto& reduction_target_proxy = Parallel::get_parallel_component<
-          gh::bbh::CompletionSingleton<Metavariables>>(cache);
-      Parallel::contribute_to_reduction<
-          gh::bbh::Actions::ProcessConstraintMaxima>(
-          ReductionData{time, local_gauge_linf, local_three_index_linf},
-          self_proxy, reduction_target_proxy);
+      contribute(
+          cache,
+          Parallel::get_parallel_component<Component>(cache)[array_index], time,
+          element_reduction_type{local_linf_norm(gauge_constraint),
+                                 local_linf_norm(three_index_constraint)});
     }
+  }
+
+  /// The Linf norms of the gauge and three-index constraints
+  using element_reduction_type = std::array<double, 2>;
+
+  /// The Linf norms of the constraints on an element, from the
+  /// `ObservationBox` of its DataBox
+  template <typename ObservationBox>
+  static element_reduction_type element_value(const ObservationBox& box) {
+    return {
+        local_linf_norm(
+            get<gh::Tags::GaugeConstraint<DataVector, 3, Frame::Inertial>>(
+                box)),
+        local_linf_norm(
+            get<gh::Tags::ThreeIndexConstraint<DataVector, 3, Frame::Inertial>>(
+                box))};
+  }
+
+  /// Combines the Linf norms `value` of an element into the `result`
+  static void combine(const gsl::not_null<element_reduction_type*> result,
+                      const element_reduction_type& value) {
+    (*result)[0] = std::max((*result)[0], value[0]);
+    (*result)[1] = std::max((*result)[1], value[1]);
+  }
+
+  /// Contributes the Linf norms `maxima` at the `time` to the reduction to
+  /// `gh::bbh::CompletionSingleton`, with the proxy `sender` of the member of
+  /// the parallel component
+  template <typename Metavariables, typename Sender>
+  static void contribute(Parallel::GlobalCache<Metavariables>& cache,
+                         const Sender& sender, const double time,
+                         const element_reduction_type& maxima) {
+    auto& reduction_target_proxy = Parallel::get_parallel_component<
+        gh::bbh::CompletionSingleton<Metavariables>>(cache);
+    Parallel::contribute_to_reduction<
+        gh::bbh::Actions::ProcessConstraintMaxima>(
+        ReductionData{time, maxima[0], maxima[1]}, sender,
+        reduction_target_proxy);
   }
 
   using is_ready_argument_tags = tmpl::list<>;

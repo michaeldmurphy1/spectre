@@ -138,9 +138,9 @@ class FindCommonHorizon<HorizonMetavars, tmpl::list<Tensors...>,
 
   using is_ready_argument_tags = tmpl::list<>;
 
-  template <typename Metavariables, typename Component>
+  template <typename Metavariables, typename ArrayIndex, typename Component>
   bool is_ready(Parallel::GlobalCache<Metavariables>& /*cache*/,
-                const ElementId<3>& /*element_id*/,
+                const ArrayIndex& /*array_index*/,
                 const Component* const /*meta*/) const {
     return true;
   }

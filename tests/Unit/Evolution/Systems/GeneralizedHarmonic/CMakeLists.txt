@@ -18,6 +18,7 @@ set(LIBRARY_SOURCES
   BoundaryCorrections/Test_AveragedUpwindPenalty.cpp
   BoundaryCorrections/Test_UpwindPenalty.cpp
   Test_ApplyTensorYlmFilter.cpp
+  Test_BbhCheckConstraintThresholds.cpp
   Test_BbhCheckpointAndExitIfCompletePhaseChange.cpp
   Test_BbhCompletionCriteria.cpp
   Test_BbhCompletionSingleton.cpp

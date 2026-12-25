@@ -14,7 +14,9 @@
 # writes the volume data at checkpoints and exits, as on the host). With the
 # initial data of the pipeline (support/Pipelines/Bbh/InitialData.yaml, e.g.
 # at L0P5 with a single Newton step, whose constraint energy is too large for
-# the pipeline's ErrorIfDataTooBig; set the FileGlob to its volume data), the
+# the pipeline's ErrorIfDataTooBig; set the FileGlob to the absolute path of
+# its volume data, which mustn't be in the run directory: the evolution writes
+# its volume data to BbhVolume0.h5 there, also through a link), the
 # patches agree with the host: to roundoff in the initial data, and the
 # roundoff differences grow steadily to ~2e-13 of the largest values at slab
 # 20 (the host is bitwise identical on any number of cores), so the volume
@@ -73,7 +75,7 @@ HostComparison:
 InitialData:
   NumericInitialData:
     VolumeData:
-      FileGlob: "BbhVolume*.h5"
+      FileGlob: "/path/to/initial_data/BbhVolume*.h5"
       Subgroup: "VolumeData"
       ObservationValue: Last
       ObservationValueEpsilon: Auto

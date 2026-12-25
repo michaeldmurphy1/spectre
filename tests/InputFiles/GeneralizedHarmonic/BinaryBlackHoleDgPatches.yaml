@@ -5,14 +5,20 @@
 # rendered from low-resolution numeric initial data) with all elements in GH
 # DG patches: global time stepping, the UpwindPenalty boundary correction,
 # spherical initial shape maps, excision boundaries well inside the horizons,
-# and without the events that patches don't run yet (common horizon,
-# constraint checks, BBH completion). With the initial data of the pipeline
-# (support/Pipelines/Bbh/InitialData.yaml, e.g. at L0P5 with a single Newton
-# step; set the FileGlob to its volume data), the patches agree with the host:
-# to roundoff in the initial data, and the roundoff differences grow steadily
-# to ~2e-13 of the largest values at slab 20 (the host is bitwise identical on
-# any number of cores), so the volume data of small components needs an
-# absolute tolerance of 1e-12.
+# and without AMR. The common horizon finds and the constraint checks of the
+# BBH completion criteria run from the start (SeparationLessThan 100), and the
+# "common horizon" AhC is found around black hole A, so that the finds
+# succeed and write their volume data; the thresholds of the completion
+# criteria are too large to be met, so that the run ends at a fixed slab
+# (with a threshold of 1e-10 for the gauge constraint, the run completes:
+# writes the volume data at checkpoints and exits, as on the host). With the
+# initial data of the pipeline (support/Pipelines/Bbh/InitialData.yaml, e.g.
+# at L0P5 with a single Newton step, whose constraint energy is too large for
+# the pipeline's ErrorIfDataTooBig; set the FileGlob to its volume data), the
+# patches agree with the host: to roundoff in the initial data, and the
+# roundoff differences grow steadily to ~2e-13 of the largest values at slab
+# 20 (the host is bitwise identical on any number of cores), so the volume
+# data of small components needs an absolute tolerance of 1e-12.
 
 Executable: EvolveGhBinaryBlackHolePatches
 Testing:
@@ -26,10 +32,6 @@ HostComparison:
   AddOptions:
     Parallelization:
       ElementDistribution: NumGridPoints
-    EventsAndTriggersAtCheckpoints:
-    EventsRunAtCleanup:
-      ObservationValue: -1000.0
-      Events:
     Evolution:
       LtsStepChoosers:
     Amr:
@@ -46,42 +48,6 @@ HostComparison:
           ErrorBeyondLimits: False
         AllowCoarsening: True
       Verbosity: Quiet
-    BbhCompletionCriteria:
-      MinCommonHorizonSuccessesBeforeChecks: 8
-      MaxCommonHorizonSuccesses: 100
-      GaugeConstraintLinfThreshold: 1.0
-      ThreeIndexConstraintLinfThreshold: 1.0
-      CommonHorizonLMaxThreshold: 8
-      ConstraintCheckVerbose: false
-    ApparentHorizons:
-      ObservationAhC:
-        Criteria: null
-        InitialGuess:
-          InitialL: 33
-          InitialShape:
-            Sphere:
-              Radius: 10.0
-              Center:
-              - 0.0
-              - 0.0
-              - 0.0
-        FastFlow:
-          Flow: Fast
-          Alpha: 1.0
-          Beta: 0.5
-          AbsTol: 1e-12
-          TruncationTol: 1e-2
-          DivergenceTol: 1.2
-          DivergenceIter: 5
-          MaxIts: 100
-        Verbosity: Quiet
-        MaxComputeCoordsRetries: 3
-        BlocksForHorizonFind:
-        - ObjectAShell
-        - ObjectACube
-        - ObjectBShell
-        - ObjectBCube
-        - Envelope
   Reductions:
   - Subfile: Norms.dat
   - Subfile: TimeSteps.dat
@@ -94,6 +60,10 @@ HostComparison:
   - Subfile: ObservationAhB_Ylm.dat
   - Subfile: ObservationExcisionBoundaryA_Ylm.dat
   - Subfile: ObservationExcisionBoundaryB_Ylm.dat
+  - Subfile: ObservationAhC.dat
+  - Subfile: ObservationAhC_Ylm.dat
+  - Subfile: ConstraintEnergy.dat
+  H5Files: [BbhSurfaces.h5, BondiSachsCceR*.h5]
   Volume: true
   AbsoluteTolerance: 1e-12
   RelativeTolerance: 1e-10
@@ -294,6 +264,27 @@ Cce:
   BondiSachsOutputFilePrefix: "BondiSachs"
 
 PhaseChangeAndTriggers:
+  - Trigger:
+      SeparationLessThan:
+        Value: &CommonHorizonActivationSeparation 100.0
+    PhaseChanges:
+      # Terminal completion path: Evolve -> WriteCheckpoint -> Exit.
+      - BbhCheckpointAndExitIfComplete
+
+EventsAndTriggersAtCheckpoints:
+  - Trigger: Always
+    Events:
+      - ObserveFields:
+          SubfileName: Checkpoints
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
 
 EventsAndTriggersAtSlabs:
   # Observe time step and cheap constraints every slab
@@ -321,6 +312,28 @@ EventsAndTriggersAtSlabs:
             Components: Sum
           BlocksToObserve: All
           ReductionScope: WholeDomain
+  # Observe constraint energy more sparsely because it is expensive to compute.
+  # Also use it for ErrorIfDataTooBig so we only compute it once.
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 100
+          Offset: 0
+    Events:
+      - ObserveNorms:
+          SubfileName: ConstraintEnergy
+          TensorsToObserve:
+          - Name: ConstraintEnergy
+            NormType: L2Norm
+            Components: Sum
+          - Name: NormalizedConstraintEnergy
+            NormType: L2Norm
+            Components: Sum
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+      - ErrorIfDataTooBig:
+          Threshold: 100
+          VariablesToCheck: [SpacetimeMetric]
   # Observe apparent horizons often enough so they find the next horizon based
   # on the previous initial guess. This is an issue with the AH finders not
   # sharing initial guesses and needs to be fixed.
@@ -351,6 +364,28 @@ EventsAndTriggersAtSlabs:
           FloatingPointTypes: [Double]
           BlocksToObserve: All
       - Completion
+# Trigger to find common horizon and gather volume data needed for ringdown.
+  - Trigger:
+      SeparationLessThan:
+        Value: *CommonHorizonActivationSeparation
+    Events:
+      - ChangeSlabSize:
+          DelayChange: 0
+          StepChoosers:
+            - Constant: 0.002
+      - BbhCheckConstraintThresholds
+      - ObservationAhC:
+          SubfileName: ForContinuation
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          # This volume data is for ringdown, so double precision is needed.
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
   # Discard old data to reduce memory use
   - Trigger: Always
     Events:
@@ -369,8 +404,24 @@ EventsAndDenseTriggers:
     Events:
       - BondiSachsInterpolation
 
+EventsRunAtCleanup:
+  ObservationValue: -1000.0
+  Events:
+    - ObserveTimeStepVolume:
+        SubfileName: FailureTimeStep
+        FloatingPointType: Double
+        CoordinatesFloatingPointType: Float
+
 Interpolator:
   Verbosity: Silent
+
+BbhCompletionCriteria:
+  MinCommonHorizonSuccessesBeforeChecks: 1
+  MaxCommonHorizonSuccesses: 100
+  GaugeConstraintLinfThreshold: 1.0e10
+  ThreeIndexConstraintLinfThreshold: 1.0e10
+  CommonHorizonLMaxThreshold: 8
+  ConstraintCheckVerbose: false
 
 ApparentHorizons:
   LMax: 33
@@ -424,6 +475,20 @@ ApparentHorizons:
     Verbosity: Quiet
     MaxComputeCoordsRetries: 3
     BlocksForHorizonFind: ["ObjectBShell", "ObjectBCube"]
+  ObservationAhC:
+    Criteria:
+    InitialGuess:
+      InitialL: 10
+      InitialShape:
+        Sphere:
+          Radius: 1.18794015
+          Center: [*XCoordA, *YOffset, *ZOffset]
+    FastFlow: *DefaultFastFlow
+    Verbosity: Quiet
+    MaxComputeCoordsRetries: 3
+    BlocksForHorizonFind:
+      - "ObjectAShell"
+      - "ObjectACube"
   ControlSystemAhA: *AhA
   ControlSystemAhB: *AhB
   ControlSystemCharSpeedAhA: *AhA

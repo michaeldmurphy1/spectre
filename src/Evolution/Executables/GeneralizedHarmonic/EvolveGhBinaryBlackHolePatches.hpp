@@ -20,6 +20,9 @@
 #include "Evolution/Patches/EventActionsKokkos.hpp"
 #include "Evolution/Patches/PatchElementArray.hpp"
 #include "Evolution/Patches/SelfStartKokkos.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Bbh/CompletionSingleton.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Bbh/Events/CheckConstraintThresholds.hpp"
+#include "Evolution/Systems/GeneralizedHarmonic/Bbh/PhaseControl/CheckpointAndExitIfComplete.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/DgPatch/BoundaryFacesKokkos.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Patches/InitializePatchKokkos.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.hpp"
@@ -28,11 +31,13 @@
 #include "Parallel/Phase.hpp"
 #include "Parallel/PhaseDependentActionList.hpp"
 #include "Parallel/Protocols/RegistrationMetavariables.hpp"
+#include "ParallelAlgorithms/Actions/AddSimpleTags.hpp"
 #include "ParallelAlgorithms/Actions/FunctionsOfTimeAreReady.hpp"
 #include "ParallelAlgorithms/Actions/MutateApply.hpp"
 #include "ParallelAlgorithms/Actions/TerminatePhase.hpp"
 #include "ParallelAlgorithms/ApparentHorizonFinder/Component.hpp"
 #include "ParallelAlgorithms/ApparentHorizonFinder/Events/FindApparentHorizon.hpp"
+#include "ParallelAlgorithms/ApparentHorizonFinder/Events/FindCommonHorizon.hpp"
 #include "ParallelAlgorithms/Events/Tags.hpp"
 #include "ParallelAlgorithms/Interpolation/Actions/ElementInitInterpPoints.hpp"
 #include "ParallelAlgorithms/Interpolation/Events/InterpolateWithoutInterpComponent.hpp"
@@ -49,16 +54,21 @@
  * patches (see `gh::dg_patch::Patch` and
  * `evolution::patches::PatchElementArray`).
  *
- * \details As `EvolveGhBinaryBlackHole` (whose apparent horizons A and B,
- * interpolation targets and control systems it uses), without AMR, memory
- * monitoring, the common horizon, the constraint threshold checks and the
- * completion of BBH runs (for now), and with only the external boundary
- * conditions of `gh::dg_patch::BoundaryFaces`. The patches set the initial
- * data when they are initialized, also numeric initial data, which they
- * interpolate from the volume data files themselves (see
+ * \details As `EvolveGhBinaryBlackHole` (whose apparent horizons,
+ * interpolation targets, control systems and completion criteria it uses),
+ * without AMR and memory monitoring (for now), and with only the external
+ * boundary conditions of `gh::dg_patch::BoundaryFaces`. The patches set the
+ * initial data when they are initialized, also numeric initial data, which
+ * they interpolate from the volume data files themselves (see
  * `gh::patches::Actions::InitializePatch`). The elements of the patches find
- * the apparent horizons and interpolate to the targets as those of a
- * `DgElementArray` do (see `evolution::patches::RunsOnElements`).
+ * the apparent horizons, also the common horizon, and interpolate to the
+ * targets as those of a `DgElementArray` do (see
+ * `evolution::patches::RunsOnElements`), and the patches contribute the
+ * constraints of their elements to the completion criteria (see
+ * `evolution::patches::ReducesOverElements`). Once the criteria are met, the
+ * patches hold `gh::bbh::Tags::ElementCompletionRequested`, so that
+ * `gh::bbh::phase_control::CheckpointAndExitIfComplete` writes a checkpoint,
+ * with the events at checkpoints, and exits.
  */
 struct EvolutionMetavarsWithPatches {
   static constexpr size_t volume_dim = 3;
@@ -72,6 +82,7 @@ struct EvolutionMetavarsWithPatches {
 
   using AhA = host_metavars::AhA;
   using AhB = host_metavars::AhB;
+  using AhC = host_metavars::AhC;
   using ExcisionBoundaryA = host_metavars::ExcisionBoundaryA;
   using ExcisionBoundaryB = host_metavars::ExcisionBoundaryB;
   using BondiSachs = host_metavars::BondiSachs;
@@ -115,6 +126,9 @@ struct EvolutionMetavarsWithPatches {
                    tmpl::flatten<tmpl::list<
                        ah::Events::FindApparentHorizon<AhA>,
                        ah::Events::FindApparentHorizon<AhB>,
+                       ah::Events::FindCommonHorizon<AhC, observe_fields,
+                                                     non_tensor_compute_tags>,
+                       gh::bbh::Events::CheckConstraintThresholds,
                        intrp::Events::InterpolateWithoutInterpComponent<
                            3, BondiSachs, source_vars_no_deriv>,
                        intrp::Events::InterpolateWithoutInterpComponent<
@@ -141,7 +155,10 @@ struct EvolutionMetavarsWithPatches {
                    tmpl::at<host_classes, gh::gauges::GaugeCondition>>,
         tmpl::pair<MathFunction<1, Frame::Inertial>,
                    tmpl::at<host_classes, MathFunction<1, Frame::Inertial>>>,
-        tmpl::pair<PhaseChange, PhaseControl::factory_creatable_classes>,
+        tmpl::pair<PhaseChange,
+                   tmpl::push_back<
+                       PhaseControl::factory_creatable_classes,
+                       gh::bbh::phase_control::CheckpointAndExitIfComplete>>,
         tmpl::pair<
             StepChooser<StepChooserUse::LtsStep>,
             tmpl::at<host_classes, StepChooser<StepChooserUse::LtsStep>>>,
@@ -205,6 +222,11 @@ struct EvolutionMetavarsWithPatches {
                   Initialization::Actions::InitializeItems<
                       evolution::patches::InitializeElementCacheItems<
                           EvolutionMetavarsWithPatches, use_control_systems>>,
+                  // Set by `gh::bbh::CompletionSingleton` once the completion
+                  // criteria are met, as for the elements of a
+                  // `DgElementArray`
+                  Initialization::Actions::AddSimpleTags<
+                      gh::bbh::Actions::InitializeElementCompletionRequested>,
                   gh::patches::Actions::InitializePatch,
                   // The target points, which the patch receives as the
                   // elements of a `DgElementArray` do and gives to the
@@ -233,6 +255,15 @@ struct EvolutionMetavarsWithPatches {
                   gh::patches::Actions::RebuildPatch,
                   evolution::patches::Actions::RegisterWithObservers<patch_tag>,
                   Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::WriteCheckpoint,
+              tmpl::list<evolution::patches::Actions::RunEventsAndTriggers<
+                             Triggers::WhenToCheck::AtCheckpoints, patch_tag>,
+                         Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<Parallel::Phase::PostFailureCleanup,
+                                 tmpl::list<evolution::patches::Actions::
+                                                RunEventsOnFailure<patch_tag>,
+                                            Parallel::Actions::TerminatePhase>>,
           Parallel::PhaseActions<
               Parallel::Phase::Evolve,
               tmpl::flatten<tmpl::list<
@@ -272,8 +303,10 @@ struct EvolutionMetavarsWithPatches {
   using component_list = tmpl::flatten<tmpl::list<
       observers::Observer<EvolutionMetavarsWithPatches>,
       observers::ObserverWriter<EvolutionMetavarsWithPatches>, patch_component,
+      gh::bbh::CompletionSingleton<EvolutionMetavarsWithPatches>,
       ah::Component<EvolutionMetavarsWithPatches, AhA>,
       ah::Component<EvolutionMetavarsWithPatches, AhB>,
+      ah::Component<EvolutionMetavarsWithPatches, AhC>,
       tmpl::transform<
           control_system_horizon_metavars,
           tmpl::bind<ah::Component, tmpl::pin<EvolutionMetavarsWithPatches>,

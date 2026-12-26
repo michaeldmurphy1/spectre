@@ -292,6 +292,10 @@ void Patch::restore_initial_values(
 void Patch::discard_initial_values() { initial_values_.discard(); }
 }  // namespace gh::dg_patch
 
+// Explicitly, since the inline members of `DgPatchFaces` that use it don't
+// instantiate it with nvcc
+template class evolution::dg::dg_patch::LtsFaces<gh::packaged_data_tags,
+                                                 gh::evolved_tags_on_device>;
 template class evolution::dg::dg_patch::DgPatchFaces<
     gh::packaged_data_tags, gh::evolved_tags_on_device>;
 template class evolution::dg::dg_patch::DgPatchCore<

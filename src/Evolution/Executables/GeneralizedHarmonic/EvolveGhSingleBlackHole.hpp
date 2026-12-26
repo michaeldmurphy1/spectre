@@ -338,6 +338,11 @@ struct EvolutionMetavars : public GeneralizedHarmonicTemplateBase<3> {
   using control_components =
       control_system::control_components<EvolutionMetavars, control_systems>;
 
+  // A template, so that the components are only instantiated if it is called:
+  // executables that use the types of these metavariables with others (e.g.
+  // the patch executables) don't have their Charm++ main chare, and nvcc
+  // instantiates the templates that non-template inline functions use
+  template <typename... Unused>
   static void run_deadlock_analysis_simple_actions(
       Parallel::GlobalCache<EvolutionMetavars>& cache,
       const std::vector<std::string>& deadlocked_components) {

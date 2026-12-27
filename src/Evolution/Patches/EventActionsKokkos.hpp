@@ -204,6 +204,42 @@ void run_interpolation_events(
   }
 }
 
+// The slots of the elements of the patch that the `event` sends data from at
+// the `time`, if it decides that before its data is computed (an event with
+// `sends_data(time, element, cache)`, e.g. `ah::Events::FindApparentHorizon`,
+// which only sends from the elements near the previous horizon), and else
+// `std::nullopt` (all elements)
+template <typename Metavariables, typename Patch>
+std::optional<std::vector<size_t>> sending_slots(
+    const Event& event, const Patch& patch, const double time,
+    Parallel::GlobalCache<Metavariables>& cache) {
+  std::optional<std::vector<size_t>> result{};
+  if constexpr (requires { patch.patch_elements().elements(); }) {
+    const auto& elements = patch.patch_elements().elements();
+    call_with_dynamic_type<void,
+                           tmpl::remove_if<events_on_elements<Metavariables>,
+                                           IsInterpolationEvent<tmpl::_1>>>(
+        &event, [&]<typename EventType>(const EventType* const derived_event) {
+          if constexpr (requires {
+                          derived_event->sends_data(time, elements[0], cache);
+                        }) {
+            result.emplace();
+            for (size_t slot = 0; slot < elements.size(); ++slot) {
+              if (derived_event->sends_data(time, elements[slot], cache)) {
+                result->push_back(slot);
+              }
+            }
+          }
+        });
+  } else {
+    (void)event;
+    (void)patch;
+    (void)time;
+    (void)cache;
+  }
+  return result;
+}
+
 // Runs the `events` on each element of the patch, as
 // `EventsAndTriggers::run_events` does for an element (the interpolation
 // events on only the elements with target points, see
@@ -270,6 +306,43 @@ void run_events_on_elements(
   if (host_events.empty()) {
     return;
   }
+  // The elements that each event runs on: events that send data from only some
+  // elements (see `sending_slots`) skip the others before their data (e.g.
+  // derivatives) is computed, and elements without events get no DataBox
+  std::vector<std::optional<std::vector<size_t>>> event_slots{};
+  event_slots.reserve(host_events.size());
+  for (const Event* const event : host_events) {
+    event_slots.push_back(sending_slots<Metavariables>(
+        *event, db::get<PatchTag>(*box), db::get<::Tags::Time>(*box), cache));
+  }
+  std::optional<std::vector<size_t>> slots{};
+  if (alg::all_of(event_slots, [](const auto& event_slot) {
+        return event_slot.has_value();
+      })) {
+    slots.emplace();
+    for (const auto& event_slot : event_slots) {
+      slots->insert(slots->end(), event_slot->begin(), event_slot->end());
+    }
+    std::sort(slots->begin(), slots->end());
+    slots->erase(std::unique(slots->begin(), slots->end()), slots->end());
+    if (slots->empty()) {
+      return;
+    }
+  }
+  const auto& element_ids =
+      db::get<PatchTag>(*box).patch_elements().element_ids();
+  const auto runs_on =
+      [&event_slots, &element_ids](
+          const size_t event_index,
+          const ElementId<Metavariables::volume_dim>& element_id) {
+        if (not event_slots[event_index].has_value()) {
+          return true;
+        }
+        return alg::any_of(*event_slots[event_index],
+                           [&element_ids, &element_id](const size_t slot) {
+                             return element_ids[slot] == element_id;
+                           });
+      };
   const bool needs_variables =
       alg::any_of(host_events, [](const Event* const event) {
         return event->needs_evolved_variables();
@@ -279,7 +352,7 @@ void run_events_on_elements(
       not needs_variables ? ElementVariables::WithoutValues
       : dense_output      ? ElementVariables::DenseOutput
                           : ElementVariables::State,
-      [&](const auto& element_id, auto& element_box) {
+      slots, [&](const auto& element_id, auto& element_box) {
         const Kokkos::Profiling::ScopedRegion events_region{
             "patches::element_boxes::run_events"};
         set_previous_trigger_time(make_not_null(&element_box),
@@ -291,11 +364,16 @@ void run_events_on_elements(
                 Metavariables, std::decay_t<decltype(element_box)>>>(
                 make_not_null(&element_box));
         observation_box_region.reset();
-        for (const Event* const event : host_events) {
+        for (size_t event_index = 0; event_index < host_events.size();
+             ++event_index) {
+          if (not runs_on(event_index, element_id)) {
+            continue;
+          }
           call_with_dynamic_type<
               void, tmpl::remove_if<events_on_elements<Metavariables>,
                                     IsInterpolationEvent<tmpl::_1>>>(
-              event, [&]<typename EventType>(EventType* const derived_event) {
+              host_events[event_index],
+              [&]<typename EventType>(EventType* const derived_event) {
                 // One profiling region per type of event, named without its
                 // template arguments
                 static const std::string region_name = []() {

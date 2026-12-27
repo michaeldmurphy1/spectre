@@ -14,6 +14,7 @@
 #include "DataStructures/Tensor/IndexType.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
+#include "Domain/Structure/Element.hpp"
 #include "Evolution/Systems/GeneralizedHarmonic/Tags.hpp"
 #include "Options/String.hpp"
 #include "Parallel/GlobalCache.hpp"
@@ -84,85 +85,11 @@ class FindApparentHorizon : public Event {
                   const ElementId<3>& element_id,
                   const ParallelComponent* const /*meta*/,
                   const ObservationValue& /*observation_value*/) const {
-    const auto& blocks_to_interpolate =
-        Parallel::get<ah::Tags::BlocksForHorizonFind>(cache);
-    ASSERT(blocks_to_interpolate.contains(name_),
-           "Blocks to interpolate doesn't contain target " << name_);
-    const auto& blocks_to_interpolate_for_this_target =
-        blocks_to_interpolate.at(name_);
-    const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
-    const auto& blocks = domain.blocks();
-    const auto& block = blocks[element_id.block_id()];
-    const auto& block_name = block.name();
-
-    // Only send data if this target needs this blocks data
-    if (not blocks_to_interpolate_for_this_target.contains(block_name)) {
+    if (not sends_data(time.id, element, cache)) {
       return;
     }
-
-    // Send volume data ONLY if this element intersected with the previous
-    // horizon or if it's a neighbor of an intersecting element.
-    // - WARNING: the algorithm WILL deadlock if the horizon has moved outside
-    //   of the elements that send data here. So we can't be too greedy with the
-    //   elements that send data. We may have to send data from corner neighbors
-    //   as well if deadlocks occur.
-    // - WARNING: we don't currently wait for the `PreviousSurface` to be
-    //   updated by the last horizon find. This could be done by storing the
-    //   time of the last horizon find in the element DataBox and comparing it
-    //   to the time that's stored in `PreviousSurface`. However, this added
-    //   dependency would possibly introduce waiting. So far, I (NV) haven't
-    //   found that waiting for the update is necessary, meaning that whichever
-    //   intersecting element IDs are stored are close enough to the latest
-    //   state so that they cover the new apparent horizon (no deadlocks have
-    //   occurred in testing).
-    //   Alternatives: if we find that we need the up-to-date intersecting
-    //   elements we could just send the data without waiting if the
-    //   intersecting element IDs are not up-to-date, which just risks sending
-    //   more data than necessary (and therefore doing more work, potentially
-    //   undoing this performance optimization if it happens a lot).
-    const auto& locked_previous_surface =
-        Parallel::get<ah::Tags::PreviousSurface<HorizonMetavars>>(cache);
-    {
-      // Scope to lock and unlock the read lock
-      locked_previous_surface.lock.read_lock();
-      const CleanupRoutine unlock_read_lock = [&locked_previous_surface]() {
-        locked_previous_surface.lock.read_unlock();
-      };
-      // Only skip elements if we have a previous surface
-      if (locked_previous_surface.surface.has_value()) {
-        const auto& previous_surface = locked_previous_surface.surface.value();
-        // If we already found a horizon AFTER the current time, skip sending
-        // anything (the data won't be needed anymore). Unlikely to occur.
-        if (previous_surface.time.id >= time.id) {
-          return;
-        }
-        // Check if this element or any of its neighbors overlaps an element
-        // that intersected the horizon in the last find. Only send volume data
-        // if so.
-        const bool send_volume_data = alg::any_of(
-            previous_surface.intersecting_element_ids,
-            [&element_id,
-             &element](const ElementId<3>& intersecting_element_id) {
-              return overlapping(element_id, intersecting_element_id) or
-                     alg::any_of(
-                         element.neighbors(),
-                         [&intersecting_element_id](
-                             const std::pair<Direction<3>, Neighbors<3>>&
-                                 direction_and_neighbors) {
-                           return alg::any_of(
-                               direction_and_neighbors.second.ids(),
-                               [&intersecting_element_id](
-                                   const ElementId<3>& neighbor_id) {
-                                 return overlapping(neighbor_id,
-                                                    intersecting_element_id);
-                               });
-                         });
-            });
-        if (not send_volume_data) {
-          return;
-        }
-      }  // if previous_surface.has_value()
-    }    // Unlock read lock here
+    const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
+    const auto& block = domain.blocks()[element_id.block_id()];
 
     // Make Variables<ah::vars_to_interpolate_to_target> and
     // fill it by calling compute_vars_to_interpolate_to_target().
@@ -200,6 +127,94 @@ class FindApparentHorizon : public Event {
     Parallel::simple_action<ah::FindApparentHorizon<HorizonMetavars>>(
         horizon_finder_proxy, time, element_id, mesh,
         std::move(vars_to_interpolate_to_target), dependency_);
+  }
+
+  /// Whether the `element` sends its data for a horizon find at the `time`:
+  /// if its block is one of `ah::Tags::BlocksForHorizonFind`, and, once a
+  /// horizon was found, if it or one of its neighbors overlaps an element that
+  /// intersected the previous horizon (and that horizon isn't later than the
+  /// `time`). Containers of several elements (e.g. patches) can use it to skip
+  /// the elements that don't send before computing their data.
+  template <typename Metavariables>
+  bool sends_data(const double time, const Element<3>& element,
+                  Parallel::GlobalCache<Metavariables>& cache) const {
+    const auto& blocks_to_interpolate =
+        Parallel::get<ah::Tags::BlocksForHorizonFind>(cache);
+    ASSERT(blocks_to_interpolate.contains(name_),
+           "Blocks to interpolate doesn't contain target " << name_);
+    const auto& blocks_to_interpolate_for_this_target =
+        blocks_to_interpolate.at(name_);
+    const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
+    const auto& block_name = domain.blocks()[element.id().block_id()].name();
+
+    // Only send data if this target needs this blocks data
+    if (not blocks_to_interpolate_for_this_target.contains(block_name)) {
+      return false;
+    }
+
+    // Send volume data ONLY if this element intersected with the previous
+    // horizon or if it's a neighbor of an intersecting element.
+    // - WARNING: the algorithm WILL deadlock if the horizon has moved outside
+    //   of the elements that send data here. So we can't be too greedy with the
+    //   elements that send data. We may have to send data from corner neighbors
+    //   as well if deadlocks occur.
+    // - WARNING: we don't currently wait for the `PreviousSurface` to be
+    //   updated by the last horizon find. This could be done by storing the
+    //   time of the last horizon find in the element DataBox and comparing it
+    //   to the time that's stored in `PreviousSurface`. However, this added
+    //   dependency would possibly introduce waiting. So far, I (NV) haven't
+    //   found that waiting for the update is necessary, meaning that whichever
+    //   intersecting element IDs are stored are close enough to the latest
+    //   state so that they cover the new apparent horizon (no deadlocks have
+    //   occurred in testing).
+    //   Alternatives: if we find that we need the up-to-date intersecting
+    //   elements we could just send the data without waiting if the
+    //   intersecting element IDs are not up-to-date, which just risks sending
+    //   more data than necessary (and therefore doing more work, potentially
+    //   undoing this performance optimization if it happens a lot).
+    const auto& locked_previous_surface =
+        Parallel::get<ah::Tags::PreviousSurface<HorizonMetavars>>(cache);
+    {
+      // Scope to lock and unlock the read lock
+      locked_previous_surface.lock.read_lock();
+      const CleanupRoutine unlock_read_lock = [&locked_previous_surface]() {
+        locked_previous_surface.lock.read_unlock();
+      };
+      // Only skip elements if we have a previous surface
+      if (locked_previous_surface.surface.has_value()) {
+        const auto& previous_surface = locked_previous_surface.surface.value();
+        // If we already found a horizon AFTER the current time, skip sending
+        // anything (the data won't be needed anymore). Unlikely to occur.
+        if (previous_surface.time.id >= time) {
+          return false;
+        }
+        // Check if this element or any of its neighbors overlaps an element
+        // that intersected the horizon in the last find. Only send volume data
+        // if so.
+        const bool send_volume_data = alg::any_of(
+            previous_surface.intersecting_element_ids,
+            [&element](const ElementId<3>& intersecting_element_id) {
+              return overlapping(element.id(), intersecting_element_id) or
+                     alg::any_of(
+                         element.neighbors(),
+                         [&intersecting_element_id](
+                             const std::pair<Direction<3>, Neighbors<3>>&
+                                 direction_and_neighbors) {
+                           return alg::any_of(
+                               direction_and_neighbors.second.ids(),
+                               [&intersecting_element_id](
+                                   const ElementId<3>& neighbor_id) {
+                                 return overlapping(neighbor_id,
+                                                    intersecting_element_id);
+                               });
+                         });
+            });
+        if (not send_volume_data) {
+          return false;
+        }
+      }  // if previous_surface.has_value()
+    }    // Unlock read lock here
+    return true;
   }
 
   using is_ready_argument_tags = tmpl::list<>;

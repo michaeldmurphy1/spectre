@@ -313,6 +313,7 @@ Evolution:
   # intervals in the EventsAndTriggersAtSlabs
   InitialSlabSize: 0.1
   LocalTimeStepping: Conservative
+  EqualRateRegions: None
   VariableOrderAlgorithm:
     GoalOrder: 4
   LtsStepChoosers:

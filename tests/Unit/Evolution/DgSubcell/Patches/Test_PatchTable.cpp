@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/Index.hpp"
@@ -552,6 +553,16 @@ struct Metavariables<EnabledAtExternalBoundary, true, BlockRegions> {
 
 using RegionsOption = evolution::dg::OptionTags::EqualRateRegions::type;
 
+// Regions of whole blocks
+RegionsOption block_regions(
+    const std::map<std::string, std::vector<std::string>>& regions) {
+  evolution::dg::BlockRegions result{};
+  for (const auto& [name, blocks] : regions) {
+    result.emplace(name, blocks);
+  }
+  return RegionsOption{std::move(result)};
+}
+
 void test_tag() {
   TestHelpers::db::test_simple_tag<
       evolution::dg::subcell::patches::Tags::PatchTable<1>>("PatchTable");
@@ -628,8 +639,7 @@ void test_tag() {
       make_interval(true), std::vector<std::string>{"Interval"},
       Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
       std::nullopt, LtsMode::Conservative, make_interval(true),
-      RegionsOption{std::map<std::string, std::vector<std::string>>{
-          {"Fine", {"Interval"}}}});
+      block_regions({{"Fine", {"Interval"}}}));
   REQUIRE(lts.number_of_patches() == 4);
   CHECK(lts.region(0) == 1);
   CHECK(with_dg_patches.region(0) == 0);
@@ -639,8 +649,7 @@ void test_tag() {
             make_interval(true), std::vector<std::string>{"Interval"},
             Spectral::Quadrature::GaussLobatto, std::nullopt, std::nullopt,
             std::nullopt, LtsMode::Off, make_interval(true),
-            RegionsOption{std::map<std::string, std::vector<std::string>>{
-                {"Fine", {"Interval"}}}})
+            block_regions({{"Fine", {"Interval"}}}))
             .region(0) == 0);
   test_serialization(lts);
 }
@@ -657,9 +666,7 @@ void test_region_of_element() {
   // names)
   const auto region_of = evolution::dg::subcell::patches::region_of_element<1>(
       std::make_shared<const Regions>(
-          interval,
-          RegionsOption{std::map<std::string, std::vector<std::string>>{
-              {"B", {"Interval"}}, {"A", {}}}}));
+          interval, block_regions({{"B", {"Interval"}}, {"A", {}}})));
   CHECK(region_of(element) == 2);
   CHECK(evolution::dg::subcell::patches::region_of_element<1>(
             std::make_shared<const Regions>(interval, RegionsOption{}))(
@@ -671,12 +678,8 @@ void test_region_of_element() {
   CHECK_THROWS_WITH(
       evolution::dg::subcell::patches::region_of_element<1>(
           std::make_shared<const TwoGenerators>(
-              interval,
-              RegionsOption{std::map<std::string, std::vector<std::string>>{
-                  {"A", {"Interval"}}}},
-              interval,
-              RegionsOption{std::map<std::string, std::vector<std::string>>{
-                  {"B", {"Interval"}}}}))(element),
+              interval, block_regions({{"A", {"Interval"}}}), interval,
+              block_regions({{"B", {"Interval"}}})))(element),
       Catch::Matchers::ContainsSubstring("in more than one equal-rate"));
 }
 }  // namespace

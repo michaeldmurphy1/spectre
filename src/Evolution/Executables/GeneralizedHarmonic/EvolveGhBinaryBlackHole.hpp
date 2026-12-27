@@ -39,6 +39,7 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/ComputeTimeDerivative.hpp"
 #include "Evolution/DiscontinuousGalerkin/CleanMortarHistory.hpp"
 #include "Evolution/DiscontinuousGalerkin/DgElementArray.hpp"
+#include "Evolution/DiscontinuousGalerkin/EqualRateLts/BlockEqualRateRegions.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/ChangeFixedLtsRatio.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/FixedLtsRatio.hpp"
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/NonconformingEqualRateRegions.hpp"
@@ -581,7 +582,8 @@ struct EvolutionMetavars {
       tmpl::list<observers::Actions::RegisterEventsWithObservers>;
 
   using equal_rate_regions =
-      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>>;
+      tmpl::list<evolution::dg::NonconformingEqualRateRegions<volume_dim>,
+                 evolution::dg::BlockEqualRateRegions<volume_dim>>;
 
   static constexpr auto default_phase_order =
       std::array{Parallel::Phase::Initialization,

@@ -191,6 +191,7 @@ Evolution:
   # intervals in the EventsAndTriggersAtSlabs
   InitialSlabSize: 0.002
   LocalTimeStepping: Off
+  EqualRateRegions: None
   VariableOrderAlgorithm:
     GoalOrder: 4
   # Found that order 4 offers a significant speedup compared to order 5

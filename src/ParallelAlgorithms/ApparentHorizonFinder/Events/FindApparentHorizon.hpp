@@ -54,6 +54,9 @@ class FindApparentHorizon : public Event {
   WRAPPED_PUPable_decl_template(FindApparentHorizon);  // NOLINT
   /// \endcond
 
+  /// The metavariables of the horizon
+  using horizon_metavars = HorizonMetavars;
+
   using options = tmpl::list<>;
   static constexpr Options::String help = "Start a horizon find.";
 
@@ -88,6 +91,25 @@ class FindApparentHorizon : public Event {
     if (not sends_data(time.id, element, cache)) {
       return;
     }
+    Variables<ah::vars_to_interpolate_to_target<3, ::Frame::Inertial>>
+        inertial_vars{};
+    ah::inertial_vars_to_interpolate_to_target(
+        make_not_null(&inertial_vars), spacetime_metric, pi, phi, deriv_phi);
+    send(time, mesh, element_id, inertial_vars, cache);
+  }
+
+  /// Sends the data of the element `element_id` with the `mesh` for the
+  /// horizon find at the `time` to the horizon finder: the
+  /// `ah::vars_to_interpolate_to_target` from those in the inertial frame
+  /// (see `ah::inertial_vars_to_interpolate_to_target`, e.g. computed on a
+  /// device)
+  template <typename Metavariables>
+  void send(
+      const LinkedMessageId<double>& time, const Mesh<3>& mesh,
+      const ElementId<3>& element_id,
+      const Variables<ah::vars_to_interpolate_to_target<3, ::Frame::Inertial>>&
+          inertial_vars,
+      Parallel::GlobalCache<Metavariables>& cache) const {
     const auto& domain = Parallel::get<domain::Tags::Domain<3>>(cache);
     const auto& block = domain.blocks()[element_id.block_id()];
 
@@ -103,8 +125,8 @@ class FindApparentHorizon : public Event {
         const auto& functions_of_time =
             Parallel::get<domain::Tags::FunctionsOfTime>(cache);
         ah::compute_vars_to_interpolate_to_target(
-            make_not_null(&vars_to_interpolate_to_target), spacetime_metric, pi,
-            phi, deriv_phi, time, domain, mesh, element_id, functions_of_time);
+            make_not_null(&vars_to_interpolate_to_target), inertial_vars, time,
+            domain, mesh, element_id, functions_of_time);
       } else {
         ERROR(
             "Block is time-dependent but FunctionsOfTime are not available "
@@ -112,8 +134,8 @@ class FindApparentHorizon : public Event {
       }
     } else {
       ah::compute_vars_to_interpolate_to_target(
-          make_not_null(&vars_to_interpolate_to_target), spacetime_metric, pi,
-          phi, deriv_phi, time, domain, mesh, element_id, {});
+          make_not_null(&vars_to_interpolate_to_target), inertial_vars, time,
+          domain, mesh, element_id, {});
     }
 
     // To the element of the singleton rather than to the single-element array:

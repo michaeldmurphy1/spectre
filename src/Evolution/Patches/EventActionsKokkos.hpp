@@ -1054,6 +1054,9 @@ struct RunEventsAndDenseTriggers {
       }
     };
     bool completed = false;
+    // Whether this call made a dense output, after which the device must be
+    // waited for before the next (see `TimeSteppers::dense_update_u_on_device`)
+    bool made_dense_output = false;
     const auto finish = [&](const Parallel::AlgorithmExecution execution)
         -> Parallel::iterable_action_return_t {
       set_time(substep_time);
@@ -1085,6 +1088,14 @@ struct RunEventsAndDenseTriggers {
         }
         const auto& time_stepper =
             db::get<::Tags::TimeStepper<TimeStepper>>(box);
+        // The events of an earlier dense output of the step (e.g. with local
+        // time stepping, whose steps can hold several trigger times) may not
+        // have waited for the device, e.g. if they all ran on the device or
+        // had nothing to do in this patch
+        if (made_dense_output) {
+          Parallel::device_execution_space().fence(
+              "patches::RunEventsAndDenseTriggers");
+        }
         const bool dense_output_succeeded =
             with_state<PatchTag>(box, [&](const auto&... state) {
               return db::mutate<PatchTag, history_tag<DbTagsList>>(
@@ -1099,6 +1110,7 @@ struct RunEventsAndDenseTriggers {
           // The events run at a later substep of the step
           return finish(Parallel::AlgorithmExecution::Continue);
         }
+        made_dense_output = true;
       }
 
       // The events on the elements, grouped by the time their trigger fired

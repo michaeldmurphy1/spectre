@@ -172,11 +172,14 @@ void run_interpolation_events(
               typename IsInterpolationEvent<EventType>::target_tag,
               tmpl::size_t<dim>>;
           const auto& points = db::get<point_info_tag>(*box);
+          std::optional<Kokkos::Profiling::ScopedRegion> find_region{
+              "patches::run_interpolation_events::elements_with_points"};
           const std::vector<size_t> slots = elements_with_points(
               db::get<::domain::Tags::Domain<dim>>(*box),
               db::get<PatchTag>(*box).patch_elements().element_ids(), points,
               db::get<::Tags::Time>(*box),
               Parallel::get<::domain::Tags::FunctionsOfTime>(cache));
+          find_region.reset();
           if (slots.empty()) {
             return;
           }
@@ -191,6 +194,8 @@ void run_interpolation_events(
                     make_observation_box<element_observation_compute_tags<
                         Metavariables, std::decay_t<decltype(element_box)>>>(
                         make_not_null(&element_box));
+                const Kokkos::Profiling::ScopedRegion interpolate_region{
+                    "patches::run_interpolation_events::interpolate"};
                 [&]<typename... ArgumentTags>(
                     tmpl::list<ArgumentTags...> /*meta*/) {
                   (*derived_event)(
@@ -307,6 +312,8 @@ void find_horizons_on_device(
               events[k],
               [&]<typename EventType>(const EventType* const derived_event) {
                 using time_tag = typename EventType::horizon_metavars::time_tag;
+                const Kokkos::Profiling::ScopedRegion send_region{
+                    "patches::find_horizons_on_device::send"};
                 derived_event->send(
                     get<time_tag>(observation_box),
                     get<::Events::Tags::ObserverMesh<3>>(observation_box),

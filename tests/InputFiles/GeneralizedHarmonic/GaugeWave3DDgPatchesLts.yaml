@@ -224,7 +224,7 @@ EventsAndDenseTriggers:
   - Trigger:
       Times:
         Specified:
-          Values: [0.005]
+          Values: [0.001, 0.005]
     Events:
       - ObserveNorms:
           SubfileName: DenseNorms

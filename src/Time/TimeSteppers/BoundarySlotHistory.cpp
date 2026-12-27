@@ -12,6 +12,7 @@
 
 #include "DataStructures/DataVector.hpp"
 #include "Time/BoundaryHistory.tpp"
+#include "Time/SelfStart.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/LtsTimeStepper.hpp"
 #include "Utilities/Gsl.hpp"
@@ -84,6 +85,8 @@ std::vector<BoundarySlotTerm> BoundarySlotHistory::boundary_delta(
 std::vector<BoundarySlotTerm> BoundarySlotHistory::dense_output(
     const LtsTimeStepper& time_stepper, const double time) const {
   // The entries in order, the remote ones only as long as they are required
+  // (the entries of the self start, which goes back in time, may remain in
+  // the history and are kept, as on the host)
   BoundarySlotHistory required{};
   required.local_slot_used_ = local_slot_used_;
   required.remote_slot_used_ = remote_slot_used_;
@@ -101,7 +104,8 @@ std::vector<BoundarySlotTerm> BoundarySlotHistory::dense_output(
     for (size_t substep = 0; substep < remote.number_of_substeps(step);
          ++substep) {
       const TimeStepId& id = remote[{step, substep}];
-      if (not time_stepper.neighbor_data_required(time, id)) {
+      if (not ::SelfStart::is_self_starting(id) and
+          not time_stepper.neighbor_data_required(time, id)) {
         return required.terms([&](const gsl::not_null<DataVector*> coefficients,
                                   const auto& coupling) {
           time_stepper.boundary_dense_output(coefficients, required.history_,

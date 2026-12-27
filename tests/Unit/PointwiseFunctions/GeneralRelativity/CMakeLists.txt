@@ -31,6 +31,7 @@ set(LIBRARY_SOURCES
 if(SPECTRE_KOKKOS)
   list(APPEND LIBRARY_SOURCES
     Test_ChristoffelKokkos.cpp
+    Test_ComputeGhQuantitiesKokkos.cpp
     Test_ThreePlusOneKokkos.cpp
     )
 endif()

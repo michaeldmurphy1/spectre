@@ -38,10 +38,12 @@ spectre_target_headers(
   DerivSpatialMetric.hpp
   Expansion1D.hpp
   ExtrinsicCurvature.hpp
+  ExtrinsicCurvature.tpp
   GaugeSource.hpp
   Phi.hpp
   Pi.hpp
   Ricci.hpp
+  Ricci.tpp
   SecondTimeDerivOfSpacetimeMetric.hpp
   SpacetimeDerivOfDetSpatialMetric.hpp
   SpacetimeDerivOfNormOfShift.hpp

@@ -11,6 +11,7 @@
 #include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/Tensor/EagerMath/RaiseOrLowerIndex.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
+#include "Utilities/Kokkos/KokkosMacros.hpp"
 
 /// \cond
 namespace gsl {
@@ -117,7 +118,7 @@ namespace gh {
  * these terms occur multiplied by a factor of \f$4\f$.
  */
 template <typename DataType, size_t VolumeDim, typename Frame>
-void spatial_ricci_tensor(
+KOKKOS_FUNCTION void spatial_ricci_tensor(
     gsl::not_null<tnsr::ii<DataType, VolumeDim, Frame>*> ricci,
     const tnsr::iaa<DataType, VolumeDim, Frame>& phi,
     const tnsr::ijaa<DataType, VolumeDim, Frame>& deriv_phi,

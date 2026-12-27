@@ -31,11 +31,10 @@ void refer_to(const gsl::not_null<TensorType*> result,
 
 /// The items of the DataBoxes of the elements of patches for events (see
 /// `Patch::make_element_box`) that are default initialized, as by
-/// `Initialization::TimeStepping`. The stepper errors, the history on the host
-/// and the local time stepping tags are empty placeholders, since patches keep
-/// their history on the device, don't estimate errors and use global time
-/// stepping, so the step choosers that use them are an error for patches (see
-/// `evolution::patches::Actions::RunEventsAndTriggers`). The time the trigger
+/// `Initialization::TimeStepping`. `for_each_element_box` sets the stepper
+/// errors and the fixed LTS ratio to those of the patch, and the history on
+/// the host to the times of the patch's history on the device, without values
+/// (e.g. for `StepChoosers::PreventRapidIncrease`). The time the trigger
 /// of a dense event fired before is set while the event runs (see
 /// `evolution::patches::Actions::RunEventsAndDenseTriggers`), as
 /// `EventsAndDenseTriggers::run_events` does for an element.

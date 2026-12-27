@@ -16,6 +16,7 @@
 #include "ParallelAlgorithms/Events/ObserveFields.hpp"
 #include "ParallelAlgorithms/Events/ObserveNorms.hpp"
 #include "ParallelAlgorithms/Events/ObserveTimeStep.hpp"
+#include "ParallelAlgorithms/Events/ObserveTimeStepVolume.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Event.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/EventsAndTriggers.hpp"
 #include "ParallelAlgorithms/EventsAndTriggers/Trigger.hpp"
@@ -71,6 +72,9 @@ struct RunsOnElements<::Events::ObserveNorms<Fields, NonTensorComputeTags,
     : std::true_type {};
 template <typename System, typename VariablesTags>
 struct RunsOnElements<::Events::ObserveTimeStep<System, VariablesTags>>
+    : std::true_type {};
+template <typename System>
+struct RunsOnElements<::dg::Events::ObserveTimeStepVolume<System>>
     : std::true_type {};
 template <size_t Dim, typename Fields, typename NonTensorComputeTags>
 struct RunsOnElements<

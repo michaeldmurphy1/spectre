@@ -162,6 +162,7 @@ EventsAndTriggersAtSlabs:
     Events:
       - ChangeFixedLtsRatio:
           StepChoosers:
+            - PreventRapidIncrease
             - Cfl:
                 SafetyFactor: 0.2
           DelayChange: 0

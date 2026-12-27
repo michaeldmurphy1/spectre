@@ -10,11 +10,14 @@
 #include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
+#include "DataStructures/DataBox/PrefixHelpers.hpp"
+#include "DataStructures/DataBox/Prefixes.hpp"
 #include "Domain/Creators/Tags/Domain.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Evolution/Patches/PatchState.hpp"
 #include "Parallel/GlobalCache.hpp"
 #include "Time/Tags/FixedLtsRatio.hpp"
+#include "Time/Tags/HistoryEvolvedVariables.hpp"
 #include "Time/Tags/StepperErrors.hpp"
 #include "Time/Tags/Time.hpp"
 #include "Time/Tags/TimeStep.hpp"
@@ -44,6 +47,41 @@ void set_stepper_errors(const Patch& patch, const gsl::not_null<BoxType*> box) {
         box);
   } else {
     (void)patch, (void)box;
+  }
+}
+
+// Sets the times and integration order of the history of the variables
+// `VariablesTag` in the element `box` to those of the history of the patch in
+// `patch_box`, without values (e.g. for `StepChoosers::PreventRapidIncrease`
+// and the integration order of `Events::ObserveTimeStepVolume`), if the
+// element box has it
+template <typename VariablesTag, typename PatchDbTagsList, typename BoxType>
+void set_history_times(const db::DataBox<PatchDbTagsList>& patch_box,
+                       const gsl::not_null<BoxType*> box) {
+  using HistoryTag = ::Tags::HistoryEvolvedVariables<VariablesTag>;
+  if constexpr (db::tag_is_retrievable_v<HistoryTag, BoxType> and
+                tmpl::size<::Tags::get_all_device_history_tags<
+                        typename db::DataBox<PatchDbTagsList>::tags_list>>::
+                        value > 0) {
+    const auto& patch_history =
+        db::get<evolution::patches::history_tag<PatchDbTagsList>>(patch_box);
+    db::mutate<HistoryTag>(
+        [&patch_history](const auto history) {
+          history->clear();
+          history->integration_order(patch_history.integration_order());
+          // One point per record: the untyped access to the history (e.g. of
+          // `StepChoosers::PreventRapidIncrease`) views the data of the
+          // records, which an empty `Variables` doesn't have
+          const db::prefix_variables<::Tags::dt, typename VariablesTag::type>
+              placeholder{1, 0.0};
+          for (size_t i = 0; i < patch_history.size(); ++i) {
+            history->insert(patch_history.step_id(i),
+                            HistoryTag::type::no_value, placeholder);
+          }
+        },
+        box);
+  } else {
+    (void)patch_box, (void)box;
   }
 }
 }  // namespace ElementBoxes_detail
@@ -110,7 +148,7 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
   // The elements step at the step of the patch (e.g. for
   // `evolution::dg::StepChoosers::FixedLtsRatio`), and have the error
   // estimates of the time stepper of the patch, the largest of its elements
-  // (e.g. for `StepChoosers::ErrorControl`)
+  // (e.g. for `StepChoosers::ErrorControl`), and the times of its history
   const auto set_time_stepping = [&box, &patch](const auto element_box) {
     if constexpr (db::tag_is_retrievable_v<::Tags::FixedLtsRatio,
                                            db::DataBox<DbTagsList>>) {
@@ -126,6 +164,8 @@ void for_each_element_box(const gsl::not_null<db::DataBox<DbTagsList>*> box_ptr,
     ElementBoxes_detail::set_stepper_errors<
         ::Tags::StepperErrors<typename Metavariables::system::variables_tag>>(
         patch, element_box);
+    ElementBoxes_detail::set_history_times<
+        typename Metavariables::system::variables_tag>(box, element_box);
   };
   const auto& element_ids = patch.patch_elements().element_ids();
   for (size_t i = 0;

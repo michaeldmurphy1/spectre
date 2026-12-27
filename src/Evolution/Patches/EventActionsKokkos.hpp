@@ -28,6 +28,7 @@
 #include "Evolution/DiscontinuousGalerkin/EqualRateLts/Tags/EqualRateRegions.hpp"
 #include "Evolution/Patches/ChangeFixedLtsRatio.hpp"
 #include "Evolution/Patches/CurrentPatchTable.hpp"
+#include "Evolution/Patches/DeviceHorizonVariablesKokkos.hpp"
 #include "Evolution/Patches/DeviceObservationsKokkos.hpp"
 #include "Evolution/Patches/ElementBoxesKokkos.hpp"
 #include "Evolution/Patches/ElementsWithPoints.hpp"
@@ -240,6 +241,82 @@ std::optional<std::vector<size_t>> sending_slots(
   return result;
 }
 
+// Runs the horizon finds `events` (see `IsHorizonFind`) of the elements of the
+// patch with their data in the inertial frame computed on the device (see
+// `device_compute::device_horizon_variables`): only for the elements that
+// send data (see `sending_slots`), whose DataBoxes (without the variables)
+// give the time of the horizon find and the mesh, as for an element.
+template <typename PatchTag, typename ParallelComponent, typename DbTagsList,
+          typename Metavariables>
+void find_horizons_on_device(
+    const std::vector<const Event*>& events,
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    Parallel::GlobalCache<Metavariables>& cache, const bool dense_output,
+    const std::optional<double>& previous_trigger_time) {
+  const Kokkos::Profiling::ScopedRegion region{
+      "patches::find_horizons_on_device"};
+  const auto& exec = Parallel::device_execution_space();
+  const double time = db::get<::Tags::Time>(*box);
+  std::vector<std::vector<size_t>> event_slots{};
+  event_slots.reserve(events.size());
+  std::vector<size_t> slots{};
+  for (const Event* const event : events) {
+    std::optional<std::vector<size_t>> sending = sending_slots<Metavariables>(
+        *event, db::get<PatchTag>(*box), time, cache);
+    ASSERT(sending.has_value(),
+           "Horizon finds decide which elements send data.");
+    slots.insert(slots.end(), sending->begin(), sending->end());
+    event_slots.push_back(std::move(*sending));
+  }
+  std::sort(slots.begin(), slots.end());
+  slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+  if (slots.empty()) {
+    return;
+  }
+  using Sources = typename PatchTag::type::device_observable_sources;
+  const Sources sources = with_state<PatchTag>(*box, [&](const auto&... state) {
+    return db::mutate<PatchTag>(
+        [&](const auto mutable_patch) {
+          return mutable_patch->observable_sources(
+              exec, state..., dense_output, time,
+              Parallel::get<::domain::Tags::FunctionsOfTime>(cache));
+        },
+        box);
+  });
+  const std::vector<device_compute::horizon_variables> horizon_variables =
+      device_compute::device_horizon_variables<Metavariables>(exec, sources,
+                                                              slots);
+  // The elements in the order of `slots`
+  size_t position = 0;
+  for_each_element_box<PatchTag>(
+      box, cache, ElementVariables::WithoutValues, slots,
+      [&](const auto& element_id, auto& element_box) {
+        const size_t slot = slots[position];
+        set_previous_trigger_time(make_not_null(&element_box),
+                                  previous_trigger_time);
+        auto observation_box =
+            make_observation_box<element_observation_compute_tags<
+                Metavariables, std::decay_t<decltype(element_box)>>>(
+                make_not_null(&element_box));
+        for (size_t k = 0; k < events.size(); ++k) {
+          if (not std::binary_search(event_slots[k].begin(),
+                                     event_slots[k].end(), slot)) {
+            continue;
+          }
+          call_with_dynamic_type<void, horizon_find_events<Metavariables>>(
+              events[k],
+              [&]<typename EventType>(const EventType* const derived_event) {
+                using time_tag = typename EventType::horizon_metavars::time_tag;
+                derived_event->send(
+                    get<time_tag>(observation_box),
+                    get<::Events::Tags::ObserverMesh<3>>(observation_box),
+                    element_id, horizon_variables[position], cache);
+              });
+        }
+        ++position;
+      });
+}
+
 // Runs the `events` on each element of the patch, as
 // `EventsAndTriggers::run_events` does for an element (the interpolation
 // events on only the elements with target points, see
@@ -295,6 +372,24 @@ void run_events_on_elements(
     if (not device_events.empty()) {
       observe_norms_on_device<PatchTag, ParallelComponent>(
           device_events, box, cache, observation_value, dense_output);
+    }
+    // With the observations on the device, the data of the horizon finds too
+    if constexpr (tmpl::size<horizon_find_events<Metavariables>>::value > 0) {
+      if (Parallel::get<Tags::ObserveOnDevice>(cache)) {
+        std::vector<const Event*> horizon_finds{};
+        std::erase_if(host_events, [&horizon_finds](const Event* const event) {
+          if (EventsOnElements_detail::is_one_of<
+                  horizon_find_events<Metavariables>>(*event)) {
+            horizon_finds.push_back(event);
+            return true;
+          }
+          return false;
+        });
+        if (not horizon_finds.empty()) {
+          find_horizons_on_device<PatchTag, ParallelComponent>(
+              horizon_finds, box, cache, dense_output, previous_trigger_time);
+        }
+      }
     }
     if (not device_field_events.empty()) {
       observe_fields_on_device<PatchTag, ParallelComponent>(

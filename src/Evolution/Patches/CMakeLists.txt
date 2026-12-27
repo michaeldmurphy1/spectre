@@ -14,6 +14,8 @@ spectre_target_headers(
   CurrentPatchTable.hpp
   DeviceComputeTagsKokkos.hpp
   DeviceComputeTagsKokkos.tpp
+  DeviceHorizonVariablesKokkos.hpp
+  DeviceHorizonVariablesKokkos.tpp
   DeviceObservationsKokkos.hpp
   DeviceOutboxesKokkos.hpp
   ElementBoxesKokkos.hpp

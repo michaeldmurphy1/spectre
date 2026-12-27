@@ -81,6 +81,19 @@ struct RunsOnElements<intrp::Events::InterpolateWithoutInterpComponent<
     Dim, InterpolationTargetTag, SourceVarTags>> : std::true_type {};
 /// \endcond
 
+/// Whether `T` is an `ah::Events::FindApparentHorizon` (also as the events of
+/// control systems wrap it), whose data patches can compute on the device (see
+/// `EventActions_detail::find_horizons_on_device`)
+template <typename T>
+struct IsHorizonFind : std::false_type {};
+/// \cond
+template <typename T>
+struct IsHorizonFind<NonFactoryCreatableWrapper<T>> : IsHorizonFind<T> {};
+template <typename HorizonMetavars>
+struct IsHorizonFind<ah::Events::FindApparentHorizon<HorizonMetavars>>
+    : std::true_type {};
+/// \endcond
+
 /// The events that the elements of a patch run at the times of dense
 /// triggers, on their DataBox with the dense output (a subset of
 /// `RunsOnElements`)
@@ -168,6 +181,12 @@ template <typename Metavariables>
 using reduction_events = tmpl::filter<
     tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
     EventsOnElements_detail::IsReductionOverElements<tmpl::_1>>;
+
+/// The horizon finds of the executable (see `IsHorizonFind`)
+template <typename Metavariables>
+using horizon_find_events = tmpl::filter<
+    tmpl::at<typename Metavariables::factory_creation::factory_classes, Event>,
+    IsHorizonFind<tmpl::_1>>;
 
 /// Whether `T` is an `Events::ObserveNorms`
 template <typename T>

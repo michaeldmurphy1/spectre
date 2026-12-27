@@ -5,7 +5,8 @@
 // `evolution::patches::device_compute`), instantiated for the events of
 // `EvolveGhNoBlackHolePatches`, or `EvolveGhSingleBlackHolePatches` (with
 // `SINGLE_BLACK_HOLE`) or `EvolveGhBinaryBlackHolePatches` (with
-// `BINARY_BLACK_HOLE`). It is in its own file so that the kernels of all
+// `BINARY_BLACK_HOLE`), and of the data of horizon finds on the device for the
+// latter two. It is in its own file so that the kernels of all
 // observable tensors don't add to the compilation of the executable's main
 // file.
 
@@ -17,6 +18,7 @@
 #include "Evolution/Executables/GeneralizedHarmonic/EvolveGhNoBlackHolePatches.hpp"
 #endif
 #include "Evolution/Patches/DeviceComputeTagsKokkos.tpp"
+#include "Evolution/Patches/DeviceHorizonVariablesKokkos.tpp"
 
 #include <string>
 #include <vector>
@@ -90,3 +92,11 @@ template evolution::patches::device_compute::DeviceTensors
 evolution::patches::device_compute::device_tensors<metavariables, sources>(
     const Kokkos::DefaultExecutionSpace& exec, const sources& sources,
     const std::vector<std::string>& tensor_names, size_t elements_per_chunk);
+#if (defined(SINGLE_BLACK_HOLE) and SINGLE_BLACK_HOLE) or \
+    (defined(BINARY_BLACK_HOLE) and BINARY_BLACK_HOLE)
+template std::vector<evolution::patches::device_compute::horizon_variables>
+evolution::patches::device_compute::device_horizon_variables<metavariables,
+                                                             sources>(
+    const Kokkos::DefaultExecutionSpace& exec, const sources& sources,
+    const std::vector<size_t>& slots, size_t elements_per_chunk);
+#endif

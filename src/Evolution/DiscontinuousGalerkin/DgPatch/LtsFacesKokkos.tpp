@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -355,6 +356,15 @@ LtsFaces<PackagedTags, CorrectionTags>::LtsFaces(
 }
 
 template <typename PackagedTags, typename CorrectionTags>
+size_t LtsFaces<PackagedTags, CorrectionTags>::max_step_quotient() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const text = std::getenv("SPECTRE_LTS_MAX_STEP_QUOTIENT");
+  return text == nullptr
+             ? 8
+             : static_cast<size_t>(std::strtoull(text, nullptr, 10));
+}
+
+template <typename PackagedTags, typename CorrectionTags>
 size_t LtsFaces<PackagedTags, CorrectionTags>::number_of_buffers(
     const evolution::patches::PatchTable<3>& patch_table) {
   for (size_t patch = 1; patch < patch_table.number_of_patches(); ++patch) {
@@ -365,7 +375,7 @@ size_t LtsFaces<PackagedTags, CorrectionTags>::number_of_buffers(
       // substeps of one of the neighbor's steps and a few more before the
       // neighbor reads them. Twice that, so the patch can't overwrite a
       // substep the neighbor still needs.
-      return 4 * max_step_quotient + 4;
+      return 4 * max_step_quotient() + 4;
     }
   }
   return 2;
@@ -597,14 +607,14 @@ size_t LtsFaces<PackagedTags, CorrectionTags>::insert_remote(
       not self_starting_ and not ::SelfStart::is_self_starting(time_step_id) and
       not ::SelfStart::is_self_starting(next_time_step_id) and
       std::max(step_, neighbor_step) >
-          1.5 * static_cast<double>(max_step_quotient) *
+          1.5 * static_cast<double>(max_step_quotient()) *
               std::min(step_, neighbor_step)) {
     ERROR("The patch " << patch_ << " steps by " << step_
                        << " and its neighbor patch " << neighbor->patch
                        << " by " << neighbor_step
                        << ", but local time stepping in patches supports "
                           "steps of neighbors that differ by at most a factor "
-                       << max_step_quotient << ".");
+                       << max_step_quotient() << ".");
   }
   const size_t slot =
       neighbor->history.insert_remote(time_step_id, integration_order);

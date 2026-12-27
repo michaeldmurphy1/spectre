@@ -131,8 +131,10 @@ class LtsFaces {
            size_t number_of_buffers, BoundaryTerms boundary_terms);
 
   /// The largest factor by which the steps of neighbor patches may differ
-  /// (an ERROR otherwise, see `number_of_buffers()`)
-  static constexpr size_t max_step_quotient = 8;
+  /// (an ERROR otherwise, see `number_of_buffers()`): 8, or the environment
+  /// variable `SPECTRE_LTS_MAX_STEP_QUOTIENT` (larger factors take more
+  /// memory for the outboxes)
+  static size_t max_step_quotient();
 
   /// The number of substeps of the outboxes for local time stepping (an
   /// upper bound of how many substeps a patch can write before a neighbor

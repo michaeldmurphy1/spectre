@@ -150,6 +150,31 @@ void record_value_on_device(const Kokkos::DefaultExecutionSpace& exec,
   Kokkos::deep_copy(exec, record.value, value);
 }
 
+namespace TimeStepperOnDevice_detail {
+// Adds the `new_errors` of the elements to their `errors`, as `UpdateU`
+inline void record_stepper_errors(
+    const gsl::not_null<
+        std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>*>
+        errors,
+    const std::vector<std::optional<StepperErrorEstimate>>& new_errors) {
+  // The history holds the batch as a single element (see
+  // `history_values_of_batches`), so its estimate is that of all elements
+  for (size_t e = 0; e < errors->size(); ++e) {
+    const auto& new_error = new_errors[new_errors.size() == 1 ? 0 : e];
+    auto& element_errors = (*errors)[e];
+    if (new_error.has_value()) {
+      // Save the previous error if there was one, but not if this is a retry
+      // of the same step.
+      if (element_errors[1].has_value() and
+          element_errors[1]->step_time != new_error->step_time) {
+        element_errors[0] = element_errors[1];
+      }
+      element_errors[1].emplace(*new_error);
+    }
+  }
+}
+}  // namespace TimeStepperOnDevice_detail
+
 /*!
  * \ingroup TimeSteppersGroup
  * \brief Updates the variables `vars` of a batch of elements with the time
@@ -165,7 +190,10 @@ void record_value_on_device(const Kokkos::DefaultExecutionSpace& exec,
  *
  * The update is written to `vars` on the device in `exec`. With error
  * estimates, this waits for `exec` to complete, since the estimates are needed
- * on the host. The coefficients are passed to the kernel through
+ * on the host, unless `pending` is given: then the estimates are copied to it
+ * without waiting, and `record_pending_stepper_errors` adds them to the
+ * `errors` after the device was waited for (before the next update). The
+ * coefficients are passed to the kernel through
  * `DeviceHistory::step_coefficients_parameters()`, so the device must have
  * been waited for since the last update of this `history` (see
  * `DeviceParameters`), e.g. once per substep.
@@ -181,7 +209,8 @@ void update_u_on_device(
     const TimeStepper& time_stepper, const TimeStepId& time_step_id,
     const TimeStepId& next_time_step_id, const TimeDelta& time_step,
     const bool error_estimates_enabled,
-    const StepperErrorTolerances& stepper_tolerances) {
+    const StepperErrorTolerances& stepper_tolerances,
+    PendingStepperErrors<>* const pending = nullptr) {
   if (::SelfStart::step_unused(time_step_id, next_time_step_id)) {
     return;
   }
@@ -207,22 +236,25 @@ void update_u_on_device(
   const auto new_errors = apply_step_coefficients_on_device(
       exec, result, history->device_view(),
       time_stepper.step_coefficients(history->times(), time_step, tolerances),
-      tolerances, history->step_coefficients_parameters());
+      tolerances, history->step_coefficients_parameters(), pending);
   errors->resize(vars->number_of_elements());
-  // The history holds the batch as a single element (see
-  // `history_values_of_batches`), so its estimate is that of all elements
-  for (size_t e = 0; e < vars->number_of_elements(); ++e) {
-    const auto& new_error = new_errors[new_errors.size() == 1 ? 0 : e];
-    auto& element_errors = (*errors)[e];
-    if (new_error.has_value()) {
-      // Save the previous error if there was one, but not if this is a retry
-      // of the same step.
-      if (element_errors[1].has_value() and
-          element_errors[1]->step_time != new_error->step_time) {
-        element_errors[0] = element_errors[1];
-      }
-      element_errors[1].emplace(*new_error);
-    }
+  TimeStepperOnDevice_detail::record_stepper_errors(errors, new_errors);
+}
+
+/*!
+ * \ingroup TimeSteppersGroup
+ * \brief Add the error estimates of an earlier `update_u_on_device` that
+ * `pending` holds to the `errors` of the elements, as that call would have
+ * without `pending`. The device must have been waited for since.
+ */
+inline void record_pending_stepper_errors(
+    const gsl::not_null<
+        std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>*>
+        errors,
+    const gsl::not_null<PendingStepperErrors<>*> pending) {
+  if (pending->pending) {
+    TimeStepperOnDevice_detail::record_stepper_errors(
+        errors, take_pending_stepper_errors(pending));
   }
 }
 

@@ -23,6 +23,7 @@
 #include "Time/TimeStepperOnDeviceKokkos.hpp"
 #include "Time/TimeSteppers/LtsTimeStepper.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
+#include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Serialization/PupStlCpp17.hpp"
 
@@ -260,12 +261,23 @@ void DgPatchCore<PackagedTags, EvolvedTags, BoundaryPolicy>::
         const TimeStepId& next_time_step_id, const TimeDelta& time_step) {
   {
     const Kokkos::Profiling::ScopedRegion region{label_ + "::Patch::update_u"};
+    // The estimates of the last update, which the patch waited for since
+    TimeSteppers::record_pending_stepper_errors(
+        make_not_null(&stepper_errors_),
+        make_not_null(&pending_stepper_errors_));
+    // Only the step choosers of the events at slabs use the estimates (see
+    // `evolution::patches::stepper_error_tolerances()`), so only the steps
+    // that end at a slab wait for them; the others record them at the next
+    // update. All steps estimate the errors, as on the host.
     TimeSteppers::update_u_on_device(
         exec, evolved_variables, make_not_null(&stepper_errors_), history,
         time_stepper, time_step_id, next_time_step_id, time_step,
         stepper_tolerances_.estimates !=
             StepperErrorTolerances::Estimates::None,
-        stepper_tolerances_);
+        stepper_tolerances_,
+        (time_step_id.step_time() + time_step).is_at_slab_boundary()
+            ? nullptr
+            : &pending_stepper_errors_);
   }
   if (faces_.has_lts_faces()) {
     // As `evolution::dg::Actions::ApplyLtsBoundaryCorrections` after the
@@ -335,6 +347,10 @@ DgPatchCore<PackagedTags, EvolvedTags, BoundaryPolicy>::initial_history(
 
 template <typename PackagedTags, typename EvolvedTags, typename BoundaryPolicy>
 void DgPatchCore<PackagedTags, EvolvedTags, BoundaryPolicy>::pup(PUP::er& p) {
+  // The steps that end at a slab (where checkpoints are) record their
+  // estimates themselves
+  ASSERT(not pending_stepper_errors_.pending,
+         "Error estimates of the time stepper are pending.");
   p | faces_;
   p | stepper_errors_;
 }

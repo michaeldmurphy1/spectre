@@ -15,6 +15,7 @@
 #include "Time/History.hpp"
 #include "Time/StepperErrorEstimate.hpp"
 #include "Time/StepperErrorTolerances.hpp"
+#include "Time/Time.hpp"
 #include "Time/TimeSteppers/HistoryCoefficients.hpp"
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
@@ -219,6 +220,56 @@ using StepCoefficientsParameters =
     DeviceParameters<HistoryCoefficientsKokkos_detail::StepParameters,
                      MemorySpace>;
 
+/*!
+ * \ingroup TimeSteppersGroup
+ * \brief The error estimates of an update whose copy to the host may still be
+ * in progress (see `apply_step_coefficients_on_device`).
+ *
+ * \details The largest error measures are copied from `device` to the pinned
+ * `host` buffer without waiting for the device, and `pending` is set. They
+ * can be read with `take_pending_stepper_errors` after the device was waited
+ * for. The buffers are allocated once (for the largest batch) and reused.
+ */
+template <typename MemorySpace =
+              typename Kokkos::DefaultExecutionSpace::memory_space>
+struct PendingStepperErrors {
+  Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace> device{};
+  Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::SharedHostPinnedSpace>
+      host{};
+  bool pending = false;
+  size_t number_of_elements = 0;
+  Time step_time{};
+  TimeDelta step_size{};
+  size_t order = 0;
+  size_t number_of_lower_orders = 0;
+  std::array<size_t, HistoryCoefficientsKokkos_detail::max_error_orders>
+      lower_orders{};
+};
+
+/// \ingroup TimeSteppersGroup
+/// The error estimates of each element that `pending` holds (see
+/// `PendingStepperErrors`), which are no longer pending afterwards. The device
+/// must have been waited for since they were computed.
+template <typename MemorySpace>
+std::vector<std::optional<StepperErrorEstimate>> take_pending_stepper_errors(
+    const gsl::not_null<PendingStepperErrors<MemorySpace>*> pending) {
+  std::vector<std::optional<StepperErrorEstimate>> result(
+      pending->number_of_elements);
+  if (not pending->pending) {
+    return result;
+  }
+  pending->pending = false;
+  for (size_t e = 0; e < pending->number_of_elements; ++e) {
+    auto& estimate = result[e].emplace(pending->step_time, pending->step_size,
+                                       pending->order, pending->host(e, 0));
+    for (size_t k = 0; k < pending->number_of_lower_orders; ++k) {
+      gsl::at(estimate.errors, gsl::at(pending->lower_orders, k))
+          .emplace(pending->host(e, 1 + k));
+    }
+  }
+  return result;
+}
+
 /// \ingroup TimeSteppersGroup
 /// Apply \p combination to the data in \p history on the device for a
 /// batch of elements, storing the result in \p result.  This is the
@@ -273,7 +324,9 @@ void apply_history_linear_combination_on_device(
  * the kernel through \p parameters, so the kernel's arguments don't
  * change between calls.  See `DeviceParameters` for when \p parameters
  * can be reused.  With error estimates, this waits for \p exec, since the
- * estimates are needed on the host.
+ * estimates are needed on the host, unless \p pending is given: then the
+ * estimates are copied to it without waiting (see `PendingStepperErrors`) and
+ * the returned estimates are empty.
  */
 template <typename ExecutionSpace>
 std::vector<std::optional<StepperErrorEstimate>>
@@ -285,7 +338,9 @@ apply_step_coefficients_on_device(
     const StepperErrorTolerances& tolerances,
     const gsl::not_null<
         StepCoefficientsParameters<typename ExecutionSpace::memory_space>*>
-        parameters) {
+        parameters,
+    PendingStepperErrors<typename ExecutionSpace::memory_space>* const pending =
+        nullptr) {
   using MemorySpace = typename ExecutionSpace::memory_space;
   using HistoryCoefficientsKokkos_detail::max_error_orders;
   const size_t number_of_values = u.extent(0);
@@ -350,9 +405,27 @@ apply_step_coefficients_on_device(
   // One team per element reduces the error measures of that element.
   // Column 0 is the estimate at the stepper order, followed by the
   // lower orders.
-  const Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace> largest_errors(
-      Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "largest_errors"),
-      number_of_elements, 1 + number_of_lower_orders);
+  Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace> largest_errors{};
+  if (pending == nullptr) {
+    largest_errors = Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "largest_errors"),
+        number_of_elements, 1 + number_of_lower_orders);
+  } else {
+    if (pending->device.extent(0) != number_of_elements or
+        pending->device.extent(1) != 1 + number_of_lower_orders) {
+      pending->device =
+          Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>(
+              Kokkos::view_alloc(Kokkos::WithoutInitializing, exec,
+                                 "pending largest_errors"),
+              number_of_elements, 1 + number_of_lower_orders);
+      pending->host = Kokkos::View<double**, Kokkos::LayoutRight,
+                                   Kokkos::SharedHostPinnedSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, exec,
+                             "pending largest_errors on the host"),
+          number_of_elements, 1 + number_of_lower_orders);
+    }
+    largest_errors = pending->device;
+  }
   using TeamPolicy = Kokkos::TeamPolicy<ExecutionSpace>;
   Kokkos::parallel_for(
       "apply_step_coefficients_on_device",
@@ -390,6 +463,17 @@ apply_step_coefficients_on_device(
         }
       });
 
+  if (pending != nullptr) {
+    Kokkos::deep_copy(exec, pending->host, pending->device);
+    pending->pending = true;
+    pending->number_of_elements = number_of_elements;
+    pending->step_time = error_coefficients.step_time;
+    pending->step_size = error_coefficients.step_size;
+    pending->order = error_coefficients.order;
+    pending->number_of_lower_orders = number_of_lower_orders;
+    pending->lower_orders = lower_orders;
+    return result;
+  }
   const auto host_largest_errors =
       Kokkos::create_mirror_view(Kokkos::WithoutInitializing, largest_errors);
   Kokkos::deep_copy(exec, host_largest_errors, largest_errors);

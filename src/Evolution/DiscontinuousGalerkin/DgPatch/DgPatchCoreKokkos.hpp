@@ -28,6 +28,7 @@
 #include "Time/DeviceHistoryKokkos.hpp"
 #include "Time/StepperErrorEstimate.hpp"
 #include "Time/StepperErrorTolerances.hpp"
+#include "Time/TimeSteppers/HistoryCoefficientsKokkos.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Kokkos/KokkosCore.hpp"
 #include "Utilities/TMPL.hpp"
@@ -363,6 +364,9 @@ class DgPatchCore {
   StepperErrorTolerances stepper_tolerances_{};
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       stepper_errors_{};
+  // The error estimates of the last update, if it didn't wait for them (see
+  // `update_u_and_filter()`)
+  TimeSteppers::PendingStepperErrors<> pending_stepper_errors_{};
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

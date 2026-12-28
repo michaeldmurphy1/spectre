@@ -135,6 +135,10 @@ void test_stepper(const TimeStepper& stepper,
   std::vector<std::array<std::optional<StepperErrorEstimate>, 2>>
       device_errors{};
 
+  // Alternately waiting for the estimates and taking them as pending
+  TimeSteppers::PendingStepperErrors<> pending{};
+  bool use_pending = false;
+
   size_t dense_outputs = 0;
   bool record_in_place = false;
   TimeStepId time_step_id(true, 0, slab.start());
@@ -204,8 +208,14 @@ void test_stepper(const TimeStepper& stepper,
     TimeSteppers::update_u_on_device(
         exec, make_not_null(&device_vars), make_not_null(&device_errors),
         make_not_null(&device_history), stepper, time_step_id,
-        next_time_step_id, time_step, true, tolerances);
+        next_time_step_id, time_step, true, tolerances,
+        use_pending ? &pending : nullptr);
     const auto updated = to_host(device_vars);
+    // The copy to the host waited for the device
+    TimeSteppers::record_pending_stepper_errors(make_not_null(&device_errors),
+                                                make_not_null(&pending));
+    CHECK_FALSE(pending.pending);
+    use_pending = not use_pending;
     REQUIRE(device_errors.size() == number_of_elements);
     for (size_t e = 0; e < number_of_elements; ++e) {
       CAPTURE(e);

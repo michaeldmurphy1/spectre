@@ -710,9 +710,12 @@ size_t LtsFaces<PackagedTags, CorrectionTags>::coupling(
     const size_t face = neighbor->faces[i];
     auto& storage = neighbor->couplings[i];
     if (entry >= storage.extent(3)) {
-      Kokkos::resize(Kokkos::view_alloc(exec), storage, storage.extent(0),
-                     storage.extent(1), storage.extent(2),
-                     std::max(size_t{8}, 2 * storage.extent(3)));
+      // In steps of a quarter, since the couplings of the faces between
+      // regions with very different steps take much device memory
+      Kokkos::resize(
+          Kokkos::view_alloc(exec), storage, storage.extent(0),
+          storage.extent(1), storage.extent(2),
+          storage.extent(3) + std::max(size_t{8}, storage.extent(3) / 4));
     }
     // The boundary corrections of the pair's faces (on their mortars, then
     // projected onto the faces), filtered as `compute_correction_coupling`

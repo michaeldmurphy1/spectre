@@ -860,8 +860,8 @@ void check_device_filter(const Filter& filter, const Mesh<3>& mesh) {
   const std::vector<size_t> slots{0, 2};
   auto device_filter = evolution::dg::dg_patch::make_device_filter(
       filter, mesh, face_directions, slots, 3);
-  CHECK(device_filter.filters_volume(false));
-  CHECK(device_filter.filters_faces(false));
+  CHECK(device_filter.filters_volume(false, 0));
+  CHECK(device_filter.filters_faces(false, 0));
   check_filtered(
       mesh.number_of_grid_points(), slots,
       [&](const auto& exec, const auto& values) {
@@ -923,10 +923,23 @@ void test_device_filters() {
   const Mesh<3> mesh{4, Basis::Legendre, Quadrature::GaussLobatto};
   const auto device_filter = evolution::dg::dg_patch::make_device_filter(
       every_step, mesh, evolution::dg::dg_patch::face_directions(mesh), {1}, 3);
-  CHECK(device_filter.filters_volume(true));
-  CHECK_FALSE(device_filter.filters_volume(false));
-  CHECK_FALSE(device_filter.filters_faces(true));
+  CHECK(device_filter.filters_volume(true, 0));
+  CHECK(device_filter.filters_volume(true, 3));
+  CHECK_FALSE(device_filter.filters_volume(false, 0));
+  CHECK_FALSE(device_filter.filters_faces(true, 0));
   CHECK(device_filter.slots() == std::vector<size_t>{1});
+  // A filter that acts at the end of every third step within a slab, as the
+  // host's filter with the number of the step within the slab
+  const Filters::Hypercube<3, FilterTags> every_third_step{
+      8, true, std::nullopt, false, false, 3, std::nullopt};
+  const auto third_step_filter = evolution::dg::dg_patch::make_device_filter(
+      every_third_step, mesh, evolution::dg::dg_patch::face_directions(mesh),
+      {1}, 3);
+  for (size_t step = 0; step < 10; ++step) {
+    CHECK(third_step_filter.filters_volume(true, step) ==
+          every_third_step.apply_volume_filter_on_this_step(step));
+    CHECK_FALSE(third_step_filter.filters_volume(false, step));
+  }
 }
 
 // The device projections to mortars and back are the host's

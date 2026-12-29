@@ -79,15 +79,11 @@ DeviceFilter make_device_filter(
   using FilterKokkos_detail::checked_filter_stages;
   using FilterKokkos_detail::dimension_kinds;
   using FilterKokkos_detail::variables_operator;
-  const DeviceFilter::Schedule schedule{
-      filter.apply_volume_filter_on_substep(),
-      filter.apply_volume_filter_on_this_step(0),
-      filter.apply_boundary_filter_on_substep(),
-      filter.apply_boundary_filter_on_this_step(0)};
-  const bool filters_volume =
-      schedule.volume_on_substep or schedule.volume_on_step;
-  const bool filters_faces =
-      schedule.boundary_on_substep or schedule.boundary_on_step;
+  const DeviceFilter::Schedule schedule = DeviceFilter::schedule_of(filter);
+  const bool filters_volume = schedule.volume_on_substep or
+                              schedule.volume_step_period.has_value();
+  const bool filters_faces = schedule.boundary_on_substep or
+                             schedule.boundary_step_period.has_value();
   if ((filters_volume or filters_faces) and filter.need_jacobians()) {
     ERROR("DG patches don't support the filter "
           << filter.name()

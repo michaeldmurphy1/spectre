@@ -326,6 +326,7 @@ class DgPatchCore {
   void restore(DgPatchCore&& checkpointed) {
     faces_.restore(std::move(checkpointed.faces_));
     stepper_errors_ = std::move(checkpointed.stepper_errors_);
+    step_number_within_slab_ = checkpointed.step_number_within_slab_;
   }
 
   /// The time stepper as an `LtsTimeStepper` (an ERROR if it isn't one)
@@ -367,6 +368,12 @@ class DgPatchCore {
   // The error estimates of the last update, if it didn't wait for them (see
   // `update_u_and_filter()`)
   TimeSteppers::PendingStepperErrors<> pending_stepper_errors_{};
+
+ protected:
+  // The number of the current step within its slab, as
+  // `::Tags::StepNumberWithinSlab` of an element (advanced as `AdvanceTime`
+  // does after each update), for the schedules of the filters
+  size_t step_number_within_slab_ = 0;
 };
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

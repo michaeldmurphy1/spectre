@@ -1,0 +1,234 @@
+# Distributed under the MIT License.
+# See LICENSE.txt for details.
+
+# KerrSchildDgPatchesShapeMap.yaml on spherical shells with a spherical-
+# harmonic basis (SphericalShells), whose grid also rotates, filtered as the
+# BBH pipeline filters its spherical shells (SphericalShell: TensorYlm filter
+# without an angular exponential, radial exponential, in the volume every 8
+# steps within a slab, so also on the first step of the self start but not
+# on its other steps, and on the boundary corrections every substep).
+
+Executable: EvolveGhNoBlackHolePatches
+Testing:
+  Check: parse;compare_with_host
+  Timeout: 240
+  Priority: Normal
+  RequiresKokkos: True
+
+# The output agrees with that of the host executable, which evolves all
+# elements on the host (see tools/CompareWithHost.py)
+HostComparison:
+  Executable: EvolveGhNoBlackHole3D
+  RemoveOptions: [Patches]
+  AddOptions:
+    ResourceInfo:
+      Singletons: Auto
+    Parallelization:
+      ElementDistribution: NumGridPoints
+    EventsAndTriggersAtCheckpoints:
+    Evolution:
+      LtsStepChoosers:
+    Amr:
+      Criteria:
+      EnableInBlocks: All
+      Policies:
+        EnforceTwoToOneBalanceInNormalDirection: true
+        Isotropy: Anisotropic
+        Limits:
+          RefinementLevel: Auto
+          NumPolynomialModes: Auto
+          FourierM: Auto
+          SphericalHarmonicL: Auto
+          ErrorBeyondLimits: False
+        AllowCoarsening: True
+      Verbosity: Quiet
+  Reductions:
+  - Subfile: Norms.dat
+  - Subfile: DenseNorms.dat
+  - Subfile: TimeSteps.dat
+    SkipColumns: [6, 7]
+  Volume: true
+  AbsoluteTolerance: 1e-14
+  RelativeTolerance: 1e-12
+
+---
+
+ResourceInfo:
+  AvoidGlobalProc0: false
+
+Evolution:
+  InitialTime: 0.0
+  InitialTimeStep: &initial_time_step 0.01
+  InitialSlabSize: *initial_time_step
+  MinimumTimeStep: 1e-7
+  LocalTimeStepping: Off
+  EqualRateRegions: None
+  TimeStepper:
+    AdamsMoultonPcMonotonic:
+      Order: 3
+  VariableOrderAlgorithm:
+    GoalOrder: 3
+
+PhaseChangeAndTriggers:
+
+InitialData: &InitialData
+  GeneralizedHarmonic(KerrSchild):
+    Mass: 1.0
+    Spin: [0.0, 0.0, 0.3]
+    Center: [0.0, 0.0, 0.0]
+    Velocity: [0.0, 0.0, 0.0]
+
+DomainCreator:
+  SphericalShells:
+    InnerRadius: 1.5
+    OuterRadius: 20.0
+    InitialRadialRefinement: 0
+    InitialNumberOfRadialGridPoints: 6
+    InitialSphericalHarmonicL: 8
+    RadialPartitioning: [3.0, 7.0]
+    RadialDistribution: Linear
+    TimeDependentMaps:
+      InitialTime: 0.0
+      ShapeMap:
+        LMax: 8
+        InitialValues:
+          Mass: 1.0
+          Spin: [0.0, 0.0, 0.3]
+        SizeInitialValues: [0.0, -0.01, 0.0]
+        CoefficientTruncationLimit: 1.0e-16
+      RotationMap:
+        InitialAngularVelocity: [0.0, 0.0, 0.1]
+      ExpansionMap: None
+      TranslationMap: None
+      TransitionRotScaleTrans: True
+      NumberOfRadialShellsWithShapeMap: Auto
+    InnerBoundaryCondition:
+      DemandOutgoingCharSpeeds:
+    OuterBoundaryCondition:
+      ConstraintPreservingBjorhus:
+        Type: ConstraintPreservingPhysical
+        IncomingWaveProfile: None
+
+EvolutionSystem:
+  GeneralizedHarmonic:
+    GaugeCondition:
+      DampedHarmonic:
+        SpatialDecayWidth: 17.0152695482514
+        Amplitudes: [1.0, 0.0, 1.0]
+        Exponents: [2, 2, 2]
+    DampingFunctionGamma0:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 3.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma1:
+      GaussianPlusConstant:
+        Constant: -1.0
+        Amplitude: 0.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+    DampingFunctionGamma2:
+      GaussianPlusConstant:
+        Constant: 0.001
+        Amplitude: 1.0
+        Width: 11.313708499
+        Center: [0.0, 0.0, 0.0]
+
+SpatialDiscretization:
+  DiscontinuousGalerkin:
+    Formulation: StrongInertial
+    Quadrature: GaussLobatto
+    Filtering:
+      - SphericalShell:
+          NumModesToKill: 4
+          AngularHalfPower: None
+          RadialHalfPower: 64
+          Enable: true
+          BlocksToFilter: All
+          VolumeFilterOnSubstep: false
+          BoundaryCorrectionFilterOnSubstep: true
+          VolumeFilterEveryNSteps: 8
+          BoundaryCorrectionFilterEveryNSteps: None
+  BoundaryCorrection:
+    UpwindPenalty:
+
+EventsAndTriggersAtSlabs:
+  - Trigger:
+      Slabs:
+        EvenlySpaced:
+          Interval: 1
+          Offset: 0
+    Events:
+      - ObserveTimeStep:
+          SubfileName: TimeSteps
+          PrintTimeToTerminal: False
+          ObservePerCore: False
+      - ObserveNorms:
+          SubfileName: Norms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+            - Name: Phi
+              NormType: L2Norm
+              Components: Individual
+            - Name: GaugeConstraint
+              NormType: L2Norm
+              Components: Individual
+            - Name: ThreeIndexConstraint
+              NormType: L2Norm
+              Components: Sum
+  - Trigger:
+      Slabs:
+        Specified:
+          Values: [10]
+    Events:
+      - ObserveFields:
+          SubfileName: VolumeData
+          VariablesToObserve:
+            - SpacetimeMetric
+            - Pi
+            - Phi
+          InterpolateToMesh: None
+          ProjectToMesh: None
+          CoordinatesFloatingPointType: Double
+          FloatingPointTypes: [Double]
+          BlocksToObserve: All
+      - Completion
+
+EventsAndTriggersAtSteps:
+
+# Observed by dense output between steps
+EventsAndDenseTriggers:
+  - Trigger:
+      Times:
+        Specified:
+          Values: [0.055]
+    Events:
+      - ObserveNorms:
+          SubfileName: DenseNorms
+          BlocksToObserve: All
+          ReductionScope: WholeDomain
+          TensorsToObserve:
+            - Name: SpacetimeMetric
+              NormType: L2Norm
+              Components: Individual
+            - Name: Pi
+              NormType: L2Norm
+              Components: Individual
+
+Patches:
+  MaxElementsPerDgPatch: 4
+  Partitions: Auto
+  ObserveOnDevice: false
+  TreatAllPatchesAsRemote: true
+
+Observers:
+  VolumeFileName: "GhKerrSchildDgPatchesShellsVolume"
+  ReductionFileName: "GhKerrSchildDgPatchesShellsReductions"

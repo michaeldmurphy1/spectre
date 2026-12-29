@@ -292,7 +292,14 @@ void DgPatchCore<PackagedTags, EvolvedTags, BoundaryPolicy>::
   // As `dg::Actions::SpectralFilter` after the update
   const Kokkos::Profiling::ScopedRegion region{label_ + "::filter"};
   faces_.filter_volume(exec, patch_elements_, evolved_variables->view(),
-                       next_time_step_id.substep() == 0);
+                       next_time_step_id.substep() == 0,
+                       step_number_within_slab_);
+  // As `AdvanceTime`
+  if (time_step_id.slab_number() != next_time_step_id.slab_number()) {
+    step_number_within_slab_ = 0;
+  } else if (next_time_step_id.substep() == 0) {
+    ++step_number_within_slab_;
+  }
 }
 
 template <typename PackagedTags, typename EvolvedTags, typename BoundaryPolicy>
@@ -353,6 +360,7 @@ void DgPatchCore<PackagedTags, EvolvedTags, BoundaryPolicy>::pup(PUP::er& p) {
          "Error estimates of the time stepper are pending.");
   p | faces_;
   p | stepper_errors_;
+  p | step_number_within_slab_;
 }
 }  // namespace evolution::dg::dg_patch
 #endif  // SPECTRE_KOKKOS

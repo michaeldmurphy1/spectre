@@ -429,7 +429,8 @@ void Patch<OrderedListOfPrimitiveRecoverySchemes>::prepare_send(
   // The faces that other patches read in device memory (complete after the
   // wait below, before the notices are sent)
   const size_t device_data_buffer =
-      faces_.write(exec, patch_elements_, next_time_step_id.substep() == 0);
+      faces_.write(exec, patch_elements_, next_time_step_id.substep() == 0,
+                   step_number_within_slab_);
   // The data of the elements with FD neighbors: the outboxes for the FD
   // patches (in the same buffer as the faces exchanged with DG patches), and
   // the first steps of the reconstruction of the neighbors' data

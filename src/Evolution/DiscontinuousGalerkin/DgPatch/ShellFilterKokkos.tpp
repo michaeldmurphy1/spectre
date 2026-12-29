@@ -38,15 +38,11 @@ DeviceShellFilter make_device_shell_filter(
     const Filters::SphericalShell<FilterTags>& filter, const Mesh<3>& mesh,
     const std::vector<Direction<3>>& face_directions, std::vector<size_t> slots,
     const size_t number_of_elements, const ShellFilterPieces& pieces) {
-  const DeviceFilter::Schedule schedule{
-      .volume_on_substep = filter.apply_volume_filter_on_substep(),
-      .volume_on_step = filter.apply_volume_filter_on_this_step(0),
-      .boundary_on_substep = filter.apply_boundary_filter_on_substep(),
-      .boundary_on_step = filter.apply_boundary_filter_on_this_step(0)};
-  const bool filters_volume =
-      schedule.volume_on_substep or schedule.volume_on_step;
-  const bool filters_faces =
-      schedule.boundary_on_substep or schedule.boundary_on_step;
+  const DeviceFilter::Schedule schedule = DeviceFilter::schedule_of(filter);
+  const bool filters_volume = schedule.volume_on_substep or
+                              schedule.volume_step_period.has_value();
+  const bool filters_faces = schedule.boundary_on_substep or
+                             schedule.boundary_step_period.has_value();
   const size_t l_max = mesh.extents(1) - 1;
   ylm::TensorYlm::FilterMatrixHolder matrices{};
   ylm::TensorYlm::fill_tensor_ylm_filters<FilterTags>(

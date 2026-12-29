@@ -137,10 +137,13 @@ DgPatchFaces<PackagedTags, CorrectionTags>::DgPatchFaces(
   for (size_t slot = 0; slot < number_of_elements; ++slot) {
     const auto& filter = *filters[slot];
     if (dynamic_cast<const Filters::None<3, FilterTags>*>(&filter) != nullptr or
-        not(filter.apply_volume_filter_on_substep() or
-            filter.apply_volume_filter_on_this_step(0) or
-            filter.apply_boundary_filter_on_substep() or
-            filter.apply_boundary_filter_on_this_step(0))) {
+        [&filter]() {
+          const auto schedule = DeviceFilter::schedule_of(filter);
+          return not(schedule.volume_on_substep or
+                     schedule.volume_step_period.has_value() or
+                     schedule.boundary_on_substep or
+                     schedule.boundary_step_period.has_value());
+        }()) {
       continue;
     }
     // Groups of the same filter and mesh, with the slots of the elements
@@ -749,8 +752,10 @@ DgPatchFaces<PackagedTags, CorrectionTags>::DgPatchFaces(
 template <typename PackagedTags, typename CorrectionTags>
 size_t DgPatchFaces<PackagedTags, CorrectionTags>::write(
     const Kokkos::DefaultExecutionSpace& exec,
-    const DgPatchElements& /*elements*/, const bool step_complete) {
+    const DgPatchElements& /*elements*/, const bool step_complete,
+    const size_t step_number_within_slab) {
   step_complete_ = step_complete;
+  step_number_within_slab_ = step_number_within_slab;
   // The packaged data on the mortars onto which it's projected, which the
   // neighbors of exchanged faces read too
   for (MortarFaces& faces : mortar_faces_) {
@@ -1071,23 +1076,24 @@ void DgPatchFaces<PackagedTags, CorrectionTags>::add_lts_dense_output(
 template <typename PackagedTags, typename CorrectionTags>
 void DgPatchFaces<PackagedTags, CorrectionTags>::filter_volume(
     const Kokkos::DefaultExecutionSpace& exec, const DgPatchElements& elements,
-    const View& variables, const bool step_complete) {
+    const View& variables, const bool step_complete,
+    const size_t step_number_within_slab) {
   // As `dg::Actions::SpectralFilter` after the update
   if (elements.has_several_meshes()) {
     for (const auto& filter : several_meshes_filters_) {
-      if (filter.filters_volume(step_complete)) {
+      if (filter.filters_volume(step_complete, step_number_within_slab)) {
         filter.apply_in_volume(exec, variables);
       }
     }
   } else {
     for (auto& filter : filters_) {
-      if (filter.filters_volume(step_complete)) {
+      if (filter.filters_volume(step_complete, step_number_within_slab)) {
         filter.apply_in_volume(exec, variables);
       }
     }
   }
   for (size_t k = 0; k < shell_filters_.size(); ++k) {
-    if (shell_filters_[k].filters_volume(step_complete)) {
+    if (shell_filters_[k].filters_volume(step_complete, step_number_within_slab)) {
       shell_filters_[k].apply_in_volume(
           exec, elements.meshes().segment(variables, shell_filter_meshes_[k]),
           shell_filter_geometry(elements, shell_filter_meshes_[k]));
@@ -1103,19 +1109,19 @@ void DgPatchFaces<PackagedTags, CorrectionTags>::filter_corrections(
   const auto& meshes = elements.meshes();
   if (meshes.has_several_meshes()) {
     for (const auto& filter : several_meshes_filters_) {
-      if (filter.filters_faces(step_complete_)) {
+      if (filter.filters_faces(step_complete_, step_number_within_slab_)) {
         filter.apply_on_face(exec, face, corrections);
       }
     }
   } else {
     for (auto& filter : filters_) {
-      if (filter.filters_faces(step_complete_)) {
+      if (filter.filters_faces(step_complete_, step_number_within_slab_)) {
         filter.apply_on_face(exec, face, corrections);
       }
     }
   }
   for (size_t k = 0; k < shell_filters_.size(); ++k) {
-    if (not shell_filters_[k].filters_faces(step_complete_)) {
+    if (not shell_filters_[k].filters_faces(step_complete_, step_number_within_slab_)) {
       continue;
     }
     // Only the faces of the group

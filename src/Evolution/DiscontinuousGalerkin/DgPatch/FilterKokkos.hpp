@@ -99,13 +99,77 @@ class DeviceFilter {
  public:
   using View = Kokkos::View<double***, Kokkos::LayoutStride>;
 
-  /// When the filter acts, as `Filters::Filter` says for step number 0
+  /// When the filter acts, as `Filters::Filter` says: on every substep, or
+  /// at the end of the steps whose number within their slab is a multiple of
+  /// the period (see `step_period`)
   struct Schedule {
     bool volume_on_substep = false;
-    bool volume_on_step = false;
+    std::optional<size_t> volume_step_period{};
     bool boundary_on_substep = false;
-    bool boundary_on_step = false;
+    std::optional<size_t> boundary_step_period{};
+
+    /// Whether the filter acts in the volume (on the faces) in a substep,
+    /// which completes a step or not, of the step `step_number` within its
+    /// slab (as `::Tags::StepNumberWithinSlab`)
+    bool volume(const bool step_complete, const size_t step_number) const {
+      return volume_on_substep or
+             (step_complete and volume_step_period.has_value() and
+              step_number % *volume_step_period == 0);
+    }
+    bool boundary(const bool step_complete, const size_t step_number) const {
+      return boundary_on_substep or
+             (step_complete and boundary_step_period.has_value() and
+              step_number % *boundary_step_period == 0);
+    }
   };
+
+  /// The schedule of the `filter` (a `Filters::Filter`)
+  template <typename Filter>
+  static Schedule schedule_of(const Filter& filter) {
+    return {.volume_on_substep = filter.apply_volume_filter_on_substep(),
+            .volume_step_period = step_period(
+                [&filter](const size_t step) {
+                  return filter.apply_volume_filter_on_this_step(step);
+                },
+                filter.name()),
+            .boundary_on_substep = filter.apply_boundary_filter_on_substep(),
+            .boundary_step_period = step_period(
+                [&filter](const size_t step) {
+                  return filter.apply_boundary_filter_on_this_step(step);
+                },
+                filter.name())};
+  }
+
+  /// The period of the steps on which `on_this_step(step_number)` is true,
+  /// for filters that act on the steps whose number within their slab is a
+  /// multiple of a period (all of them so far), or `std::nullopt` if it is
+  /// never true. ERRORs if it isn't periodic over the first steps.
+  template <typename OnThisStep>
+  static std::optional<size_t> step_period(const OnThisStep& on_this_step,
+                                           const std::string& name) {
+    constexpr size_t checked_steps = 1024;
+    std::optional<size_t> period{};
+    if (on_this_step(0)) {
+      period = checked_steps;
+      for (size_t step = 1; step < checked_steps; ++step) {
+        if (on_this_step(step)) {
+          period = step;
+          break;
+        }
+      }
+    }
+    for (size_t step = 0; step < checked_steps; ++step) {
+      if (on_this_step(step) != (period.has_value() and step % *period == 0)) {
+        ERROR(
+            "DG patches only support filters that act on the steps whose "
+            "number within their slab is a multiple of a period, but the "
+            "filter "
+            << name << " acts on step " << step << " "
+            << (on_this_step(step) ? "and" : "but not") << " on step 0.");
+      }
+    }
+    return period;
+  }
 
   DeviceFilter() = default;
   /// The filter with the `volume` stages (none if it doesn't filter the
@@ -137,10 +201,10 @@ class DeviceFilter {
   }
   /// @}
 
-  /// Whether the filter acts in the volume (on the faces) in a substep that
-  /// completes a step or not
-  bool filters_volume(bool step_complete) const;
-  bool filters_faces(bool step_complete) const;
+  /// Whether the filter acts in the volume (on the faces) in a substep, which
+  /// completes a step or not, of the step `step_number` within its slab
+  bool filters_volume(bool step_complete, size_t step_number) const;
+  bool filters_faces(bool step_complete, size_t step_number) const;
 
   /// Filter the `variables` (indexed by point, component and slot) of the
   /// filter's elements in place, enqueued on `exec`
@@ -196,8 +260,8 @@ class DeviceFiltersOfSeveralMeshes {
                                const std::vector<size_t>& mesh_indices);
 
   /// As those of `DeviceFilter`
-  bool filters_volume(bool step_complete) const;
-  bool filters_faces(bool step_complete) const;
+  bool filters_volume(bool step_complete, size_t step_number) const;
+  bool filters_faces(bool step_complete, size_t step_number) const;
 
   /// Filter the batches of all grid points of the `variables`, enqueued on
   /// `exec`

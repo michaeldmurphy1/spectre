@@ -204,10 +204,12 @@ class DgPatchFaces {
    * faces with mortars), and return the buffer of the outboxes. The system
    * may write data of its own into the buffer, and then calls
    * `enqueue_remote()`. (`step_complete` gives whether the substep completes
-   * a step, for the filters.)
+   * a step, and `step_number_within_slab` the number of the step within its
+   * slab, as `::Tags::StepNumberWithinSlab`, for the filters.)
    */
   size_t write(const Kokkos::DefaultExecutionSpace& exec,
-               const DgPatchElements& elements, bool step_complete);
+               const DgPatchElements& elements, bool step_complete,
+               size_t step_number_within_slab);
   /// Enqueue copying the data of the outboxes for remote patches (see
   /// `evolution::patches::RemoteOutboxes`), after `write()`
   void enqueue_remote(const Kokkos::DefaultExecutionSpace& exec);
@@ -321,7 +323,7 @@ class DgPatchFaces {
   /// update of a substep, as `dg::Actions::SpectralFilter` does
   void filter_volume(const Kokkos::DefaultExecutionSpace& exec,
                      const DgPatchElements& elements, const View& variables,
-                     bool step_complete);
+                     bool step_complete, size_t step_number_within_slab);
 
   /// Serializes only the histories of the faces with neighbors of other
   /// equal-rate regions (see `LtsFaces::pup()`), which the faces of a patch
@@ -388,6 +390,7 @@ class DgPatchFaces {
   evolution::patches::RemoteOutboxes remote_outboxes_{};
   // Whether the current substep completes a step, from `write()`
   bool step_complete_ = false;
+  size_t step_number_within_slab_ = 0;
 
   // The spectral filters of groups of elements: TensorYlm filters
   // (SphericalShell) and the others

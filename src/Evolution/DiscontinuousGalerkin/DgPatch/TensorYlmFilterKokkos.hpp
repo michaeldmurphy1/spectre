@@ -207,8 +207,8 @@ class DeviceShellFilter {
   const std::vector<size_t>& slots() const { return slots_; }
 
   /// As `DeviceFilter::filters_volume` and `DeviceFilter::filters_faces`
-  bool filters_volume(bool step_complete) const;
-  bool filters_faces(bool step_complete) const;
+  bool filters_volume(bool step_complete, size_t step_number) const;
+  bool filters_faces(bool step_complete, size_t step_number) const;
 
   /// Filter the `variables` in place, enqueued on `exec`
   void apply_in_volume(const Kokkos::DefaultExecutionSpace& exec,

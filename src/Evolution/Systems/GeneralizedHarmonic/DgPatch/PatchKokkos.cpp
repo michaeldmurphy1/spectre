@@ -238,7 +238,8 @@ void Patch::prepare_send(const Kokkos::DefaultExecutionSpace& exec,
   // The faces that other patches read in device memory (complete after the
   // wait below, before the notices are sent), and the data of the outboxes
   // for remote patches, sent after the wait
-  faces_.write(exec, patch_elements_, next_time_step_id.substep() == 0);
+  faces_.write(exec, patch_elements_, next_time_step_id.substep() == 0,
+               step_number_within_slab_);
   faces_.enqueue_remote(exec);
   // The only wait for the device in a substep
   stage.emplace("gh::dg_patch::wait_for_device");

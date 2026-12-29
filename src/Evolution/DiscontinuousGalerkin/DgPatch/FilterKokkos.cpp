@@ -378,15 +378,14 @@ DeviceFilter::DeviceFilter(
   }
 }
 
-bool DeviceFilter::filters_volume(const bool step_complete) const {
-  return volume_.has_value() and (schedule_.volume_on_substep or
-                                  (step_complete and schedule_.volume_on_step));
+bool DeviceFilter::filters_volume(const bool step_complete,
+                                  const size_t step_number) const {
+  return volume_.has_value() and schedule_.volume(step_complete, step_number);
 }
 
-bool DeviceFilter::filters_faces(const bool step_complete) const {
-  return not faces_.empty() and
-         (schedule_.boundary_on_substep or
-          (step_complete and schedule_.boundary_on_step));
+bool DeviceFilter::filters_faces(const bool step_complete,
+                                 const size_t step_number) const {
+  return not faces_.empty() and schedule_.boundary(step_complete, step_number);
 }
 
 void DeviceFilter::apply_in_volume(const Kokkos::DefaultExecutionSpace& exec,
@@ -508,16 +507,13 @@ DeviceFiltersOfSeveralMeshes::DeviceFiltersOfSeveralMeshes(
 }
 
 bool DeviceFiltersOfSeveralMeshes::filters_volume(
-    const bool step_complete) const {
-  return volume_.has_value() and (schedule_.volume_on_substep or
-                                  (step_complete and schedule_.volume_on_step));
+    const bool step_complete, const size_t step_number) const {
+  return volume_.has_value() and schedule_.volume(step_complete, step_number);
 }
 
 bool DeviceFiltersOfSeveralMeshes::filters_faces(
-    const bool step_complete) const {
-  return not faces_.empty() and
-         (schedule_.boundary_on_substep or
-          (step_complete and schedule_.boundary_on_step));
+    const bool step_complete, const size_t step_number) const {
+  return not faces_.empty() and schedule_.boundary(step_complete, step_number);
 }
 
 void DeviceFiltersOfSeveralMeshes::apply_in_volume(

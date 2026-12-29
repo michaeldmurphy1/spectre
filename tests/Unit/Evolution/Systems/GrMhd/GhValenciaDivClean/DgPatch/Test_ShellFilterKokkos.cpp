@@ -213,8 +213,8 @@ void test_shell_filter(const bool moving) {
       grmhd::GhValenciaDivClean::dg_patch::make_device_shell_filter(
           exec, filter, mesh, face_directions, slots, number_of_elements);
   CHECK(device_filter.slots() == slots);
-  CHECK(device_filter.filters_volume(false));
-  CHECK(device_filter.filters_faces(false));
+  CHECK(device_filter.filters_volume(false, 0));
+  CHECK(device_filter.filters_faces(false, 0));
 
   const auto geometry = random_geometry(mesh, make_not_null(&generator));
   const std::optional<DeviceShellFilter::Geometry> device_geometry =

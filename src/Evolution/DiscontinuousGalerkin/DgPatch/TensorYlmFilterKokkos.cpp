@@ -731,15 +731,14 @@ DeviceShellFilter::DeviceShellFilter(
       schedule_(schedule),
       slots_(std::move(slots)) {}
 
-bool DeviceShellFilter::filters_volume(const bool step_complete) const {
-  return volume_.has_value() and (schedule_.volume_on_substep or
-                                  (step_complete and schedule_.volume_on_step));
+bool DeviceShellFilter::filters_volume(const bool step_complete,
+                                       const size_t step_number) const {
+  return volume_.has_value() and schedule_.volume(step_complete, step_number);
 }
 
-bool DeviceShellFilter::filters_faces(const bool step_complete) const {
-  return not faces_.empty() and
-         (schedule_.boundary_on_substep or
-          (step_complete and schedule_.boundary_on_step));
+bool DeviceShellFilter::filters_faces(const bool step_complete,
+                                      const size_t step_number) const {
+  return not faces_.empty() and schedule_.boundary(step_complete, step_number);
 }
 
 void DeviceShellFilter::apply_in_volume(

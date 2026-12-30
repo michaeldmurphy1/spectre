@@ -233,6 +233,13 @@ void test_stages(const gsl::not_null<std::mt19937*> generator) {
                 Stage{1, random_matrices(16, 15, 15), 0},
                 Stage{2, random_matrices(1, 13, 13)}},
                Index<3>{16, 15, 13}, Index<3>{16, 15, 13});
+  // Stages in all dimensions whose points fit in the scratch memory of GPUs
+  // (48 KB) but not in that of the Serial backend (32 KB)
+  check_stages(generator,
+               {Stage{0, random_matrices(1, 11, 11)},
+                Stage{1, random_matrices(11, 19, 19), 0},
+                Stage{2, random_matrices(1, 12, 12)}},
+               Index<3>{11, 19, 12}, Index<3>{11, 19, 12});
 
   CHECK_THROWS_WITH((DeviceMatrixStages{{}, Index<3>{3, 4, 5}}),
                     Catch::Matchers::ContainsSubstring("at least one stage"));

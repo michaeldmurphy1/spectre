@@ -92,8 +92,16 @@ void apply_in_dimension(
 }
 
 // The scratch memory per team that the kernel applying all stages of a
-// `DeviceMatrixStages` may use, which all devices have
-constexpr size_t max_fused_scratch_bytes = 49152;
+// `DeviceMatrixStages` may use: 48 KB, which all devices have, but less on the
+// host backends (e.g. 32 KB on Serial)
+size_t max_fused_scratch_bytes() {
+  return std::min(
+      size_t{49152},
+      static_cast<size_t>(std::max(
+          Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>::scratch_size_max(
+              0),
+          0)));
+}
 
 // Apply all `stages` (with `number_of_stages`, acting in the dimensions
 // `acted_on`) to the `source` with `source_extents`, writing the
@@ -551,8 +559,9 @@ void DeviceMatrixStages::apply(const Kokkos::DefaultExecutionSpace& exec,
                         << destination.extent(2)
                         << " elements) don't match the extents "
                         << source_extents_ << " and " << destination_extents_);
-  if (stages_.size() > 1 and
-      2 * max_subgrid_points_ * sizeof(double) <= max_fused_scratch_bytes) {
+  // With room for the alignment of the scratch memory
+  if (stages_.size() > 1 and 2 * max_subgrid_points_ * sizeof(double) + 64 <=
+                                 max_fused_scratch_bytes()) {
     apply_fused(exec, destination, source, fused_stages_, fused_matrices_,
                 fused_scales_, stages_.size(), acted_on_, source_extents_,
                 destination_extents_, max_subgrid_points_);

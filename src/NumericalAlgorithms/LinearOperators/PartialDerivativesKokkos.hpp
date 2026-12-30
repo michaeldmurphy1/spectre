@@ -73,8 +73,8 @@ struct DerivativeStages : MeshStages {
  *
  * Each derivative is a sequence of stages of 1D matrices (as a
  * `DeviceMatrixStages` operator), built from the host's spectral operators:
- * - Dimensions with a Legendre, Chebyshev or Fourier basis are differentiated
- *   with their differentiation matrix.
+ * - Dimensions with a Legendre, Chebyshev, Fourier or FiniteDifference basis
+ *   are differentiated with their differentiation matrix.
  * - Filled cylinders (`Spectral::Basis::ZernikeB2` in the first two
  *   dimensions): the radial derivative transforms to Fourier modes in
  *   \f$\phi\f$, applies the even or odd ZernikeB2 differentiation matrix by

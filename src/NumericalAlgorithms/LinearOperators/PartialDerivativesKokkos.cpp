@@ -145,7 +145,8 @@ HostDerivativeStages tensor_product_stages(const Mesh<3>& mesh) {
     const Spectral::Basis basis = mesh.basis(d);
     if (basis != Spectral::Basis::Legendre and
         basis != Spectral::Basis::Chebyshev and
-        basis != Spectral::Basis::Fourier) {
+        basis != Spectral::Basis::Fourier and
+        basis != Spectral::Basis::FiniteDifference) {
       ERROR("Logical derivatives on the device don't support the mesh "
             << mesh);
     }

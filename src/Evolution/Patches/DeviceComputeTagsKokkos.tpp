@@ -17,7 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include "DataStructures/ApplyMatricesKokkos.hpp"
 #include "DataStructures/ApplyPointwiseOnDeviceKokkos.hpp"
 #include "DataStructures/DataBox/TagName.hpp"
 #include "DataStructures/DeviceArgumentsKokkos.hpp"
@@ -188,17 +187,9 @@ class Evaluator {
     const std::string name = typeid(Tag).name();
     const View logical_derivatives =
         scratch(name + " logical", 3 * number_of_components);
-    auto& operators = sources_.scratch().logical_derivative_operators(
-        name, sources_.observation_mesh());
-    for (size_t d = 0; d < 3; ++d) {
-      gsl::at(operators, d)
-          .apply(exec_,
-                 Kokkos::subview(logical_derivatives, Kokkos::ALL(),
-                                 std::pair{d * number_of_components,
-                                           (d + 1) * number_of_components},
-                                 Kokkos::ALL()),
-                 u);
-    }
+    sources_.scratch()
+        .logical_derivatives(sources_.observation_mesh())
+        .apply(exec_, logical_derivatives, u);
     // Where the components of the derivative come from
     using DerivativeType = typename Tag::type;
     const Kokkos::View<size_t* [2]> components{

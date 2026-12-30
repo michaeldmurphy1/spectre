@@ -69,6 +69,7 @@ target_link_libraries(
   Observer
   ErrorHandling
   FunctionsOfTime
+  LinearOperators
   Parallel
   Spectral
   Time

@@ -129,8 +129,6 @@ struct Metavariables {
 };
 
 constexpr size_t number_of_elements = 2;
-const Mesh<3> mesh{5, Spectral::Basis::FiniteDifference,
-                   Spectral::Quadrature::CellCentered};
 
 template <typename TagsList>
 std::vector<Variables<TagsList>> host_elements(const size_t number_of_points) {
@@ -165,7 +163,7 @@ PatchVariables<TagsList> to_device(
 using HostValues = TestHelpers::GhValenciaDivClean::patches::HostValues;
 
 HostValues host_values(
-    const Variables<evolved_tags>& evolved,
+    const Mesh<3>& mesh, const Variables<evolved_tags>& evolved,
     const Variables<primitive_tags>& primitives,
     const Variables<geometry_tags>& geometry,
     const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
@@ -203,6 +201,7 @@ TensorType from_device(const device_compute::View& view, const size_t e) {
 }
 
 struct Setup {
+  Mesh<3> mesh;
   std::vector<Variables<evolved_tags>> evolved;
   std::vector<Variables<primitive_tags>> primitives;
   std::vector<Variables<geometry_tags>> geometry;
@@ -212,12 +211,13 @@ struct Setup {
   ConstraintDamping::GaussianSum<3> gamma2;
 };
 
-Setup make_setup(const gsl::not_null<std::mt19937*> gen) {
+Setup make_setup(const gsl::not_null<std::mt19937*> gen, const Mesh<3>& mesh) {
   std::uniform_real_distribution<double> dist{-0.1, 0.1};
   std::uniform_real_distribution<double> positive{0.5, 2.0};
   const size_t number_of_points = mesh.number_of_grid_points();
   const DataVector used_for_size(number_of_points);
-  Setup setup{.evolved = host_elements<evolved_tags>(number_of_points),
+  Setup setup{.mesh = mesh,
+              .evolved = host_elements<evolved_tags>(number_of_points),
               .primitives = host_elements<primitive_tags>(number_of_points),
               .geometry = host_elements<geometry_tags>(number_of_points),
               .grid_coordinates = {},
@@ -266,7 +266,8 @@ struct Device {
   explicit Device(const Setup& setup)
       : evolved(to_device(setup.evolved)),
         primitives(to_device(setup.primitives)),
-        geometry(to_device(setup.geometry)) {
+        geometry(to_device(setup.geometry)),
+        mesh(setup.mesh) {
     const Kokkos::DefaultExecutionSpace exec{};
     if (setup.damped_harmonic.has_value()) {
       gauge = gh::gauges::gauge_on_device(*setup.damped_harmonic);
@@ -284,9 +285,16 @@ struct Device {
     grid_coordinates = to_device(coordinates);
     damping_functions.set(exec,
                           std::array{setup.gamma2, setup.gamma2, setup.gamma2});
-    // The quadrature weight of all cell centers, (2 / 5)^3
-    weights = Kokkos::View<double*>{"weights", mesh.number_of_grid_points()};
-    Kokkos::deep_copy(exec, weights, cube(2.0 / 5.0));
+    // The quadrature weights: the integral of a function is the sum of its
+    // values times the weights
+    const auto host_weights = Kokkos::create_mirror_view(weights);
+    DataVector unit(mesh.number_of_grid_points(), 0.0);
+    for (size_t i = 0; i < mesh.number_of_grid_points(); ++i) {
+      unit[i] = 1.0;
+      host_weights(i) = definite_integral(unit, mesh);
+      unit[i] = 0.0;
+    }
+    Kokkos::deep_copy(exec, weights, host_weights);
     exec.fence();
   }
 
@@ -310,7 +318,8 @@ struct Device {
   PatchVariables<tmpl::list<GridCoordinates>> grid_coordinates{};
   DeviceParameters<std::array<ConstraintDamping::GaussianSum<3>, 3>>
       damping_functions{"damping functions"};
-  Kokkos::View<double*> weights{};
+  Mesh<3> mesh;
+  Kokkos::View<double*> weights{"weights", mesh.number_of_grid_points()};
   std::optional<gh::gauges::DampedHarmonicOnDevice> gauge{};
   device_compute::Scratch scratch{};
 };
@@ -329,10 +338,10 @@ void test_evaluation(const Setup& setup) {
     for (size_t e = 0; e < range.size; ++e) {
       const size_t element = range.first + e;
       CAPTURE(element);
-      const auto expected =
-          host_values(setup.evolved[element], setup.primitives[element],
-                      setup.geometry[element], setup.grid_coordinates[element],
-                      setup.gamma2, setup.damped_harmonic);
+      const auto expected = host_values(
+          setup.mesh, setup.evolved[element], setup.primitives[element],
+          setup.geometry[element], setup.grid_coordinates[element],
+          setup.gamma2, setup.damped_harmonic);
       // The constraints are sums of terms that cancel, so their roundoff is
       // relative to the terms
       const Approx custom_approx = Approx::custom().epsilon(1.e-11).scale(1.0);
@@ -350,6 +359,7 @@ void test_evaluation(const Setup& setup) {
 }
 
 void test_norm_statistics(const Setup& setup) {
+  const Mesh<3>& mesh = setup.mesh;
   Device device{setup};
   const Sources sources = device.sources();
   const Kokkos::DefaultExecutionSpace exec{};
@@ -377,7 +387,7 @@ void test_norm_statistics(const Setup& setup) {
   for (size_t e = 0; e < number_of_elements; ++e) {
     CAPTURE(e);
     const auto expected = host_values(
-        setup.evolved[e], setup.primitives[e], setup.geometry[e],
+        setup.mesh, setup.evolved[e], setup.primitives[e], setup.geometry[e],
         setup.grid_coordinates[e], setup.gamma2, setup.damped_harmonic);
     const DataVector det_jacobian =
         1.0 / get(get<DetInvJacobian>(setup.geometry[e]));
@@ -424,6 +434,7 @@ void test_norm_statistics(const Setup& setup) {
 // The tensors of all elements on the host, each component in a column of the
 // points of all elements in the order of their slots
 void test_tensors(const Setup& setup) {
+  const Mesh<3>& mesh = setup.mesh;
   Device device{setup};
   const Sources sources = device.sources();
   const Kokkos::DefaultExecutionSpace exec{};
@@ -448,7 +459,7 @@ void test_tensors(const Setup& setup) {
   for (size_t e = 0; e < number_of_elements; ++e) {
     CAPTURE(e);
     const auto expected = host_values(
-        setup.evolved[e], setup.primitives[e], setup.geometry[e],
+        setup.mesh, setup.evolved[e], setup.primitives[e], setup.geometry[e],
         setup.grid_coordinates[e], setup.gamma2, setup.damped_harmonic);
     const auto check = [&](const auto& tensor, const size_t column,
                            const bool exact) {
@@ -482,6 +493,7 @@ void test_tensors(const Setup& setup) {
 // evaluate on the device, and their integrals over each element are those on
 // the host
 void test_volume_integrals(const Setup& setup) {
+  const Mesh<3>& mesh = setup.mesh;
   Device device{setup};
   const Sources sources = device.sources();
   const Kokkos::DefaultExecutionSpace exec{};
@@ -532,7 +544,9 @@ SPECTRE_TEST_CASE(
     "Unit.Evolution.Systems.GhValenciaDivClean.Patches.ObservablesKokkos",
     "[Unit][Evolution][Kokkos]") {
   MAKE_GENERATOR(gen);
-  const Setup setup = make_setup(make_not_null(&gen));
+  const Setup setup = make_setup(make_not_null(&gen),
+                                 Mesh<3>{5, Spectral::Basis::FiniteDifference,
+                                         Spectral::Quadrature::CellCentered});
   test_evaluation(setup);
   test_norm_statistics(setup);
   test_tensors(setup);
@@ -542,4 +556,24 @@ SPECTRE_TEST_CASE(
   damped_harmonic_setup.damped_harmonic.emplace(5.0, std::array{1.0, 0.5, 1.5},
                                                 std::array{2, 3, 4});
   test_evaluation(damped_harmonic_setup);
+  // Meshes whose derivatives don't act in each dimension separately: a
+  // spherical shell and a filled cylinder
+  for (const auto& mesh :
+       {Mesh<3>{
+            {{4, 5, 9}},
+            {{Spectral::Basis::Legendre, Spectral::Basis::SphericalHarmonic,
+              Spectral::Basis::SphericalHarmonic}},
+            {{Spectral::Quadrature::GaussLobatto, Spectral::Quadrature::Gauss,
+              Spectral::Quadrature::Equiangular}}},
+        Mesh<3>{{{4, 7, 3}},
+                {{Spectral::Basis::ZernikeB2, Spectral::Basis::ZernikeB2,
+                  Spectral::Basis::Legendre}},
+                {{Spectral::Quadrature::GaussRadauUpper,
+                  Spectral::Quadrature::Equiangular,
+                  Spectral::Quadrature::GaussLobatto}}}}) {
+    CAPTURE(mesh);
+    const Setup curved_setup = make_setup(make_not_null(&gen), mesh);
+    test_evaluation(curved_setup);
+    test_norm_statistics(curved_setup);
+  }
 }

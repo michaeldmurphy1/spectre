@@ -23,7 +23,7 @@
 #include "Utilities/TypeTraits/IsA.hpp"
 
 #ifdef SPECTRE_KOKKOS
-#include "DataStructures/ApplyMatricesKokkos.hpp"
+#include "NumericalAlgorithms/LinearOperators/PartialDerivativesKokkos.hpp"
 
 /// \cond
 class Event;
@@ -85,8 +85,8 @@ struct ElementRange {
  * \brief Buffers of the evaluation that are kept between observations
  *
  * \details The batches of the intermediate tensors (allocated for the largest
- * number of elements they were used with, and reused), the differentiation
- * matrices of the mesh, and the norm statistics.
+ * number of elements they were used with, and reused), the logical
+ * derivatives on the mesh, and the norm statistics.
  */
 class Scratch {
  public:
@@ -95,9 +95,9 @@ class Scratch {
   View get(const std::string& name, size_t number_of_grid_points,
            size_t number_of_components, size_t number_of_elements);
 
-  /// The operators of the logical derivatives in each dimension on `mesh`
-  std::array<DeviceApplyMatrices, 3>& logical_derivative_operators(
-      const std::string& name, const Mesh<3>& mesh);
+  /// The logical derivatives on `mesh` (built the first time `mesh` is
+  /// used)
+  DeviceLogicalDerivatives& logical_derivatives(const Mesh<3>& mesh);
 
   /// The norm statistics of all elements, indexed by element and column
   Kokkos::View<Events::NormStatistics**, Kokkos::LayoutRight>& statistics(
@@ -106,9 +106,7 @@ class Scratch {
  private:
   std::unordered_map<std::string, Kokkos::View<double***, Kokkos::LayoutLeft>>
       views_{};
-  Mesh<3> mesh_{};
-  std::unordered_map<std::string, std::array<DeviceApplyMatrices, 3>>
-      derivative_operators_{};
+  std::vector<DeviceLogicalDerivatives> logical_derivatives_{};
   Kokkos::View<Events::NormStatistics**, Kokkos::LayoutRight> statistics_{};
 };
 

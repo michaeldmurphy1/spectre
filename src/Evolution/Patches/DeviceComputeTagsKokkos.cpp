@@ -5,20 +5,13 @@
 
 #ifdef SPECTRE_KOKKOS
 #include <Kokkos_Profiling_ScopedRegion.hpp>
-#include <array>
 #include <cstddef>
 #include <string>
 #include <vector>
 
-#include "DataStructures/ApplyMatricesKokkos.hpp"
-#include "DataStructures/Matrix.hpp"
 #include "Evolution/Patches/DeviceComputeTagsKokkos.tpp"
-#include "NumericalAlgorithms/Spectral/Basis.hpp"
-#include "NumericalAlgorithms/Spectral/DifferentiationMatrix.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "ParallelAlgorithms/Events/NormStatistics.hpp"
-#include "Utilities/ErrorHandling/Error.hpp"
-#include "Utilities/Gsl.hpp"
 
 namespace evolution::patches::device_compute {
 View Scratch::get(const std::string& name, const size_t number_of_grid_points,
@@ -37,34 +30,14 @@ View Scratch::get(const std::string& name, const size_t number_of_grid_points,
                          std::pair{size_t{0}, number_of_elements});
 }
 
-std::array<DeviceApplyMatrices, 3>& Scratch::logical_derivative_operators(
-    const std::string& name, const Mesh<3>& mesh) {
-  if (mesh != mesh_) {
-    derivative_operators_.clear();
-    mesh_ = mesh;
-  }
-  auto [it, inserted] = derivative_operators_.try_emplace(name);
-  if (inserted) {
-    // The logical derivatives are applied one dimension at a time
-    for (size_t d = 0; d < 3; ++d) {
-      if (mesh.basis(d) != Spectral::Basis::Legendre and
-          mesh.basis(d) != Spectral::Basis::Chebyshev and
-          mesh.basis(d) != Spectral::Basis::FiniteDifference) {
-        derivative_operators_.erase(it);
-        ERROR(
-            "Derivatives of observables on the device need a basis whose "
-            "derivatives act in each dimension separately, but the mesh is "
-            << mesh << ". Observe the event on the host.");
-      }
-    }
-    for (size_t d = 0; d < 3; ++d) {
-      std::array<Matrix, 3> matrices{};
-      gsl::at(matrices, d) =
-          Spectral::differentiation_matrix(mesh.slice_through(d));
-      gsl::at(it->second, d) = DeviceApplyMatrices{matrices, mesh.extents()};
+DeviceLogicalDerivatives& Scratch::logical_derivatives(const Mesh<3>& mesh) {
+  // Patches of several meshes evaluate each mesh in turn
+  for (auto& derivatives : logical_derivatives_) {
+    if (derivatives.mesh() == mesh) {
+      return derivatives;
     }
   }
-  return it->second;
+  return logical_derivatives_.emplace_back(mesh);
 }
 
 Kokkos::View<Events::NormStatistics**, Kokkos::LayoutRight>&
